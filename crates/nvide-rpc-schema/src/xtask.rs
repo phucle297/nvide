@@ -232,32 +232,57 @@ fn evidence_check() -> Result<(), Box<dyn Error>> {
     let root = repository_root()?;
     let plan = fs::read_to_string(root.join("docs/plan/README.md"))?;
     let ledger = fs::read_to_string(root.join("docs/evidence/phase-0.md"))?;
+    check_evidence(&plan, &ledger)?;
+    println!("Phase 0 evidence mapping: complete");
+    Ok(())
+}
+
+fn check_evidence(plan: &str, ledger: &str) -> Result<(), String> {
     let expected = expected_evidence();
-    let definitions = phase_zero_definitions(&plan);
     let all_expected = expected
         .iter()
         .flat_map(|(row, references)| std::iter::once(*row).chain(references.iter().copied()))
         .collect::<BTreeSet<_>>();
-    if definitions != all_expected {
+    let mentioned = plan
+        .lines()
+        .flat_map(phase_zero_ids)
+        .collect::<BTreeSet<_>>();
+    if mentioned != all_expected {
         return Err(format!(
-            "Phase 0 definition drift: expected {all_expected:?}, got {definitions:?}"
-        )
-        .into());
+            "Phase 0 definition drift: expected {all_expected:?}, got {mentioned:?}"
+        ));
+    }
+    let mut defined = BTreeSet::new();
+    for id in plan.lines().filter_map(defined_id) {
+        if !defined.insert(id) {
+            return Err(format!("duplicate Phase 0 definition {id}"));
+        }
+    }
+    if defined != all_expected {
+        return Err(format!(
+            "Phase 0 IDs without a definition: {:?}",
+            all_expected.difference(&defined)
+        ));
     }
 
     let mut rows = BTreeMap::new();
-    for line in ledger.lines().filter(|line| line.starts_with("| P0-E")) {
+    for line in ledger.lines().filter(|line| line.starts_with("| P0")) {
         let cells = line
-            .trim_matches('|')
+            .strip_prefix('|')
+            .and_then(|line| line.trim_end().strip_suffix('|'))
+            .unwrap_or_default()
             .split('|')
             .map(str::trim)
             .collect::<Vec<_>>();
         if cells.len() != 9 {
-            return Err(format!("malformed evidence row: {line}").into());
+            return Err(format!("malformed evidence row: {line}"));
         }
-        let row = cells[0].trim_matches('`');
+        let row = cells[0];
+        if cells[1] != "PENDING" && cells.iter().any(|cell| cell.is_empty()) {
+            return Err(format!("{row} is not PENDING but has an empty field"));
+        }
         if rows.insert(row, cells).is_some() {
-            return Err(format!("duplicate evidence row {row}").into());
+            return Err(format!("duplicate evidence row {row}"));
         }
     }
 
@@ -265,60 +290,58 @@ fn evidence_check() -> Result<(), Box<dyn Error>> {
         let cells = rows
             .remove(row)
             .ok_or_else(|| format!("missing evidence row {row}"))?;
-        let references = cells[2]
+        let mut references = cells[2]
             .split(',')
             .map(|value| value.trim().trim_matches('`'))
-            .filter(|value| !value.is_empty())
-            .collect::<BTreeSet<_>>();
-        let required = required.into_iter().collect::<BTreeSet<_>>();
+            .collect::<Vec<_>>();
+        references.sort_unstable();
+        let mut required = required;
+        required.sort_unstable();
         if references != required {
-            return Err(format!("{row} references {references:?}; expected {required:?}").into());
-        }
-        if references.iter().any(|id| !all_expected.contains(id)) {
-            return Err(format!("{row} contains an unknown ID").into());
+            return Err(format!(
+                "{row} references {references:?}; expected {required:?}"
+            ));
         }
     }
     if !rows.is_empty() {
-        return Err(format!("unknown evidence rows: {:?}", rows.keys()).into());
+        return Err(format!("unknown evidence rows: {:?}", rows.keys()));
     }
-    println!("Phase 0 evidence mapping: complete");
     Ok(())
 }
 
-fn phase_zero_definitions(plan: &str) -> BTreeSet<&str> {
-    plan.lines()
-        .flat_map(|line| {
-            line.split(|character: char| {
-                !(character.is_ascii_alphanumeric() || character == '-' || character == '.')
-            })
+fn phase_zero_ids(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|character: char| {
+        !(character.is_ascii_alphanumeric() || character == '-' || character == '.')
+    })
+    .map(|token| token.trim_end_matches(['-', '.']))
+    .filter(|token| {
+        let number = token.strip_prefix("P0.").or_else(|| {
+            token
+                .strip_prefix("P0-")?
+                .strip_prefix(['R', 'A', 'E', 'B'])
+        });
+        number.is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         })
-        .filter(|token| {
-            matches!(
-                *token,
-                "P0.1"
-                    | "P0.2"
-                    | "P0.3"
-                    | "P0-R1"
-                    | "P0-R2"
-                    | "P0-R3"
-                    | "P0-R4"
-                    | "P0-R5"
-                    | "P0-R6"
-                    | "P0-R7"
-                    | "P0-A1"
-                    | "P0-A2"
-                    | "P0-A3"
-                    | "P0-A4"
-                    | "P0-A5"
-                    | "P0-E1"
-                    | "P0-E2"
-                    | "P0-E3"
-                    | "P0-E4"
-                    | "P0-E5"
-                    | "P0-E6"
-            )
-        })
-        .collect()
+    })
+}
+
+/// Definitions are table rows (`| P0.1 |`) and bold list items (`- [x] **P0-R1:**`,
+/// `1. **P0-A1 — …**`); every other mention is a reference.
+fn defined_id(line: &str) -> Option<&str> {
+    let definition = match line.strip_prefix("| ") {
+        Some(row) => row,
+        None => {
+            let (marker, item) = line.split_once("**")?;
+            let number = marker.trim_end().trim_end_matches('.');
+            let is_item = matches!(marker, "- [ ] " | "- [x] ")
+                || !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+            is_item.then_some(item)?
+        }
+    };
+    definition
+        .starts_with("P0")
+        .then(|| phase_zero_ids(definition).next())?
 }
 
 fn expected_evidence() -> BTreeMap<&'static str, Vec<&'static str>> {
@@ -343,5 +366,50 @@ mod tests {
             .flat_map(|(row, references)| std::iter::once(row).chain(references))
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), 21);
+    }
+
+    const PLAN: &str = include_str!("../../../docs/plan/README.md");
+    const LEDGER: &str = include_str!("../../../docs/evidence/phase-0.md");
+
+    #[test]
+    fn committed_plan_and_ledger_pass() -> Result<(), String> {
+        check_evidence(PLAN, LEDGER)
+    }
+
+    #[test]
+    fn unknown_and_duplicate_ids_are_rejected() {
+        let rejected = |plan: &str, ledger: &str| check_evidence(plan, ledger).is_err();
+        assert!(rejected(&format!("{PLAN}\n- [ ] **P0-R8:** new\n"), LEDGER));
+        assert!(rejected(
+            &format!("{PLAN}\n- [ ] **P0-R1:** again\n"),
+            LEDGER
+        ));
+        assert!(rejected(&PLAN.replace("**P0-R4:**", "P0-R4:"), LEDGER));
+        assert!(rejected(PLAN, &format!("{LEDGER}\n| P0-X1 | PENDING |\n")));
+        assert!(rejected(
+            PLAN,
+            &LEDGER.replace("`P0-R4`, `P0-A3`", "`P0-R4`, `P0-R4`, `P0-A3`")
+        ));
+    }
+
+    #[test]
+    fn only_pending_rows_may_omit_fields() -> Result<(), String> {
+        let without_row = |id: &str| {
+            LEDGER
+                .lines()
+                .filter(|line| !line.starts_with(&format!("| {id} ")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let row = |status: &str| {
+            format!(
+                "{}\n| P0-E3 | {status} | `P0-R4`, `P0-A3` |  |  |  |  |  |  |\n",
+                without_row("P0-E3")
+            )
+        };
+        check_evidence(PLAN, &row("PENDING"))?;
+        assert!(check_evidence(PLAN, &row("AGREE")).is_err());
+        assert!(check_evidence(PLAN, &without_row("P0-E3")).is_err());
+        Ok(())
     }
 }
