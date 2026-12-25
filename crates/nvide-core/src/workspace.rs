@@ -1815,6 +1815,8 @@ mod tests {
         assert_eq!(view.panes[1].lines, ["nameless"]);
         let view = command(&mut workspace, ":w");
         assert!(view.message.contains("no file name"), "{}", view.message);
+        // Windows removes no file that is still locked.
+        drop(workspace);
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
