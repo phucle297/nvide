@@ -18,13 +18,14 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::Key,
+    keyboard::{Key, ModifiersState, NamedKey},
     window::{Window, WindowId},
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: usize = 3;
+const UNHEALTHY_MISSES: u8 = 3;
 const EDIT_STABILIZATION: Duration = Duration::from_secs(1);
 const EDIT_FINALIZER_DELAY: Duration = Duration::from_millis(50);
 const EDIT_SENTINELS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -67,7 +68,11 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<nvide_render::Renderer>,
     core: Option<CoreSupervisor>,
+    /// Mirrors the core buffer at `version`; notices belong in `status`.
     text: String,
+    status: Option<String>,
+    modifiers: ModifiersState,
+    retry_redraw: bool,
     version: u64,
     trace_id: u64,
     heartbeat_sequence: u64,
@@ -83,6 +88,9 @@ impl App {
             renderer: None,
             core: None,
             text: String::new(),
+            status: None,
+            modifiers: ModifiersState::empty(),
+            retry_redraw: false,
             version: 0,
             trace_id: 0,
             heartbeat_sequence: 0,
@@ -90,6 +98,34 @@ impl App {
             failure: None,
             benchmark: options.benchmark,
         }
+    }
+
+    fn visible_text(&self) -> String {
+        match self.status.as_ref() {
+            Some(status) => format!("{status}\n{}", self.text),
+            None => self.text.clone(),
+        }
+    }
+
+    /// A minimized window has no drawable surface; benchmark runs keep their approved path.
+    fn is_minimized(&self) -> bool {
+        self.benchmark.is_none()
+            && self.window.as_ref().is_some_and(|window| {
+                let size = window.inner_size();
+                size.width == 0 || size.height == 0
+            })
+    }
+}
+
+fn typed_text(key: &Key, modifiers: ModifiersState) -> Option<&str> {
+    // AltGr is reported as Ctrl+Alt on Windows and still types text.
+    if modifiers.super_key() || modifiers.control_key() && !modifiers.alt_key() {
+        return None;
+    }
+    match key {
+        Key::Character(text) if !text.chars().any(char::is_control) => Some(text.as_str()),
+        Key::Named(NamedKey::Space) => Some(" "),
+        _ => None,
     }
 }
 
@@ -128,8 +164,8 @@ impl ApplicationHandler for App {
             match core_executable().and_then(CoreSupervisor::start) {
                 Ok(core) => self.core = Some(core),
                 Err(error) => {
-                    self.text = format!("Core unavailable: {error}");
-                    if let Err(render_error) = renderer.set_text(&self.text) {
+                    self.status = Some(format!("Core unavailable: {error}"));
+                    if let Err(render_error) = renderer.set_text(&self.visible_text()) {
                         return self.fail(event_loop, render_error);
                     }
                 }
@@ -161,20 +197,24 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(_) if self.is_minimized() => {}
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     if let Err(error) = renderer.resize(size.width, size.height) {
                         self.handle_render_error(event_loop, error);
                     }
                 }
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Key::Character(text) = event.logical_key {
-                    if !text.chars().any(char::is_control) {
-                        self.apply_text(event_loop, text.as_str());
-                    }
+                if self.benchmark.is_none() {
+                    self.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(text) = typed_text(&event.logical_key, self.modifiers) {
+                    self.apply_text(event_loop, text);
+                }
+            }
+            WindowEvent::RedrawRequested if self.is_minimized() => {}
             WindowEvent::RedrawRequested => {
                 let capture_deadline = self
                     .benchmark
@@ -224,25 +264,29 @@ impl ApplicationHandler for App {
             return;
         }
         self.last_heartbeat = Instant::now();
+        if std::mem::take(&mut self.retry_redraw) {
+            self.request_redraw();
+        }
         self.heartbeat_sequence = self.heartbeat_sequence.saturating_add(1);
         let health = self
             .core
             .as_mut()
             .map(|core| core.heartbeat(self.heartbeat_sequence));
         match health {
-            Some(CoreHealth::Unhealthy(error)) => self.show_degraded(event_loop, &error),
+            Some(CoreHealth::Unhealthy(error)) => {
+                self.set_status(event_loop, Some(format!("Core degraded: {error}")));
+            }
+            Some(CoreHealth::Recovered) => self.set_status(event_loop, None),
             Some(CoreHealth::RestartRequired(error)) => {
-                self.show_degraded(event_loop, &error);
-                self.version = 0;
-                self.text.clear();
-                if let Some(Err(restart_error)) = self.core.as_mut().map(CoreSupervisor::restart) {
-                    self.text = format!("Core disabled: {restart_error}");
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        if let Err(render_error) = renderer.set_text(&self.text) {
-                            self.handle_render_error(event_loop, render_error);
-                        }
+                let status = match self.core.as_mut().map(CoreSupervisor::restart) {
+                    Some(Err(restart_error)) => format!("Core disabled: {restart_error}"),
+                    _ => {
+                        self.version = 0;
+                        self.text.clear();
+                        format!("Core restarted with an empty buffer: {error}")
                     }
-                }
+                };
+                self.set_status(event_loop, Some(status));
             }
             Some(CoreHealth::Healthy | CoreHealth::Missed) | None => {}
         }
@@ -254,20 +298,27 @@ impl ApplicationHandler for App {
 }
 
 impl App {
-    fn set_core_degraded(&mut self, error: &str) {
-        self.text = format!("Core degraded: {error}");
-    }
-
-    fn show_degraded(&mut self, event_loop: &ActiveEventLoop, error: &str) {
-        self.set_core_degraded(error);
-        if let Some(renderer) = self.renderer.as_mut() {
-            if let Err(render_error) = renderer.set_text(&self.text) {
-                self.handle_render_error(event_loop, render_error);
-            }
-        }
+    fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    fn set_status(&mut self, event_loop: &ActiveEventLoop, status: Option<String>) {
+        if self.status != status {
+            self.status = status;
+            self.refresh_text(event_loop);
+        }
+    }
+
+    fn refresh_text(&mut self, event_loop: &ActiveEventLoop) {
+        let text = self.visible_text();
+        if let Some(renderer) = self.renderer.as_mut() {
+            if let Err(error) = renderer.set_text(&text) {
+                self.handle_render_error(event_loop, error);
+            }
+        }
+        self.request_redraw();
     }
 
     fn after_present(&mut self, event_loop: &ActiveEventLoop, frame: nvide_render::PresentedFrame) {
@@ -398,24 +449,11 @@ impl App {
             {
                 self.version = viewport.version;
                 self.text = viewport.text;
-                if let Some(renderer) = self.renderer.as_mut() {
-                    if let Err(error) = renderer.set_text(&self.text) {
-                        self.handle_render_error(event_loop, error);
-                    }
-                }
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
+                self.status = None;
+                self.refresh_text(event_loop);
             }
             Ok(_) => self.fail(event_loop, "core returned a stale viewport"),
-            Err(error) => {
-                self.text = format!("Core edit failed: {error}");
-                if let Some(renderer) = self.renderer.as_mut() {
-                    if let Err(render_error) = renderer.set_text(&self.text) {
-                        self.handle_render_error(event_loop, render_error);
-                    }
-                }
-            }
+            Err(error) => self.set_status(event_loop, Some(format!("Core edit failed: {error}"))),
         }
     }
 
@@ -428,7 +466,18 @@ impl App {
             nvide_render::RenderError::Timeout if self.benchmark.is_some() => {
                 self.fail(event_loop, "benchmark render surface timed out");
             }
-            nvide_render::RenderError::Timeout => {}
+            // Retried on the next heartbeat: an occluded surface can time out repeatedly.
+            nvide_render::RenderError::Timeout => self.retry_redraw = true,
+            // The text is intact in the core, so only this viewport is replaced by the notice.
+            nvide_render::RenderError::AtlasFull if self.benchmark.is_none() => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    if let Err(error) = renderer.set_text(&format!("Cannot display text: {error}"))
+                    {
+                        self.fail(event_loop, error);
+                    }
+                }
+                self.request_redraw();
+            }
             nvide_render::RenderError::SurfaceLost => {
                 if let Some(window) = self.window.as_ref() {
                     let size = window.inner_size();
@@ -1169,6 +1218,8 @@ struct CoreSupervisor {
     restart_budget: RestartBudget,
     missed_heartbeats: u8,
     last_healthy: Instant,
+    /// The core may or may not have applied a timed-out edit, so its version is unknown.
+    edit_unresolved: bool,
 }
 
 impl CoreSupervisor {
@@ -1185,6 +1236,7 @@ impl CoreSupervisor {
             restart_budget: RestartBudget::default(),
             missed_heartbeats: 0,
             last_healthy: Instant::now(),
+            edit_unresolved: false,
         })
     }
 
@@ -1192,7 +1244,9 @@ impl CoreSupervisor {
         &mut self,
         request: &schema::EditRequest,
     ) -> Result<schema::ViewportSnapshot, nvide_ipc::ProtocolError> {
-        self.client.edit(request)
+        let result = self.client.edit(request);
+        self.edit_unresolved |= matches!(result, Err(nvide_ipc::ProtocolError::RequestTimeout(_)));
+        result
     }
 
     fn edit_before(
@@ -1204,6 +1258,9 @@ impl CoreSupervisor {
     }
 
     fn heartbeat(&mut self, sequence: u64) -> CoreHealth {
+        if self.edit_unresolved {
+            return CoreHealth::RestartRequired("core edit timed out".to_owned());
+        }
         let result = match self.child.try_wait() {
             Ok(Some(_)) => Err(UiError("core process exited".to_owned())),
             Ok(None) => self
@@ -1214,9 +1271,14 @@ impl CoreSupervisor {
         };
         match result {
             Ok(()) => {
+                let recovered = self.missed_heartbeats >= UNHEALTHY_MISSES;
                 self.missed_heartbeats = 0;
                 self.last_healthy = Instant::now();
-                CoreHealth::Healthy
+                if recovered {
+                    CoreHealth::Recovered
+                } else {
+                    CoreHealth::Healthy
+                }
             }
             Err(error) => {
                 self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
@@ -1240,6 +1302,7 @@ impl CoreSupervisor {
         self.client = client;
         self.missed_heartbeats = 0;
         self.last_healthy = Instant::now();
+        self.edit_unresolved = false;
         Ok(())
     }
 }
@@ -1247,6 +1310,7 @@ impl CoreSupervisor {
 #[derive(Debug, Eq, PartialEq)]
 enum CoreHealth {
     Healthy,
+    Recovered,
     Missed,
     Unhealthy(String),
     RestartRequired(String),
@@ -1255,7 +1319,7 @@ enum CoreHealth {
 fn failed_core_health(missed: u8, elapsed: Duration, error: String) -> CoreHealth {
     if elapsed >= Duration::from_secs(5) {
         CoreHealth::RestartRequired(error)
-    } else if missed >= 3 {
+    } else if missed >= UNHEALTHY_MISSES {
         CoreHealth::Unhealthy(error)
     } else {
         CoreHealth::Missed
@@ -1688,8 +1752,13 @@ mod tests {
             return Err("supervisor did not enter degraded state".into());
         };
         let mut app = App::new(RunOptions { benchmark: None });
-        app.set_core_degraded(&error);
-        assert_eq!(app.text, "Core degraded: core process exited");
+        app.text = "typed".to_owned();
+        app.status = Some(format!("Core degraded: {error}"));
+        assert_eq!(
+            app.visible_text(),
+            "Core degraded: core process exited\ntyped"
+        );
+        assert_eq!(app.text, "typed");
 
         supervisor.last_healthy = Instant::now() - Duration::from_secs(5);
         assert!(matches!(
@@ -1736,6 +1805,79 @@ mod tests {
             CoreHealth::RestartRequired(_)
         ));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn signal(supervisor: &CoreSupervisor, name: &str) -> Result<(), Box<dyn Error>> {
+        let status = Command::new("kill")
+            .args([name, &supervisor.child.id().to_string()])
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("kill {name} failed").into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_core_recovers_without_a_restart() -> Result<(), Box<dyn Error>> {
+        let command = fixture_command("tests::phase0_supervisor_core_fixture", true)?;
+        let mut supervisor = CoreSupervisor::start(command)?;
+        let pid = supervisor.child.id();
+        assert_eq!(supervisor.heartbeat(1), CoreHealth::Healthy);
+
+        signal(&supervisor, "-STOP")?;
+        assert_eq!(supervisor.heartbeat(2), CoreHealth::Missed);
+        signal(&supervisor, "-CONT")?;
+        assert_eq!(supervisor.heartbeat(3), CoreHealth::Healthy);
+
+        signal(&supervisor, "-STOP")?;
+        assert_eq!(supervisor.heartbeat(4), CoreHealth::Missed);
+        assert_eq!(supervisor.heartbeat(5), CoreHealth::Missed);
+        assert!(matches!(supervisor.heartbeat(6), CoreHealth::Unhealthy(_)));
+        signal(&supervisor, "-CONT")?;
+        assert_eq!(supervisor.heartbeat(7), CoreHealth::Recovered);
+        assert_eq!(supervisor.child.id(), pid);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unresolved_edit_requires_a_restart() -> Result<(), Box<dyn Error>> {
+        let command = fixture_command("tests::phase0_hung_core_fixture", true)?;
+        let mut supervisor = CoreSupervisor::start(command)?;
+        assert!(matches!(
+            supervisor.edit(&schema::EditRequest {
+                trace_id: 1,
+                expected_version: 0,
+                char_offset: 0,
+                text: "x".to_owned(),
+                dispatch_ns: 1,
+            }),
+            Err(nvide_ipc::ProtocolError::RequestTimeout(_))
+        ));
+        assert!(matches!(
+            supervisor.heartbeat(1),
+            CoreHealth::RestartRequired(_)
+        ));
+        supervisor.restart()?;
+        assert!(!supervisor.edit_unresolved);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_text_accepts_space_and_ignores_shortcuts() {
+        let letter = Key::Character("c".into());
+        let none = ModifiersState::empty();
+        assert_eq!(typed_text(&letter, none), Some("c"));
+        assert_eq!(typed_text(&Key::Named(NamedKey::Space), none), Some(" "));
+        assert_eq!(typed_text(&Key::Named(NamedKey::Enter), none), None);
+        assert_eq!(typed_text(&letter, ModifiersState::CONTROL), None);
+        assert_eq!(typed_text(&letter, ModifiersState::SUPER), None);
+        assert_eq!(
+            typed_text(&letter, ModifiersState::CONTROL | ModifiersState::ALT),
+            Some("c")
+        );
     }
 
     #[test]
