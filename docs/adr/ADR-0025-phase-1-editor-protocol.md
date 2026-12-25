@@ -1,0 +1,55 @@
+# ADR-0025: Phase 1 editor protocol
+
+- Status: PROPOSED — IMPLEMENTATION AUTHORIZED BY OWNER, INDEPENDENT REVIEW PENDING
+- Owner: Tech lead
+- Approval required: ADR acceptance rule: tech lead plus one reviewer
+- Prepared-by principals: `agent:claude-code`
+- Authorization: on 2026-12-25 the project owner directed this agent to implement, merge to `main`, and push without waiting for review. That directive permits implementation; it is not a review verdict.
+
+- Date: 2026-12-25
+- Extends: ADR-0001, ADR-0012, ADR-0015, ADR-0020
+
+## Context
+
+Phase 0 sends one insertion and returns the whole buffer. Modal editing needs keys to reach the core, and the UI needs only what is visible.
+
+## Decision
+
+NRPC `1.1` adds messages without changing `1.0` ones. The connector advertises `1.1` and `1.0`; the listener selects the highest common minor.
+
+- `KeyRequest` carries one key, its modifiers, and the visible rows and columns.
+- `ViewRequest` asks for the current view after a resize or reconnect, without a key.
+- `OpenRequest` opens the path named on the command line.
+- All three return an `EditorView`: the visible lines, cursors and selections as line and character positions, mode, title, dirty flag, status message, buffer version, and whether to exit.
+
+The core owns buffers, modes, registers, files, and the scroll position. The UI holds only the last view and never edits it. The Phase 0 `EditRequest` stays for the P0.2 benchmark.
+
+## Alternatives
+
+- Resolving keys in the UI contradicts the Architecture's typing path.
+- Sending the whole buffer per key fails on large files.
+
+## Pros/Cons
+
+Pros: bounded messages, one writer, and a UI that can be restarted without losing state.
+
+Cons: scrolling costs a round trip.
+
+## Consequences
+
+View messages are bounded by the window, not the file, so the Phase 0 limit on buffer size applies only to `EditRequest`.
+
+## Migration
+
+Later fields extend minor versions without reusing field numbers.
+
+## Scalability
+
+Damage tracking may later send changed lines only.
+
+## Approval record
+
+| Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |
