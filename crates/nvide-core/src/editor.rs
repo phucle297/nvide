@@ -2,16 +2,13 @@
 
 use crate::document::Document;
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
-use nvide_ipc::schema::{EditorView, Span, ViewSize};
+use nvide_ipc::schema::Span;
 use std::{ops::Range, path::PathBuf};
 
 pub use nvide_ipc::schema::Mode;
 
 const MAX_COUNT: usize = 99_999;
 const TAB_WIDTH: usize = 4;
-/// Bounds one view message well below the NRPC payload limit.
-const MAX_ROWS: u16 = 1_000;
-const MAX_COLUMNS: u16 = 2_000;
 /// Bounds a counted put, which could otherwise exhaust memory in one key press.
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -38,7 +35,28 @@ pub enum Effect {
     None,
     Open(PathBuf),
     Reload,
-    Close,
+    Close {
+        force: bool,
+    },
+    CloseAll {
+        force: bool,
+    },
+    SaveAll,
+    Split {
+        vertical: bool,
+        path: Option<PathBuf>,
+    },
+    /// Move this many tabs, wrapping around.
+    Tab(isize),
+}
+
+/// The part of a document inside a window.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Visible {
+    pub lines: Vec<String>,
+    /// The primary cursor is first when it is visible.
+    pub cursors: Vec<Span>,
+    pub selections: Vec<Span>,
 }
 
 /// Character offsets. Only `head` matters outside the visual modes.
@@ -149,6 +167,41 @@ impl Editor {
         &self.cursors
     }
 
+    /// Runs `act` on a document that other windows may share. Cursors that no longer fit move first.
+    pub fn with_document<T>(
+        &mut self,
+        document: &mut Document,
+        act: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        std::mem::swap(&mut self.document, document);
+        let len = self.len();
+        for cursor in &mut self.cursors {
+            cursor.anchor = cursor.anchor.min(len);
+        }
+        self.clamp_cursors();
+        let result = act(self);
+        std::mem::swap(&mut self.document, document);
+        result
+    }
+
+    /// An editor for another window that starts at the same cursor and scroll position.
+    pub fn same_place(&self) -> Self {
+        Self {
+            cursors: vec![self.cursors[0]],
+            search: self.search.clone(),
+            top: self.top,
+            left: self.left,
+            ..Self::default()
+        }
+    }
+
+    /// The primary cursor's line and column in the document, from 1.
+    pub fn position(&self) -> (usize, usize) {
+        let head = self.cursors[0].head;
+        let line = self.line_of(head);
+        (line + 1, head - self.line_start(line) + 1)
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -177,17 +230,18 @@ impl Editor {
         match self.mode {
             Mode::Insert => self.insert_key(key),
             Mode::Command => return self.command_key(key),
-            Mode::Normal | Mode::Visual | Mode::VisualLine => self.normal_key(key, register),
+            Mode::Normal | Mode::Visual | Mode::VisualLine => {
+                return self.normal_key(key, register);
+            }
         }
         Effect::None
     }
 
     // Presentation
 
-    /// Scrolls to the primary cursor and describes what is visible. The caller fills in the trace.
-    pub fn view(&mut self, size: ViewSize) -> EditorView {
-        let rows = usize::from(size.rows.clamp(1, MAX_ROWS));
-        let columns = usize::from(size.columns.clamp(1, MAX_COLUMNS));
+    /// Scrolls to the primary cursor and describes what is visible.
+    pub fn view(&mut self, rows: usize, columns: usize) -> Visible {
+        let (rows, columns) = (rows.max(1), columns.max(1));
         let head = self.cursors[0].head;
         let line = self.line_of(head);
         let column = self.display_column(line, head);
@@ -231,28 +285,10 @@ impl Editor {
                 selections.extend(self.span(line, start..end, rows, columns));
             }
         }
-        EditorView {
-            trace_id: 0,
-            version: self.document.buffer().version(),
+        Visible {
             lines,
             cursors,
             selections,
-            mode: self.mode,
-            title: self.document.path().map_or_else(
-                || "Untitled".to_owned(),
-                |path| {
-                    path.file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned()
-                },
-            ),
-            dirty: self.document.is_dirty(),
-            message: self.message.clone(),
-            command_line: self.command.clone(),
-            line: line as u64 + 1,
-            column: (head - self.line_start(line)) as u64 + 1,
-            exit: false,
         }
     }
 
@@ -776,7 +812,7 @@ impl Editor {
 
     // Normal and visual modes
 
-    fn normal_key(&mut self, key: Key, register: &mut Register) {
+    fn normal_key(&mut self, key: Key, register: &mut Register) -> Effect {
         if key == Key::Escape {
             self.pending = Pending::default();
             if self.mode == Mode::Normal {
@@ -784,7 +820,7 @@ impl Editor {
             }
             self.mode = Mode::Normal;
             self.clamp_cursors();
-            return;
+            return Effect::None;
         }
         if let Key::Char(c) = key {
             self.pending.keys.push(c);
@@ -792,20 +828,23 @@ impl Editor {
                 if !self.pending.g && (digit != 0 || self.pending.count.is_some()) {
                     let count = self.pending.count.unwrap_or(0) * 10 + digit as usize;
                     self.pending.count = Some(count.min(MAX_COUNT));
-                    return;
+                    return Effect::None;
                 }
             }
             if c == 'g' && !self.pending.g {
                 self.pending.g = true;
-                return;
+                return Effect::None;
             }
         }
         let mut pending = std::mem::take(&mut self.pending);
         let mut key = key;
         if pending.g {
+            if let (Key::Char('t' | 'T'), None) = (key, pending.operator) {
+                return Effect::Tab(if key == Key::Char('t') { 1 } else { -1 });
+            }
             if key != Key::Char('g') {
                 self.unsupported(&pending.keys, key);
-                return;
+                return Effect::None;
             }
             // `gg` is `G` with a default of the first line.
             key = Key::Char('G');
@@ -822,16 +861,17 @@ impl Editor {
 
         if let Some((operator, _)) = pending.operator {
             self.finish_operator(operator, key, count, &pending.keys, register);
-            return;
+            return Effect::None;
         }
         if self.search_motion(key, count) || self.move_cursors(key, count) {
-            return;
+            return Effect::None;
         }
         if self.mode == Mode::Normal {
             self.normal_action(key, count, pending, register);
         } else {
             self.visual_action(key, &pending.keys, register);
         }
+        Effect::None
     }
 
     fn finish_operator(
@@ -1296,13 +1336,26 @@ impl Editor {
             }
             ("wq", "") => {
                 if self.save("", false) {
-                    return Effect::Close;
+                    return Effect::Close { force: false };
                 }
             }
-            ("q", "") if self.document.is_dirty() => {
-                self.message = "unsaved changes; use :w to save or :q! to discard".to_owned();
+            ("q" | "q!", "") => {
+                return Effect::Close {
+                    force: name.ends_with('!'),
+                };
             }
-            ("q" | "q!", "") => return Effect::Close,
+            ("qa" | "qa!", "") => {
+                return Effect::CloseAll {
+                    force: name.ends_with('!'),
+                };
+            }
+            ("wa", "") => return Effect::SaveAll,
+            ("sp" | "vs", path) => {
+                return Effect::Split {
+                    vertical: name == "vs",
+                    path: (!path.is_empty()).then(|| PathBuf::from(path)),
+                };
+            }
             ("e!", "") => return Effect::Reload,
             ("e", path) if !path.is_empty() => return Effect::Open(PathBuf::from(path)),
             _ => {
@@ -1374,7 +1427,7 @@ enum Class {
 }
 
 /// The characters shown for a line: tabs become spaces and control characters stay visible.
-fn displayed(text: &str) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn displayed(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut column = 0;
     text.chars().flat_map(move |c| {
         let (c, count) = match c {
@@ -1388,7 +1441,7 @@ fn displayed(text: &str) -> impl Iterator<Item = char> + '_ {
 }
 
 /// Moves a scroll offset by the least that shows `target`.
-fn scroll(offset: usize, target: usize, visible: usize) -> usize {
+pub(crate) fn scroll(offset: usize, target: usize, visible: usize) -> usize {
     offset.clamp((target + 1).saturating_sub(visible), target)
 }
 
@@ -1684,45 +1737,47 @@ mod tests {
 
     #[test]
     fn views_scroll_clip_and_expand_tabs() {
-        let size = |rows, columns| ViewSize { rows, columns };
         let span = |row, start, end| Span { row, start, end };
         let (mut editor, _) = run("a\tb\r\nc\u{1}\nd", "$");
-        let view = editor.view(size(2, 10));
+        let view = editor.view(2, 10);
         assert_eq!(view.lines, ["a   b", "c\u{fffd}"]);
         assert_eq!(view.cursors, [span(0, 4, 5)]);
-        assert_eq!((view.line, view.column, view.dirty), (1, 3, true));
+        assert_eq!(editor.position(), (1, 3));
 
         let (mut editor, _) = run("a\nb\nc\nd", "G");
-        assert_eq!(editor.view(size(2, 10)).lines, ["c", "d"]);
+        assert_eq!(editor.view(2, 10).lines, ["c", "d"]);
         editor.handle(Key::Char('k'), &mut Register::default());
-        assert_eq!(
-            editor.view(size(2, 10)).lines,
-            ["c", "d"],
-            "no needless scroll"
-        );
+        assert_eq!(editor.view(2, 10).lines, ["c", "d"], "no needless scroll");
 
         let (mut editor, _) = run("0123456789", "$");
-        let view = editor.view(size(1, 4));
+        let view = editor.view(1, 4);
         assert_eq!(
             (view.lines, view.cursors),
             (vec!["6789".to_owned()], vec![span(0, 3, 4)])
         );
 
         let (mut editor, _) = run("ab\n\ncd", "lvjj");
-        let view = editor.view(size(9, 9));
+        let view = editor.view(9, 9);
         assert_eq!(
             view.selections,
             [span(0, 1, 3), span(1, 0, 1), span(2, 0, 2)]
         );
         // Nothing to show still yields a cursor cell and never panics.
-        let view = Editor::default().view(size(0, 0));
+        let view = Editor::default().view(0, 0);
         assert_eq!((view.lines.len(), view.cursors), (1, vec![span(0, 0, 1)]));
     }
 
     #[test]
     fn commands_and_unsupported_keys() {
-        assert_eq!(run("a", ":q<CR>").1, Effect::None, "unsaved changes stay");
-        assert_eq!(run("a", ":q!<CR>").1, Effect::Close);
+        assert_eq!(run("a", ":q<CR>").1, Effect::Close { force: false });
+        assert_eq!(run("a", ":q!<CR>").1, Effect::Close { force: true });
+        assert_eq!(run("a", "gT").1, Effect::Tab(-1));
+        assert_eq!(run("a", "dgt").0.message(), "Unsupported: dgt");
+        let split = Effect::Split {
+            vertical: true,
+            path: Some("b".into()),
+        };
+        assert_eq!(run("a", ":vs b<CR>").1, split);
         assert_eq!(run("a", ":wq<CR>").1, Effect::None, "there is no path");
         assert_eq!(run("a", ":e a b<CR>").1, Effect::Open("a b".into()));
         assert_eq!(run("a", ":e!<CR>").1, Effect::Reload);

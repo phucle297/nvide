@@ -52,7 +52,10 @@ fn a_file_is_opened_typed_into_and_saved_over_nrpc() -> Result<(), Box<dyn Error
         size,
         path: path.display().to_string(),
     })?;
-    assert_eq!((view.trace_id, view.lines[0].as_str()), (1, "world"));
+    assert_eq!(
+        (view.trace_id, view.panes[0].lines[0].as_str()),
+        (1, "world")
+    );
 
     let mut press = |code, text: &str| {
         client.key(&schema::KeyRequest {
@@ -65,7 +68,7 @@ fn a_file_is_opened_typed_into_and_saved_over_nrpc() -> Result<(), Box<dyn Error
     };
     let view = press(schema::KeyCode::Text, "ihello ")?;
     assert_eq!((view.mode, view.dirty), (schema::Mode::Insert, true));
-    assert_eq!(view.lines[0], "hello world");
+    assert_eq!(view.panes[0].lines[0], "hello world");
     press(schema::KeyCode::Escape, "")?;
     press(schema::KeyCode::Text, ":w")?;
     let view = press(schema::KeyCode::Enter, "")?;

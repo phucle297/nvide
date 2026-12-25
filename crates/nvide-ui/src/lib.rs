@@ -1,7 +1,7 @@
 //! Winit-owned UI, input routing, and core supervision.
 
-use nvide_ipc::schema::{self, EditorView, KeyCode, KeyRequest, Mode, ViewSize};
-use nvide_render::{Color, Highlight, Scene};
+use nvide_ipc::schema::{self, EditorView, KeyCode, KeyRequest, Mode, Pane, ViewSize};
+use nvide_render::{Block, Color, Highlight};
 use std::{
     collections::VecDeque,
     env,
@@ -30,6 +30,8 @@ const UNHEALTHY_MISSES: u8 = 3;
 const CURSOR_COLOR: Color = [130, 170, 255, 160];
 const SELECTION_COLOR: Color = [70, 90, 150, 160];
 const STATUS_COLOR: Color = [40, 46, 64, 255];
+const HEADER_COLOR: Color = [30, 34, 48, 255];
+const ACTIVE_TAB_COLOR: Color = [62, 72, 104, 255];
 const EDIT_STABILIZATION: Duration = Duration::from_secs(1);
 const EDIT_FINALIZER_DELAY: Duration = Duration::from_millis(50);
 const EDIT_SENTINELS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -160,41 +162,95 @@ fn text_size((rows, columns): (usize, usize)) -> ViewSize {
     }
 }
 
-/// Lays out a view above a status line on the last row.
+fn fill(row: usize, start: usize, end: usize, color: Color) -> Highlight {
+    Highlight {
+        row,
+        start,
+        end,
+        color,
+        caret: false,
+    }
+}
+
+/// Lays out the panes above a status line on the last row.
 fn scene(
     view: Option<&EditorView>,
     status: Option<&str>,
     (rows, columns): (usize, usize),
-) -> Scene {
-    let status_row = rows.saturating_sub(1);
-    let mut scene = Scene::default();
-    let mut status_line = status.unwrap_or_default().to_owned();
+) -> Vec<Block> {
+    let mut blocks = Vec::new();
     if let Some(view) = view {
-        scene.rows = view.lines.iter().take(status_row).cloned().collect();
-        let typing_command = view.mode == Mode::Command;
-        for (spans, color, caret) in [
-            (&view.selections, SELECTION_COLOR, false),
-            (&view.cursors, CURSOR_COLOR, view.mode == Mode::Insert),
-        ] {
-            if color == CURSOR_COLOR && typing_command {
-                continue;
-            }
-            scene.highlights.extend(
-                spans
-                    .iter()
-                    .filter(|span| usize::from(span.row) < status_row)
-                    .map(|span| Highlight {
-                        row: span.row.into(),
-                        start: span.start.into(),
-                        end: span.end.into(),
-                        color,
-                        caret,
-                    }),
-            );
+        for pane in &view.panes {
+            pane_blocks(pane, view.mode, &mut blocks);
         }
-        if typing_command {
-            status_line.clone_from(&view.command_line);
-        } else {
+    }
+    let mut status_block = status_line(view, status, columns);
+    status_block.row = rows.saturating_sub(1);
+    blocks.push(status_block);
+    blocks
+}
+
+fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
+    let (row, column) = (usize::from(pane.row), usize::from(pane.column));
+    let (rows, columns) = (usize::from(pane.rows), usize::from(pane.columns));
+    let tab = pane.active_tab;
+    blocks.push(Block {
+        row,
+        column,
+        columns,
+        lines: vec![pane.header.clone()],
+        highlights: vec![
+            fill(0, 0, columns, HEADER_COLOR),
+            fill(0, tab.start.into(), tab.end.into(), ACTIVE_TAB_COLOR),
+        ],
+    });
+    if column > 0 {
+        blocks.push(Block {
+            row,
+            column: column - 1,
+            columns: 1,
+            lines: Vec::new(),
+            highlights: (0..rows).map(|row| fill(row, 0, 1, HEADER_COLOR)).collect(),
+        });
+    }
+    let spans = |spans: &[schema::Span], color, caret| {
+        spans
+            .iter()
+            .map(|span| Highlight {
+                caret,
+                ..fill(span.row.into(), span.start.into(), span.end.into(), color)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut highlights = spans(&pane.selections, SELECTION_COLOR, false);
+    // While a command is typed, the caret is on the status line.
+    if mode != Mode::Command {
+        highlights.extend(spans(&pane.cursors, CURSOR_COLOR, mode == Mode::Insert));
+    }
+    blocks.push(Block {
+        row: row + 1,
+        column,
+        columns,
+        lines: pane.lines.clone(),
+        highlights,
+    });
+}
+
+fn status_line(view: Option<&EditorView>, status: Option<&str>, columns: usize) -> Block {
+    let mut highlights = vec![fill(0, 0, columns + 1, STATUS_COLOR)];
+    let line = match view {
+        Some(view) if view.mode == Mode::Command => {
+            // Keep the end of a long command visible, with room for the caret.
+            let length = view.command_line.chars().count();
+            let hidden = (length + 1).saturating_sub(columns);
+            let end = length - hidden;
+            highlights.push(Highlight {
+                caret: true,
+                ..fill(0, end, end + 1, CURSOR_COLOR)
+            });
+            view.command_line.chars().skip(hidden).collect()
+        }
+        Some(view) => {
             let mode = match view.mode {
                 Mode::Normal | Mode::Command => "NORMAL",
                 Mode::Insert => "INSERT",
@@ -203,44 +259,24 @@ fn scene(
             };
             let dirty = if view.dirty { " [+]" } else { "" };
             let notice = status.unwrap_or(&view.message);
-            status_line = format!(
+            format!(
                 "{mode}  {}{dirty}  {}:{}  {notice}",
                 view.title, view.line, view.column
-            );
+            )
         }
-        if typing_command {
-            // Keep the end of a long command visible, with room for the caret.
-            let length = status_line.chars().count();
-            let hidden = (length + 1).saturating_sub(columns);
-            status_line = status_line.chars().skip(hidden).collect();
-            scene.highlights.push(Highlight {
-                row: status_row,
-                start: length - hidden,
-                end: length - hidden + 1,
-                color: CURSOR_COLOR,
-                caret: true,
-            });
-        }
-    }
-    scene.rows.resize(status_row, String::new());
-    scene.rows.push(
-        status_line
+        None => status.unwrap_or_default().to_owned(),
+    };
+    Block {
+        row: 0,
+        column: 0,
+        columns: columns + 1,
+        lines: vec![line
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(columns)
-            .collect(),
-    );
-    scene.highlights.insert(
-        0,
-        Highlight {
-            row: status_row,
-            start: 0,
-            end: columns + 1,
-            color: STATUS_COLOR,
-            caret: false,
-        },
-    );
-    scene
+            .collect()],
+        highlights,
+    }
 }
 
 impl Drop for App {
@@ -2052,9 +2088,17 @@ mod tests {
         EditorView {
             trace_id: 1,
             version: 1,
-            lines: vec!["one".to_owned(), "two".to_owned()],
-            cursors: vec![span(0)],
-            selections: vec![span(1)],
+            panes: vec![Pane {
+                row: 0,
+                column: 31,
+                rows: 3,
+                columns: 8,
+                header: " a.rs + ".to_owned(),
+                active_tab: span(1),
+                lines: vec!["one".to_owned(), "two".to_owned()],
+                cursors: vec![span(0)],
+                selections: vec![span(1)],
+            }],
             mode,
             title: "a.rs".to_owned(),
             dirty: true,
@@ -2067,35 +2111,39 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_sits_below_the_text() {
+    fn panes_sit_above_the_status_line() {
         let shown = scene(Some(&view(Mode::Normal)), None, (4, 40));
+        let [header, separator, text, status] = shown.as_slice() else {
+            unreachable!("one pane needs four blocks: {shown:?}");
+        };
+        assert_eq!((header.row, header.column, header.columns), (0, 31, 8));
+        assert_eq!((separator.column, separator.highlights.len()), (30, 3));
+        assert_eq!((text.row, text.column), (1, 31));
+        assert_eq!(text.lines, ["one", "two"]);
         assert_eq!(
-            shown.rows,
-            ["one", "two", "", "NORMAL  a.rs [+]  3:4  saved"]
+            text.highlights,
+            [fill(0, 1, 2, SELECTION_COLOR), fill(0, 0, 1, CURSOR_COLOR)]
         );
-        let colors: Vec<_> = shown.highlights.iter().map(|h| (h.row, h.color)).collect();
-        assert_eq!(
-            colors,
-            [(3, STATUS_COLOR), (0, SELECTION_COLOR), (0, CURSOR_COLOR)]
-        );
-        assert!(!shown.highlights[2].caret);
-        let insert = scene(Some(&view(Mode::Insert)), Some("Core\ndegraded"), (2, 80));
-        assert!(insert.highlights[2].caret);
+        assert_eq!(status.row, 3);
+        assert_eq!(status.lines, ["NORMAL  a.rs [+]  3:4  saved"]);
+
+        let insert = scene(Some(&view(Mode::Insert)), Some("Core\ndegraded"), (4, 80));
+        assert!(insert[2].highlights[1].caret);
         // A UI notice replaces the core's message but not the text.
-        assert_eq!(insert.rows, ["one", "INSERT  a.rs [+]  3:4  Core degraded"]);
+        assert_eq!(insert[2].lines, ["one", "two"]);
+        assert_eq!(insert[3].lines, ["INSERT  a.rs [+]  3:4  Core degraded"]);
     }
 
     #[test]
     fn a_long_command_keeps_its_caret_visible() {
-        let shown = scene(Some(&view(Mode::Command)), None, (3, 5));
-        assert_eq!(shown.rows[2], "long");
-        assert_eq!(
-            shown.highlights.last().map(|h| (h.row, h.start)),
-            Some((2, 4))
-        );
+        let shown = scene(Some(&view(Mode::Command)), None, (4, 5));
+        assert_eq!(shown[2].highlights.len(), 1, "only the selection");
+        assert_eq!(shown[3].lines, ["long"]);
+        assert_eq!(shown[3].highlights[1].start, 4);
         // Nothing here may depend on the window being large enough.
-        assert_eq!(scene(None, Some("x"), (1, 1)).rows, ["x"]);
-        assert_eq!(scene(Some(&view(Mode::Command)), None, (1, 1)).rows, [""]);
+        assert_eq!(scene(None, Some("x"), (1, 1))[0].lines, ["x"]);
+        let tiny = status_line(Some(&view(Mode::Command)), None, 1);
+        assert_eq!(tiny.lines, [""]);
     }
 
     #[test]

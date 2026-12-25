@@ -118,18 +118,28 @@ struct Span {
   end @2 :UInt16;
 }
 
+struct Pane {
+  row @0 :UInt16;
+  column @1 :UInt16;
+  columns @2 :UInt16;
+  header @3 :Text;
+  activeTab @4 :Span;
+  lines @5 :List(Text);
+  cursors @6 :List(Span);
+  selections @7 :List(Span);
+  rows @8 :UInt16;
+}
+
 struct EditorView {
   traceId @0 :UInt64;
   version @1 :UInt64;
-  lines @2 :List(Text);
-  cursors @3 :List(Span);
-  selections @4 :List(Span);
-  mode @5 :Mode;
-  title @6 :Text;
-  dirty @7 :Bool;
-  message @8 :Text;
-  commandLine @9 :Text;
-  line @10 :UInt64;
-  column @11 :UInt64;
-  exit @12 :Bool;
+  panes @2 :List(Pane);
+  mode @3 :Mode;
+  title @4 :Text;
+  dirty @5 :Bool;
+  message @6 :Text;
+  commandLine @7 :Text;
+  line @8 :UInt64;
+  column @9 :UInt64;
+  exit @10 :Bool;
 }

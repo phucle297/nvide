@@ -1,79 +1,610 @@
-//! The open documents and the answers to NRPC 1.1 editor requests.
+//! The open documents, the windows showing them, and the answers to NRPC 1.1 requests.
 
 use crate::{
     document::Document,
     editor::{Editor, Effect, Key, Register},
+    explorer::{Choice, Explorer},
+    layout::{neighbour, Direction, Layout, Rect, WindowId},
 };
-use nvide_ipc::schema::{EditorView, KeyCode, KeyRequest, OpenRequest, ViewRequest, ViewSize};
-use std::path::Path;
+use nvide_buffer::Buffer;
+use nvide_ipc::schema::{
+    EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Span, ViewRequest, ViewSize,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+type DocumentId = usize;
+
+/// Bounds one view message well below the NRPC payload limit.
+const MAX_ROWS: u16 = 1_000;
+const MAX_COLUMNS: u16 = 2_000;
+const EXPLORER_COLUMNS: usize = 30;
+/// The smallest window a split may leave, including its header.
+const MIN_ROWS: usize = 3;
+const MIN_COLUMNS: usize = 10;
 
 #[derive(Default)]
-pub struct Workspace {
+struct Tab {
+    document: DocumentId,
     editor: Editor,
+}
+
+/// `tabs` is never empty and `active` is always a valid index.
+struct Window {
+    tabs: Vec<Tab>,
+    active: usize,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            tabs: vec![Tab::default()],
+            active: 0,
+        }
+    }
+}
+
+pub struct Workspace {
+    documents: BTreeMap<DocumentId, Document>,
+    windows: BTreeMap<WindowId, Window>,
+    layout: Layout,
+    focused: WindowId,
+    explorer: Option<Explorer>,
+    in_explorer: bool,
+    /// `Ctrl-W` was pressed and its direction has not arrived.
+    choosing_window: bool,
     register: Register,
+    message: String,
+    area: Rect,
+    next_id: usize,
     exit: bool,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        let mut workspace = Self {
+            documents: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            layout: Layout::Window(0),
+            focused: 0,
+            explorer: None,
+            in_explorer: false,
+            choosing_window: false,
+            register: Register::default(),
+            message: String::new(),
+            area: Rect::default(),
+            next_id: 1,
+            exit: false,
+        };
+        workspace.reset();
+        workspace
+    }
 }
 
 impl Workspace {
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
+        self.resize(request.size);
         for key in keys(request) {
-            match self.editor.handle(key, &mut self.register) {
-                Effect::None => {}
-                Effect::Open(path) => self.open_path(&path),
-                Effect::Reload => self.reload(),
-                Effect::Close => self.exit = true,
-            }
+            self.message.clear();
+            self.press(key);
         }
-        self.answer(request.trace_id, request.size)
+        self.answer(request.trace_id)
     }
 
     pub fn view(&mut self, request: &ViewRequest) -> EditorView {
+        self.resize(request.size);
         if request.close {
-            if self.editor.document().is_dirty() {
-                self.editor
-                    .set_message("unsaved changes; use :w to save or :q! to discard");
-            } else {
-                self.exit = true;
-            }
+            self.close_all(false);
         }
-        self.answer(request.trace_id, request.size)
+        self.answer(request.trace_id)
     }
 
     pub fn open(&mut self, request: &OpenRequest) -> EditorView {
-        self.open_path(request.path.as_ref());
-        self.answer(request.trace_id, request.size)
-    }
-
-    fn answer(&mut self, trace_id: u64, size: ViewSize) -> EditorView {
-        EditorView {
-            trace_id,
-            exit: self.exit,
-            ..self.editor.view(size)
+        self.resize(request.size);
+        let path = Path::new(&request.path);
+        if path.is_dir() {
+            self.show_explorer(path);
+        } else {
+            self.open_path(path);
         }
+        self.answer(request.trace_id)
     }
 
-    fn open_path(&mut self, path: &Path) {
-        if self.editor.document().is_dirty() {
-            self.editor
-                .set_message("unsaved changes; use :w to save or :e! to discard");
+    // Input
+
+    fn press(&mut self, key: Key) {
+        if std::mem::take(&mut self.choosing_window) {
+            self.choose_window(key);
             return;
         }
-        self.replace(path);
+        let normal = self.in_explorer || self.tab().editor.mode() == Mode::Normal;
+        match key {
+            Key::Ctrl('w') if normal => self.choosing_window = true,
+            Key::Ctrl('e') if normal => self.toggle_explorer(),
+            _ if self.in_explorer => self.explorer_key(key),
+            _ => {
+                let effect = self.edit(|editor, register| editor.handle(key, register));
+                self.run(effect);
+            }
+        }
+    }
+
+    fn run(&mut self, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Open(path) => {
+                self.open_path(&path);
+            }
+            Effect::Reload => self.reload(),
+            Effect::Close { force } => self.close_tab(force),
+            Effect::CloseAll { force } => self.close_all(force),
+            Effect::SaveAll => self.save_all(),
+            Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
+            Effect::Tab(step) => {
+                let window = self.window_mut();
+                let count = window.tabs.len() as isize;
+                window.active = (window.active as isize + step).rem_euclid(count) as usize;
+            }
+        }
+    }
+
+    fn choose_window(&mut self, key: Key) {
+        let direction = match key {
+            Key::Char('h') | Key::Left => Direction::Left,
+            Key::Char('j') | Key::Down => Direction::Down,
+            Key::Char('k') | Key::Up => Direction::Up,
+            Key::Char('l') | Key::Right => Direction::Right,
+            Key::Char('w') | Key::Ctrl('w') => {
+                let placed = self.place();
+                let at = placed.iter().position(|(id, _)| *id == self.focused);
+                self.focused = placed[at.map_or(0, |at| (at + 1) % placed.len())].0;
+                self.in_explorer = false;
+                return;
+            }
+            Key::Escape => return,
+            _ => {
+                self.message = "Unsupported: Ctrl-W with that key".to_owned();
+                return;
+            }
+        };
+        if self.in_explorer {
+            self.in_explorer = direction != Direction::Right;
+        } else if let Some(window) = neighbour(&self.place(), self.focused, direction) {
+            self.focused = window;
+        } else if direction == Direction::Left && self.explorer.is_some() {
+            self.in_explorer = true;
+        }
+    }
+
+    // Documents and windows
+
+    fn new_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Goes back to one window with an empty document.
+    fn reset(&mut self) {
+        let (document, window) = (self.new_id(), self.new_id());
+        self.documents.insert(document, Document::default());
+        let tab = Tab {
+            document,
+            editor: Editor::default(),
+        };
+        self.windows = BTreeMap::from([(
+            window,
+            Window {
+                tabs: vec![tab],
+                active: 0,
+            },
+        )]);
+        self.layout = Layout::Window(window);
+        self.focused = window;
+    }
+
+    // `focused` always names a window: `reset` and `split` create it, and `close_tab` moves it.
+    fn window(&self) -> &Window {
+        &self.windows[&self.focused]
+    }
+
+    fn window_mut(&mut self) -> &mut Window {
+        self.windows.entry(self.focused).or_default()
+    }
+
+    fn tab(&self) -> &Tab {
+        let window = self.window();
+        &window.tabs[window.active]
+    }
+
+    /// Runs `act` on the focused editor with its document in place.
+    fn edit<T>(&mut self, act: impl FnOnce(&mut Editor, &mut Register) -> T) -> T {
+        let mut register = std::mem::take(&mut self.register);
+        let id = self.focused;
+        let result = self.edit_window(id, |editor| act(editor, &mut register));
+        self.register = register;
+        result
+    }
+
+    fn edit_window<T>(&mut self, id: WindowId, act: impl FnOnce(&mut Editor) -> T) -> T {
+        let window = self.windows.entry(id).or_default();
+        let tab = &mut window.tabs[window.active];
+        let document = self.documents.entry(tab.document).or_default();
+        tab.editor.with_document(document, act)
+    }
+
+    /// Finds or reads a file. Failures become the message.
+    fn load(&mut self, path: &Path) -> Option<DocumentId> {
+        let absolute = std::path::absolute(path).ok();
+        let open = self
+            .documents
+            .iter()
+            .find(|(_, document)| absolute.is_some() && document.path() == absolute.as_deref());
+        if let Some((&id, _)) = open {
+            return Some(id);
+        }
+        match Document::open(path) {
+            Ok(document) => {
+                let id = self.new_id();
+                self.documents.insert(id, document);
+                Some(id)
+            }
+            Err(error) => {
+                self.message = error.to_string();
+                None
+            }
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) -> bool {
+        let Some(document) = self.load(path) else {
+            return false;
+        };
+        self.in_explorer = false;
+        let window = self.window_mut();
+        if let Some(at) = window.tabs.iter().position(|t| t.document == document) {
+            window.active = at;
+            return true;
+        }
+        let tab = Tab {
+            document,
+            editor: Editor::default(),
+        };
+        let active = window.active;
+        let current = window.tabs[active].document;
+        if self.is_untouched(current) {
+            // An untouched empty document gives its tab to the first file.
+            self.window_mut().tabs[active] = tab;
+            self.drop_unused(current);
+        } else {
+            let window = self.window_mut();
+            window.tabs.insert(active + 1, tab);
+            window.active += 1;
+        }
+        true
+    }
+
+    fn is_untouched(&self, id: DocumentId) -> bool {
+        self.documents.get(&id).is_some_and(|document| {
+            document.path().is_none() && !document.is_dirty() && document.buffer().len_chars() == 0
+        })
+    }
+
+    fn uses(&self, document: DocumentId) -> usize {
+        self.windows
+            .values()
+            .flat_map(|window| &window.tabs)
+            .filter(|tab| tab.document == document)
+            .count()
+    }
+
+    fn drop_unused(&mut self, document: DocumentId) {
+        if self.uses(document) == 0 {
+            self.documents.remove(&document);
+        }
     }
 
     /// Discards changes and reads the file again.
     fn reload(&mut self) {
-        match self.editor.document().path().map(Path::to_owned) {
-            Some(path) => self.replace(&path),
-            None => self.editor.set_message("no file to reload"),
+        let id = self.tab().document;
+        let path = self.documents.get(&id).and_then(Document::path);
+        let Some(path) = path.map(Path::to_owned) else {
+            self.message = "no file to reload".to_owned();
+            return;
+        };
+        match Document::open(&path) {
+            Ok(document) => {
+                self.documents.insert(id, document);
+            }
+            Err(error) => self.message = error.to_string(),
         }
     }
 
-    fn replace(&mut self, path: &Path) {
-        match Document::open(path) {
-            Ok(document) => self.editor = Editor::new(document),
-            Err(error) => self.editor.set_message(error.to_string()),
+    fn split(&mut self, vertical: bool, path: Option<&Path>) {
+        let here = self.place().into_iter().find(|(id, _)| *id == self.focused);
+        let fits = here.is_some_and(|(_, rect)| {
+            if vertical {
+                rect.columns > MIN_COLUMNS * 2
+            } else {
+                rect.rows >= MIN_ROWS * 2
+            }
+        });
+        if !fits {
+            self.message = "no room for another window".to_owned();
+            return;
         }
+        let document = match path {
+            Some(path) => match self.load(path) {
+                Some(document) => document,
+                None => return,
+            },
+            None => self.tab().document,
+        };
+        let editor = if document == self.tab().document {
+            self.tab().editor.same_place()
+        } else {
+            Editor::default()
+        };
+        let window = self.new_id();
+        self.windows.insert(
+            window,
+            Window {
+                tabs: vec![Tab { document, editor }],
+                active: 0,
+            },
+        );
+        self.layout.split(self.focused, window, vertical);
+        self.focused = window;
+    }
+
+    fn close_tab(&mut self, force: bool) {
+        let document = self.tab().document;
+        let dirty = self
+            .documents
+            .get(&document)
+            .is_some_and(Document::is_dirty);
+        if dirty && !force && self.uses(document) == 1 {
+            self.message = "unsaved changes; :w saves, :q! discards".to_owned();
+            return;
+        }
+        let window = self.window_mut();
+        window.tabs.remove(window.active);
+        window.active = window.active.min(window.tabs.len().saturating_sub(1));
+        if window.tabs.is_empty() {
+            let closed = self.focused;
+            self.windows.remove(&closed);
+            // The window before the closed one takes the focus.
+            let placed = self.place();
+            let at = placed.iter().position(|(id, _)| *id == closed).unwrap_or(0);
+            let next = placed
+                .get(if at > 0 { at - 1 } else { 1 })
+                .map(|(id, _)| *id);
+            let layout = std::mem::replace(&mut self.layout, Layout::Window(closed));
+            match (layout.without(closed), next) {
+                (Some(layout), Some(next)) => {
+                    self.layout = layout;
+                    self.focused = next;
+                }
+                _ => {
+                    self.reset();
+                    self.exit = true;
+                }
+            }
+        }
+        self.drop_unused(document);
+    }
+
+    fn close_all(&mut self, force: bool) {
+        let dirty = self.documents.values().find(|d| d.is_dirty());
+        match dirty {
+            Some(document) if !force => {
+                self.message = format!(
+                    "unsaved changes in {}; :wa saves, :qa! discards",
+                    title(document)
+                );
+            }
+            _ => self.exit = true,
+        }
+    }
+
+    fn save_all(&mut self) {
+        let mut saved = 0;
+        let mut failures = Vec::new();
+        for document in self.documents.values_mut().filter(|d| d.is_dirty()) {
+            match document.save(false) {
+                Ok(()) => saved += 1,
+                Err(error) => failures.push(format!("{}: {error}", title(document))),
+            }
+        }
+        self.message = if failures.is_empty() {
+            format!("saved {saved} files")
+        } else {
+            format!("not saved: {}", failures.join("; "))
+        };
+    }
+
+    // Explorer
+
+    fn show_explorer(&mut self, root: &Path) {
+        match Explorer::new(root) {
+            Ok(explorer) => {
+                self.explorer = Some(explorer);
+                self.in_explorer = true;
+            }
+            Err(error) => self.message = format!("{}: {error}", root.display()),
+        }
+    }
+
+    fn toggle_explorer(&mut self) {
+        if self.in_explorer {
+            self.explorer = None;
+            self.in_explorer = false;
+        } else if self.explorer.is_some() {
+            self.in_explorer = true;
+        } else {
+            self.show_explorer(&PathBuf::from("."));
+        }
+    }
+
+    fn explorer_key(&mut self, key: Key) {
+        let choice = match self.explorer.as_mut() {
+            Some(explorer) => explorer.handle(key),
+            None => Choice::Leave,
+        };
+        match choice {
+            Choice::None => {}
+            Choice::Open(path) => {
+                self.open_path(&path);
+            }
+            Choice::Leave => self.in_explorer = false,
+            Choice::Report(problem) => self.message = problem,
+        }
+    }
+
+    // Presentation
+
+    fn resize(&mut self, size: ViewSize) {
+        self.area = Rect {
+            row: 0,
+            column: 0,
+            rows: size.rows.clamp(1, MAX_ROWS).into(),
+            columns: size.columns.clamp(1, MAX_COLUMNS).into(),
+        };
+    }
+
+    /// The explorer's width, which never takes more than half the screen.
+    fn explorer_columns(&self) -> usize {
+        if self.explorer.is_some() {
+            EXPLORER_COLUMNS.min(self.area.columns / 2)
+        } else {
+            0
+        }
+    }
+
+    fn place(&self) -> Vec<(WindowId, Rect)> {
+        let taken = match self.explorer_columns() {
+            0 => 0,
+            columns => columns + 1,
+        };
+        self.layout.place(Rect {
+            column: taken,
+            columns: self.area.columns.saturating_sub(taken),
+            ..self.area
+        })
+    }
+
+    fn answer(&mut self, trace_id: u64) -> EditorView {
+        let mut panes = Vec::new();
+        let explorer_columns = self.explorer_columns();
+        if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {
+            let rect = Rect {
+                columns: explorer_columns,
+                ..self.area
+            };
+            let visible = explorer.view(rect.rows - 1, rect.columns, self.in_explorer);
+            panes.push(Pane {
+                cursors: visible.cursors,
+                selections: visible.selections,
+                lines: visible.lines,
+                ..pane(rect, &[explorer.title()], 0)
+            });
+        }
+        for (id, rect) in self.place() {
+            // A window squeezed to nothing keeps its state and shows again when there is room.
+            if rect.columns == 0 || rect.rows == 0 {
+                continue;
+            }
+            let focused = id == self.focused && !self.in_explorer;
+            let visible = self.edit_window(id, |editor| editor.view(rect.rows - 1, rect.columns));
+            let Some(window) = self.windows.get(&id) else {
+                continue;
+            };
+            let titles: Vec<String> = window
+                .tabs
+                .iter()
+                .filter_map(|tab| self.documents.get(&tab.document))
+                .map(|document| {
+                    let mark = if document.is_dirty() { " +" } else { "" };
+                    format!("{}{mark}", title(document))
+                })
+                .collect();
+            let mut shown = pane(rect, &titles, window.active);
+            if rect.rows > 1 {
+                shown.lines = visible.lines;
+                shown.selections = visible.selections;
+                if focused {
+                    shown.cursors = visible.cursors;
+                }
+            }
+            panes.push(shown);
+        }
+        let (line, column) = self.edit(|editor, _| editor.position());
+        let tab = self.tab();
+        let document = self.documents.get(&tab.document);
+        let message = if self.message.is_empty() {
+            tab.editor.message()
+        } else {
+            &self.message
+        };
+        EditorView {
+            trace_id,
+            version: document.map_or(0, |document| document.buffer().version()),
+            panes,
+            mode: tab.editor.mode(),
+            title: document.map(title).unwrap_or_default(),
+            dirty: document.is_some_and(Document::is_dirty),
+            message: message.to_owned(),
+            command_line: tab.editor.command_line().to_owned(),
+            line: line as u64,
+            column: column as u64,
+            exit: self.exit,
+        }
+    }
+}
+
+fn title(document: &Document) -> String {
+    document.path().map_or_else(
+        || "Untitled".to_owned(),
+        |path| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        },
+    )
+}
+
+/// A pane with its header. The header scrolls so the active title is visible.
+fn pane(rect: Rect, titles: &[String], active: usize) -> Pane {
+    let cells = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
+    let mut header = String::new();
+    let mut range = 0..0;
+    for (index, title) in titles.iter().enumerate() {
+        let start = header.chars().count();
+        header.extend(format!(" {title} ").chars().map(|c| {
+            if c.is_control() {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        }));
+        if index == active {
+            range = start..header.chars().count();
+        }
+    }
+    let hidden = range.end.saturating_sub(rect.columns).min(range.start);
+    Pane {
+        row: cells(rect.row),
+        column: cells(rect.column),
+        rows: cells(rect.rows),
+        columns: cells(rect.columns),
+        header: header.chars().skip(hidden).take(rect.columns).collect(),
+        active_tab: Span {
+            row: 0,
+            start: cells(range.start - hidden),
+            end: cells((range.end - hidden).min(rect.columns)),
+        },
+        ..Pane::default()
     }
 }
 
@@ -100,21 +631,26 @@ fn keys(request: &KeyRequest) -> Vec<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvide_buffer::Buffer;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     const SIZE: ViewSize = ViewSize {
         rows: 10,
-        columns: 80,
+        columns: 81,
     };
 
-    fn press(workspace: &mut Workspace, code: KeyCode, text: &str) -> EditorView {
+    fn send(workspace: &mut Workspace, code: KeyCode, text: &str, ctrl: bool) -> EditorView {
         workspace.key(&KeyRequest {
             trace_id: 1,
             size: SIZE,
             code,
             text: text.to_owned(),
-            ctrl: false,
+            ctrl,
         })
+    }
+
+    fn press(workspace: &mut Workspace, code: KeyCode, text: &str) -> EditorView {
+        send(workspace, code, text, false)
     }
 
     fn command(workspace: &mut Workspace, line: &str) -> EditorView {
@@ -122,9 +658,29 @@ mod tests {
         press(workspace, KeyCode::Enter, "")
     }
 
+    fn choose(workspace: &mut Workspace, key: &str) -> EditorView {
+        send(workspace, KeyCode::Text, "w", true);
+        press(workspace, KeyCode::Text, key)
+    }
+
+    fn close_window(workspace: &mut Workspace) -> EditorView {
+        workspace.view(&ViewRequest {
+            trace_id: 8,
+            size: SIZE,
+            close: true,
+        })
+    }
+
+    fn directory(name: &str) -> std::io::Result<PathBuf> {
+        let path = std::env::temp_dir().join(format!("nvide-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(path)
+    }
+
     #[test]
-    fn a_file_is_edited_saved_reloaded_and_closed() -> Result<(), Box<dyn std::error::Error>> {
-        let path = std::env::temp_dir().join(format!("nvide-workspace-{}.txt", std::process::id()));
+    fn a_file_is_edited_saved_reloaded_and_closed() -> TestResult {
+        let directory = directory("workspace-file")?;
+        let path = directory.join("a.txt");
         std::fs::write(&path, "one\n")?;
         let mut workspace = Workspace::default();
         let view = workspace.open(&OpenRequest {
@@ -133,33 +689,31 @@ mod tests {
             path: path.display().to_string(),
         });
         assert_eq!((view.trace_id, view.dirty), (7, false));
-        assert_eq!(view.lines, ["one", ""]);
+        assert_eq!(view.panes.len(), 1);
+        assert_eq!(view.panes[0].lines, ["one", ""]);
+        assert_eq!(view.panes[0].header, " a.txt ");
 
         let view = press(&mut workspace, KeyCode::Text, "ix");
         assert!(view.dirty);
         press(&mut workspace, KeyCode::Escape, "");
-        let close = ViewRequest {
-            trace_id: 8,
-            size: SIZE,
-            close: true,
-        };
-        let view = workspace.view(&close);
-        assert!(!view.exit && view.message.starts_with("unsaved changes"));
-        let view = command(&mut workspace, ":e other");
-        assert!(view.message.starts_with("unsaved changes"));
+        for view in [close_window(&mut workspace), command(&mut workspace, ":q")] {
+            assert!(!view.exit && view.message.starts_with("unsaved changes"));
+        }
 
         std::fs::write(&path, "theirs\n")?;
         let view = command(&mut workspace, ":w");
         assert!(view.dirty && view.message.contains("changed on disk"));
         let view = command(&mut workspace, ":e!");
-        assert_eq!((view.lines[0].as_str(), view.dirty), ("theirs", false));
+        assert_eq!(
+            (view.panes[0].lines[0].as_str(), view.dirty),
+            ("theirs", false)
+        );
 
         press(&mut workspace, KeyCode::Text, "x");
         let view = command(&mut workspace, ":wq");
         assert!(view.exit);
         assert_eq!(std::fs::read_to_string(&path)?, "heirs\n");
-        assert_eq!(workspace.editor.document().buffer().text(), "heirs\n");
-        std::fs::remove_file(path)?;
+        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -170,5 +724,131 @@ mod tests {
         assert!(view.message.contains("not a regular file"));
         assert_eq!(view.title, "Untitled");
         assert!(!view.exit);
+        assert!(close_window(&mut workspace).exit);
+    }
+
+    #[test]
+    fn tabs_open_switch_and_close() -> TestResult {
+        let directory = directory("workspace-tabs")?;
+        let open = |name: &str| format!(":e {}", directory.join(name).display());
+        let mut workspace = Workspace::default();
+        command(&mut workspace, &open("a"));
+        let view = command(&mut workspace, &open("b"));
+        assert_eq!(view.panes[0].header, " a  b ");
+        assert_eq!(
+            (view.panes[0].active_tab.start, view.panes[0].active_tab.end),
+            (3, 6)
+        );
+        assert_eq!(press(&mut workspace, KeyCode::Text, "gt").title, "a");
+        assert_eq!(press(&mut workspace, KeyCode::Text, "gT").title, "b");
+        let view = command(&mut workspace, &open("a"));
+        assert_eq!(
+            (view.title.as_str(), view.panes[0].header.as_str()),
+            ("a", " a  b ")
+        );
+
+        // The other tab's changes stop the window from closing, but not this tab.
+        press(&mut workspace, KeyCode::Text, "gtix");
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "gt");
+        assert!(close_window(&mut workspace).message.contains("in b"));
+        let view = command(&mut workspace, ":q");
+        assert_eq!((view.title.as_str(), view.exit), ("b", false));
+        let view = command(&mut workspace, ":wa");
+        assert_eq!(
+            (view.message.as_str(), view.dirty),
+            ("saved 1 files", false)
+        );
+        assert_eq!(std::fs::read_to_string(directory.join("b"))?, "x");
+        assert!(command(&mut workspace, ":q").exit);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn splits_share_text_but_not_cursors() {
+        let mut workspace = Workspace::default();
+        press(&mut workspace, KeyCode::Text, "ione");
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = command(&mut workspace, ":vs");
+        assert_eq!(view.panes.len(), 2);
+        assert_eq!((view.panes[1].column, view.panes[1].columns), (41, 40));
+        assert!(view.panes[0].cursors.is_empty() && !view.panes[1].cursors.is_empty());
+
+        press(&mut workspace, KeyCode::Text, "0iab");
+        let view = press(&mut workspace, KeyCode::Escape, "");
+        assert_eq!(view.panes[0].lines, view.panes[1].lines);
+        assert_eq!(view.panes[0].lines, ["abone"]);
+        // Undo in the other window works, and its cursor stays inside the shorter text.
+        let view = choose(&mut workspace, "h");
+        assert_eq!(view.panes[0].cursors[0].start, 2);
+        let view = press(&mut workspace, KeyCode::Text, "2u");
+        assert_eq!(view.panes[1].lines, [""]);
+        choose(&mut workspace, "l");
+
+        // Closing one of two windows on a changed file loses nothing.
+        press(&mut workspace, KeyCode::Text, "ix");
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = command(&mut workspace, ":q");
+        assert_eq!((view.panes.len(), view.exit), (1, false));
+        assert_eq!(view.panes[0].lines, ["x"]);
+        let view = command(&mut workspace, ":q");
+        assert!(!view.exit && view.message.starts_with("unsaved"));
+        assert!(command(&mut workspace, ":q!").exit);
+    }
+
+    #[test]
+    fn windows_need_room_and_survive_a_tiny_screen() {
+        let mut workspace = Workspace::default();
+        for _ in 0..9 {
+            command(&mut workspace, ":sp");
+        }
+        let view = command(&mut workspace, ":sp");
+        assert_eq!(view.message, "no room for another window");
+        assert!(view.panes.len() > 1);
+        assert!(view.panes.iter().all(|pane| pane.rows >= 2));
+        let tiny = ViewRequest {
+            trace_id: 1,
+            size: ViewSize {
+                rows: 0,
+                columns: 0,
+            },
+            close: false,
+        };
+        workspace.view(&tiny);
+        send(&mut workspace, KeyCode::Text, "e", true);
+        assert!(!workspace.view(&tiny).exit);
+        for _ in 0..12 {
+            choose(&mut workspace, "w");
+        }
+        assert!(!press(&mut workspace, KeyCode::Escape, "").panes.is_empty());
+    }
+
+    #[test]
+    fn the_explorer_opens_files_beside_itself() -> TestResult {
+        let directory = directory("workspace-explorer")?;
+        std::fs::write(directory.join("a.txt"), "text")?;
+        let mut workspace = Workspace::default();
+        let view = workspace.open(&OpenRequest {
+            trace_id: 1,
+            size: SIZE,
+            path: directory.display().to_string(),
+        });
+        assert_eq!(view.panes[0].lines, ["  a.txt"]);
+        assert_eq!((view.panes[1].column, view.panes[1].columns), (31, 50));
+        assert!(view.panes[1].cursors.is_empty());
+
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert_eq!(view.panes[1].lines, ["text"]);
+        assert!(view.panes[0].selections.is_empty());
+        let view = choose(&mut workspace, "h");
+        assert_eq!(view.panes[0].selections.len(), 1);
+        // Leaving keeps the tree; the toggle key removes it.
+        assert_eq!(press(&mut workspace, KeyCode::Escape, "").panes.len(), 2);
+        send(&mut workspace, KeyCode::Text, "e", true);
+        let view = send(&mut workspace, KeyCode::Text, "e", true);
+        assert_eq!(view.panes.len(), 1);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 }

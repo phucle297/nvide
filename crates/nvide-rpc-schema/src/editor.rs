@@ -38,21 +38,35 @@ pub struct OpenRequest {
 }
 
 /// Character columns `start..end` of one visible row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Span {
     pub row: u16,
     pub start: u16,
     pub end: u16,
 }
 
+/// A rectangle of cells: one header row, then text. Span rows count from the first text row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Pane {
+    pub row: u16,
+    pub column: u16,
+    /// Rows including the header.
+    pub rows: u16,
+    pub columns: u16,
+    pub header: String,
+    /// The part of the header naming what the pane shows.
+    pub active_tab: Span,
+    pub lines: Vec<String>,
+    /// Empty when the pane is not focused.
+    pub cursors: Vec<Span>,
+    pub selections: Vec<Span>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditorView {
     pub trace_id: u64,
     pub version: u64,
-    pub lines: Vec<String>,
-    /// The visible cursors; the primary one is first when it is visible.
-    pub cursors: Vec<Span>,
-    pub selections: Vec<Span>,
+    pub panes: Vec<Pane>,
     pub mode: Mode,
     pub title: String,
     pub dirty: bool,
@@ -149,35 +163,41 @@ pub fn decode_open(bytes: &[u8]) -> Result<OpenRequest, SchemaError> {
     })
 }
 
+fn set_span(mut builder: nrpc_capnp::span::Builder<'_>, span: Span) {
+    builder.set_row(span.row);
+    builder.set_start(span.start);
+    builder.set_end(span.end);
+}
+
+fn span(reader: nrpc_capnp::span::Reader<'_>) -> Span {
+    Span {
+        row: reader.get_row(),
+        start: reader.get_start(),
+        end: reader.get_end(),
+    }
+}
+
 type SpanList<'a> = capnp::struct_list::Builder<'a, nrpc_capnp::span::Owned>;
 
 fn set_spans(mut list: SpanList<'_>, spans: &[Span]) {
-    for (index, span) in (0..).zip(spans) {
-        let mut item = list.reborrow().get(index);
-        item.set_row(span.row);
-        item.set_start(span.start);
-        item.set_end(span.end);
+    for (index, &span) in (0..).zip(spans) {
+        set_span(list.reborrow().get(index), span);
     }
 }
 
 fn spans(
     list: capnp::Result<capnp::struct_list::Reader<'_, nrpc_capnp::span::Owned>>,
 ) -> Result<Vec<Span>, SchemaError> {
-    Ok(list?
-        .iter()
-        .map(|span| Span {
-            row: span.get_row(),
-            start: span.get_start(),
-            end: span.get_end(),
-        })
-        .collect())
+    Ok(list?.iter().map(span).collect())
 }
 
-pub fn encode_editor_view(value: &EditorView) -> Result<Vec<u8>, SchemaError> {
-    let mut message = capnp::message::Builder::new_default();
-    let mut root = message.init_root::<nrpc_capnp::editor_view::Builder<'_>>();
-    root.set_trace_id(value.trace_id);
-    root.set_version(value.version);
+fn set_pane(mut root: nrpc_capnp::pane::Builder<'_>, value: &Pane) -> Result<(), SchemaError> {
+    root.set_row(value.row);
+    root.set_column(value.column);
+    root.set_rows(value.rows);
+    root.set_columns(value.columns);
+    root.set_header(value.header.as_str());
+    set_span(root.reborrow().init_active_tab(), value.active_tab);
     let mut lines = root.reborrow().init_lines(length(value.lines.len())?);
     for (index, line) in (0..).zip(&value.lines) {
         lines.set(index, line.as_str());
@@ -186,6 +206,36 @@ pub fn encode_editor_view(value: &EditorView) -> Result<Vec<u8>, SchemaError> {
     set_spans(root.reborrow().init_cursors(count), &value.cursors);
     let count = length(value.selections.len())?;
     set_spans(root.reborrow().init_selections(count), &value.selections);
+    Ok(())
+}
+
+fn pane(root: nrpc_capnp::pane::Reader<'_>) -> Result<Pane, SchemaError> {
+    Ok(Pane {
+        row: root.get_row(),
+        column: root.get_column(),
+        rows: root.get_rows(),
+        columns: root.get_columns(),
+        header: text(root.get_header())?,
+        active_tab: span(root.get_active_tab()?),
+        lines: root
+            .get_lines()?
+            .iter()
+            .map(text)
+            .collect::<Result<_, _>>()?,
+        cursors: spans(root.get_cursors())?,
+        selections: spans(root.get_selections())?,
+    })
+}
+
+pub fn encode_editor_view(value: &EditorView) -> Result<Vec<u8>, SchemaError> {
+    let mut message = capnp::message::Builder::new_default();
+    let mut root = message.init_root::<nrpc_capnp::editor_view::Builder<'_>>();
+    root.set_trace_id(value.trace_id);
+    root.set_version(value.version);
+    let mut panes = root.reborrow().init_panes(length(value.panes.len())?);
+    for (index, pane) in (0..).zip(&value.panes) {
+        set_pane(panes.reborrow().get(index), pane)?;
+    }
     root.set_mode(value.mode);
     root.set_title(value.title.as_str());
     root.set_dirty(value.dirty);
@@ -203,13 +253,11 @@ pub fn decode_editor_view(bytes: &[u8]) -> Result<EditorView, SchemaError> {
     Ok(EditorView {
         trace_id: root.get_trace_id(),
         version: root.get_version(),
-        lines: root
-            .get_lines()?
+        panes: root
+            .get_panes()?
             .iter()
-            .map(text)
+            .map(pane)
             .collect::<Result<_, _>>()?,
-        cursors: spans(root.get_cursors())?,
-        selections: spans(root.get_selections())?,
         mode: root.get_mode().map_err(|_| SchemaError::UnknownEnum)?,
         title: text(root.get_title())?,
         dirty: root.get_dirty(),
@@ -262,9 +310,20 @@ mod tests {
         let view = EditorView {
             trace_id: 4,
             version: 5,
-            lines: vec!["fn main() {}".to_owned(), String::new()],
-            cursors: vec![span(0)],
-            selections: vec![span(0), span(1)],
+            panes: vec![
+                Pane {
+                    row: 1,
+                    column: 2,
+                    rows: 3,
+                    columns: 4,
+                    header: "a.rs".to_owned(),
+                    active_tab: span(0),
+                    lines: vec!["fn main() {}".to_owned(), String::new()],
+                    cursors: vec![span(0)],
+                    selections: vec![span(0), span(1)],
+                },
+                Pane::default(),
+            ],
             mode: Mode::VisualLine,
             title: "a.rs".to_owned(),
             dirty: true,
