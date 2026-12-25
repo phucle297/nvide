@@ -117,7 +117,7 @@ The gates are ordered. Workspace implementation is blocked until P0.1 and the P0
 | P1.3 | Dogfood/startup protocol: reference laptop, workload, cold-cache definition, build command, warmup, samples, aggregation, coding-time capture, and pass rule | Performance owner | Phase lead + independent reviewer | Phase 1 exit metrics |
 | P1.4 | ADR resolving Phase 1 in-process/config-only Lua versus the Phase 3 isolated plugin host, including load-order behavior before plugins exist and whether any Lua/settings surface becomes stable | Tech lead | ADR acceptance rule | Lua config implementation; ADR-0015 mapping if stability is declared |
 
-**Gate status (2026-12-25):** P1.1–P1.4 are written in `docs/phase-1/` and ADR-0024, with ADR-0025 covering the wire changes. The project owner directed implementation to proceed before review. No independent reviewer has approved them, so P1-E1 and Phase 1 exit remain blocked.
+**Gate status (2026-12-25):** P1.1–P1.4 are written in `docs/phase-1/` and ADR-0024, with ADR-0025 covering the wire changes. The project owner directed implementation to proceed before review. No independent reviewer has approved them, so P1-E1 and Phase 1 exit remain blocked. P1-R1–P1-R7 are implemented; `docs/evidence/phase-1.md` maps them to tests and lists the missing dogfood and cold-start evidence.
 
 #### Requirement checklist
 

@@ -1,0 +1,48 @@
+# Phase 1 evidence ledger
+
+Status: OPEN — IMPLEMENTATION COMPLETE, INDEPENDENT REVIEW, DOGFOOD, AND COLD-START EVIDENCE PENDING
+
+Prepared-by principals: `agent:claude-code`
+
+This ledger maps P1-E1 to what can be run. No reviewer has judged it. It does not claim the Phase 1 exit.
+
+Every test below runs on Windows x64, macOS arm64, macOS x64, and Linux x64 in [`ci.yml`](../../.github/workflows/ci.yml) with:
+
+```bash
+cargo test --workspace --all-targets --all-features --locked
+```
+
+| Requirement | Evidence | Commit | CI run | Reviewer |
+| --- | --- | --- | --- | --- |
+| `P1-R1`, `P1-A1` | `document::tests::*` in [`document.rs`](../../crates/nvide-core/src/document.rs): dirty transitions, `a_failed_save_stays_dirty_and_leaves_the_file`, `an_external_change_is_never_overwritten_silently`. `a_file_is_opened_typed_into_and_saved_over_nrpc` in [`lifecycle.rs`](../../crates/nvide-core/tests/lifecycle.rs) | `6c5ef98`, `8606f3e` | [51764827521](https://github.com/phucle297/nvide/actions/runs/51764827521) | PENDING |
+| `P1-R2`, `P1-A1` | `editor::tests::*` in [`editor.rs`](../../crates/nvide-core/src/editor.rs), including `many_cursors_edit_in_one_undo_node` and `commands_and_unsupported_keys`. `composed_text_shows_at_the_caret_before_it_is_typed` in [`nvide-ui`](../../crates/nvide-ui/src/lib.rs). Unsupported list: [P1.1](../phase-1/P1.1-modal-actions.md) | `4f17cc8`, `8606f3e` | [51764827521](https://github.com/phucle297/nvide/actions/runs/51764827521) | PENDING |
+| `P1-R3`, `P1-A2` | `layout::tests::*`, `explorer::tests::*`, and the split, tab, and explorer tests in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs); walkthrough below | `7dbe1e3` | [51764827994](https://github.com/phucle297/nvide/actions/runs/51764827994) | PENDING |
+| `P1-R4`, `P1-A3` | [`nvide-syntax`](../../crates/nvide-syntax/src/lib.rs): golden Rust and Lua styles, `a_late_result_for_old_text_is_discarded`, `incremental_parses_equal_full_parses` | `c37556a` | [51765831052](https://github.com/phucle297/nvide/actions/runs/51765831052) | PENDING |
+| `P1-R5`, `P1-A3` | `config::tests::*` in [`config.rs`](../../crates/nvide-core/src/config.rs) and `the_user_configuration_is_loaded_and_its_errors_are_shown` | `c6bb479` | [51766802831](https://github.com/phucle297/nvide/actions/runs/51766802831) | PENDING |
+| `P1-R6`, `P1-A4` | [`nvide-term`](../../crates/nvide-term/src/screen.rs) golden screens and the real shell in [`host.rs`](../../crates/nvide-term/tests/host.rs); `losing_the_terminal_host_leaves_the_editor_usable` kills the host from inside | `04b5c03` | [51769056870](https://github.com/phucle297/nvide/actions/runs/51769056870) | PENDING |
+| `P1-R7`, `P1-A5` | `session::tests::*` in [`session.rs`](../../crates/nvide-core/src/session.rs); the session and autosave tests in `workspace.rs`; `a_killed_core_gives_unsaved_text_back` | `34bdaee` | [51770439030](https://github.com/phucle297/nvide/actions/runs/51770439030) | PENDING |
+| `P1-A5` dogfood | [P1.3](../phase-1/P1.3-dogfood-startup.md) needs 14 days of use by a person | — | — | NOT STARTED |
+| `P1-A5` cold start | P1.3 needs five cold launches on the reference laptop | — | — | NOT STARTED |
+
+## Walkthrough
+
+Run on 2026-12-25 with a release build of `34bdaee` in a Linux container with a virtual display and software rendering:
+
+1. `nvide .` in a copy of this repository shows the explorer.
+2. Open `layout.rs`, `:vs` `session.rs`, search, `:sp`, type in one split and see it in the other.
+3. `:w`, move to another window, `:qa`.
+4. `nvide .` again shows the same three windows, scroll positions, and focus.
+5. `Ctrl-T` opens a shell in the project directory.
+6. After `kill -9` of `nvide-core`, the UI reports the loss, restarts the core within five seconds, and shows the unsaved text. After `kill -9` of both, the next start shows it too.
+
+The same day, with fcitx5 and Unikey (Telex) on X11: Vietnamese text was typed, searched, saved, and sent to the terminal, while `dd`, `yyp`, and `:w` kept their meaning. Input methods on Windows, macOS, and Wayland have not been tried.
+
+## Diagnostic startup times
+
+Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and polling of screenshots. From process creation until text was visible for `crates/nvide-ui/src/lib.rs`: 227, 197, 195, 219, and 192 ms.
+
+## Open points for reviewers
+
+- P1.1–P1.4 and ADR-0024–ADR-0028 are PROPOSED. The owner authorized implementation before review; that is not a verdict.
+- The P0-E6 frame-rate evidence was produced before the renderer drew several panes and colors. It has not been measured again.
+- `:w` waits for the disk. A disk that needs more than five seconds makes the UI restart the core. The file is then either the old or the new one, and the text comes back from the session.
