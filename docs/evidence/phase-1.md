@@ -37,6 +37,8 @@ Run on 2026-12-25 with a release build of `34bdaee` in a Linux container with a 
 
 The same day, with fcitx5 and Unikey (Telex) on X11: Vietnamese text was typed, searched, saved, and sent to the terminal, while `dd`, `yyp`, and `:w` kept their meaning. Input methods on Windows, macOS, and Wayland have not been tried.
 
+A stress run in the same setting typed 2,500 keys at 4 ms each, changed the file behind an autosave, resized the window from 60×40 to 1200×900, and wrote 30 MB to the terminal. The UI stayed near 140 MB. Before the renderer uploaded once per frame, the same typing took it to 1.8 GB for 400 keys.
+
 ## Diagnostic startup times
 
 Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and polling of screenshots. From process creation until text was visible for `crates/nvide-ui/src/lib.rs`: 227, 197, 195, 219, and 192 ms.
