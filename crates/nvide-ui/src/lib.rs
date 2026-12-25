@@ -9,10 +9,7 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use winit::{
@@ -32,8 +29,6 @@ const SELECTION_COLOR: Color = [70, 90, 150, 160];
 const STATUS_COLOR: Color = [40, 46, 64, 255];
 const HEADER_COLOR: Color = [30, 34, 48, 255];
 const ACTIVE_TAB_COLOR: Color = [62, 72, 104, 255];
-/// How soon to ask again for a view the core marked as pending.
-const PENDING_INTERVAL: Duration = Duration::from_millis(16);
 const EDIT_STABILIZATION: Duration = Duration::from_secs(1);
 const EDIT_FINALIZER_DELAY: Duration = Duration::from_millis(50);
 const EDIT_SENTINELS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -154,9 +149,26 @@ fn core_key(key: &Key, modifiers: ModifiersState) -> Option<(KeyCode, String, bo
         Key::Named(NamedKey::ArrowDown) => KeyCode::Down,
         Key::Named(NamedKey::Home) => KeyCode::Home,
         Key::Named(NamedKey::End) => KeyCode::End,
+        Key::Named(NamedKey::PageUp) => KeyCode::PageUp,
+        Key::Named(NamedKey::PageDown) => KeyCode::PageDown,
         _ => return None,
     };
     Some((code, String::new(), ctrl))
+}
+
+/// Why the UI asks for a view.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Reason {
+    Action,
+    Poll,
+}
+
+/// Whether two answers draw the same screen.
+fn shows_same(old: &EditorView, new: &EditorView) -> bool {
+    (&old.panes, old.mode, &old.title, old.dirty, &old.message)
+        == (&new.panes, new.mode, &new.title, new.dirty, &new.message)
+        && (&old.command_line, old.line, old.column, old.exit)
+            == (&new.command_line, new.line, new.column, new.exit)
 }
 
 /// Text rows and columns that remain once the status line has its row.
@@ -242,7 +254,23 @@ fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
             })
             .collect::<Vec<_>>()
     };
-    let mut highlights = spans(&pane.selections, SELECTION_COLOR, false);
+    let mut highlights: Vec<Highlight> = pane
+        .colors
+        .iter()
+        .filter(|color| color.background != 0)
+        .map(|color| {
+            let span = color.span;
+            let [_, r, g, b] = color.background.to_be_bytes();
+            let background = [r, g, b, 255];
+            fill(
+                span.row.into(),
+                span.start.into(),
+                span.end.into(),
+                background,
+            )
+        })
+        .collect();
+    highlights.extend(spans(&pane.selections, SELECTION_COLOR, false));
     // While a command is typed, the caret is on the status line.
     if mode != Mode::Command {
         highlights.extend(spans(&pane.cursors, CURSOR_COLOR, mode == Mode::Insert));
@@ -253,17 +281,25 @@ fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
         columns,
         lines: pane.lines.clone(),
         highlights,
-        colors: pane
-            .styles
-            .iter()
-            .map(|(span, style)| TextColor {
-                row: span.row.into(),
-                start: span.start.into(),
-                end: span.end.into(),
-                color: style_color(*style),
-            })
-            .collect(),
+        colors: text_colors(pane),
     });
+}
+
+fn text_colors(pane: &Pane) -> Vec<TextColor> {
+    let color = |span: schema::Span, color| TextColor {
+        row: span.row.into(),
+        start: span.start.into(),
+        end: span.end.into(),
+        color,
+    };
+    let styles = pane.styles.iter();
+    let styles = styles.map(|(span, style)| color(*span, style_color(*style)));
+    let terminal = pane.colors.iter().filter(|c| c.foreground != 0).map(|c| {
+        let [_, r, g, b] = c.foreground.to_be_bytes();
+        color(c.span, [r, g, b, 255])
+    });
+    // A pane shows either a file or a terminal, so the two never overlap.
+    styles.chain(terminal).collect()
 }
 
 fn status_line(view: Option<&EditorView>, status: Option<&str>, columns: usize) -> Block {
@@ -280,9 +316,13 @@ fn status_line(view: Option<&EditorView>, status: Option<&str>, columns: usize) 
             });
             view.command_line.chars().skip(hidden).collect()
         }
+        Some(view) if view.mode == Mode::Terminal => {
+            let notice = status.unwrap_or(&view.message);
+            format!("TERMINAL  Ctrl-T returns to the text  {notice}")
+        }
         Some(view) => {
             let mode = match view.mode {
-                Mode::Normal | Mode::Command => "NORMAL",
+                Mode::Normal | Mode::Command | Mode::Terminal => "NORMAL",
                 Mode::Insert => "INSERT",
                 Mode::Visual => "VISUAL",
                 Mode::VisualLine => "V-LINE",
@@ -435,7 +475,7 @@ impl ApplicationHandler for App {
             return;
         }
         if self.next_view.is_some_and(|at| at <= Instant::now()) {
-            self.refresh_view(event_loop, false);
+            self.poll_view(event_loop);
         }
         if self.last_heartbeat.elapsed() < HEARTBEAT_INTERVAL {
             event_loop.set_control_flow(idle_control_flow(
@@ -528,6 +568,7 @@ impl App {
     fn show(
         &mut self,
         event_loop: &ActiveEventLoop,
+        reason: Reason,
         request: impl FnOnce(
             &mut nvide_ipc::Client<nvide_ipc::LocalStream>,
             u64,
@@ -544,9 +585,18 @@ impl App {
         match request(&mut core.client, self.trace_id, size) {
             Ok(view) => {
                 self.view_is_stale = false;
-                self.status = None;
+                if view.refresh_ms > 0 {
+                    let wait = Duration::from_millis(view.refresh_ms.into());
+                    self.next_view = Some(Instant::now() + wait);
+                }
+                if reason == Reason::Poll {
+                    if self.view.as_ref().is_some_and(|old| shows_same(old, &view)) {
+                        return true;
+                    }
+                } else {
+                    self.status = None;
+                }
                 let exit = view.exit;
-                self.next_view = view.pending.then(|| Instant::now() + PENDING_INTERVAL);
                 if let Some(window) = self.window.as_ref() {
                     let dirty = if view.dirty { "* " } else { "" };
                     window.set_title(&format!("{dirty}{} - NVide", view.title));
@@ -567,7 +617,7 @@ impl App {
     }
 
     fn send_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, text: String, ctrl: bool) {
-        self.show(event_loop, |client, trace_id, size| {
+        self.show(event_loop, Reason::Action, |client, trace_id, size| {
             client.key(&KeyRequest {
                 trace_id,
                 size,
@@ -579,7 +629,7 @@ impl App {
     }
 
     fn refresh_view(&mut self, event_loop: &ActiveEventLoop, close: bool) -> bool {
-        self.show(event_loop, |client, trace_id, size| {
+        self.show(event_loop, Reason::Action, |client, trace_id, size| {
             client.view(&schema::ViewRequest {
                 trace_id,
                 size,
@@ -588,10 +638,21 @@ impl App {
         })
     }
 
+    /// Asks for what changed without the user. Notices stay until the user does something.
+    fn poll_view(&mut self, event_loop: &ActiveEventLoop) {
+        self.show(event_loop, Reason::Poll, |client, trace_id, size| {
+            client.view(&schema::ViewRequest {
+                trace_id,
+                size,
+                close: false,
+            })
+        });
+    }
+
     fn open_first_view(&mut self, event_loop: &ActiveEventLoop) {
         match self.path.clone() {
             Some(path) => {
-                self.show(event_loop, |client, trace_id, size| {
+                self.show(event_loop, Reason::Action, |client, trace_id, size| {
                     client.open(&schema::OpenRequest {
                         trace_id,
                         size,
@@ -1498,7 +1559,7 @@ struct CoreSupervisor {
 
 impl CoreSupervisor {
     fn start(command: CoreCommand) -> Result<Self, UiError> {
-        let endpoint = local_endpoint()?;
+        let endpoint = nvide_platform::local_endpoint().map_err(display_error)?;
         let listener = nvide_ipc::LocalListener::bind(&endpoint).map_err(display_error)?;
         let (child, client) = spawn_core(&command, &endpoint, &listener)?;
         Ok(Self {
@@ -1671,45 +1732,11 @@ fn core_executable() -> Result<CoreCommand, UiError> {
             endpoint_via_env: false,
         });
     }
-    let current = env::current_exe().map_err(display_error)?;
-    let directory = current
-        .parent()
-        .ok_or_else(|| UiError("NVide executable has no parent directory".to_owned()))?;
-    let core = directory.join(if cfg!(windows) {
-        "nvide-core.exe"
-    } else {
-        "nvide-core"
-    });
-    if core.is_file() {
-        Ok(CoreCommand {
-            executable: core,
-            arguments: Vec::new(),
-            endpoint_via_env: false,
-        })
-    } else {
-        Err(UiError(format!(
-            "nvide-core was not found beside {}",
-            current.display()
-        )))
-    }
-}
-
-fn local_endpoint() -> Result<String, UiError> {
-    static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
-    let name = format!(
-        "nvide-{}-{}",
-        std::process::id(),
-        NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed)
-    );
-    if cfg!(windows) {
-        Ok(name)
-    } else {
-        env::temp_dir()
-            .join(format!("{name}.sock"))
-            .into_os_string()
-            .into_string()
-            .map_err(|_| UiError("temporary IPC path is not UTF-8".to_owned()))
-    }
+    Ok(CoreCommand {
+        executable: nvide_platform::sibling_executable("nvide-core").map_err(display_error)?,
+        arguments: Vec::new(),
+        endpoint_via_env: false,
+    })
 }
 
 fn display_error(error: impl fmt::Display) -> UiError {
@@ -1744,7 +1771,7 @@ mod tests {
         let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
         let mut version = 0_u64;
         let mut text = String::new();
-        nvide_ipc::serve(stream, move |request| {
+        nvide_ipc::serve(stream, schema::Role::Core, move |request| {
             let nvide_ipc::Request::Edit(request) = request else {
                 return Err(schema::RpcError {
                     code: schema::ErrorCode::UnknownMethod,
@@ -2140,6 +2167,7 @@ mod tests {
                 cursors: vec![span(0)],
                 selections: vec![span(1)],
                 styles: vec![(span(2), Style::String)],
+                colors: Vec::new(),
             }],
             mode,
             title: "a.rs".to_owned(),
@@ -2149,7 +2177,7 @@ mod tests {
             line: 3,
             column: 4,
             exit: false,
-            pending: false,
+            refresh_ms: 0,
         }
     }
 
@@ -2177,6 +2205,36 @@ mod tests {
         // A UI notice replaces the core's message but not the text.
         assert_eq!(insert[2].lines, ["one", "two"]);
         assert_eq!(insert[3].lines, ["INSERT  a.rs [+]  3:4  Core degraded"]);
+    }
+
+    #[test]
+    fn a_terminal_brings_its_own_colors() {
+        let mut shown = view(Mode::Terminal);
+        let mut colored = schema::ColoredSpan {
+            span: shown.panes[0].cursors[0],
+            foreground: 0xFF01_0203,
+            background: 0,
+        };
+        shown.panes[0].styles.clear();
+        shown.panes[0].selections.clear();
+        shown.panes[0].colors.push(colored);
+        colored.span.row = 1;
+        (colored.foreground, colored.background) = (0, 0xFF04_0506);
+        shown.panes[0].colors.push(colored);
+        let blocks = scene(Some(&shown), None, (4, 80));
+        let color = |c: &TextColor| (c.row, c.color);
+        assert_eq!(
+            blocks[2].colors.iter().map(color).collect::<Vec<_>>(),
+            [(0, [1, 2, 3, 255])]
+        );
+        assert_eq!(blocks[2].highlights[0].color, [4, 5, 6, 255]);
+        assert!(blocks[3].lines[0].starts_with("TERMINAL  Ctrl-T"));
+
+        let mut later = shown.clone();
+        (later.trace_id, later.refresh_ms, later.version) = (99, 100, 7);
+        assert!(shows_same(&shown, &later));
+        later.panes[0].lines[0].push('!');
+        assert!(!shows_same(&shown, &later));
     }
 
     #[test]

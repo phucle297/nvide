@@ -45,6 +45,14 @@ pub struct Span {
     pub end: u16,
 }
 
+/// Colors of a terminal's text as 0xFFRRGGBB. 0 is the default color.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ColoredSpan {
+    pub span: Span,
+    pub foreground: u32,
+    pub background: u32,
+}
+
 /// A rectangle of cells: one header row, then text. Span rows count from the first text row.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Pane {
@@ -61,6 +69,7 @@ pub struct Pane {
     pub cursors: Vec<Span>,
     pub selections: Vec<Span>,
     pub styles: Vec<(Span, Style)>,
+    pub colors: Vec<ColoredSpan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,8 +86,8 @@ pub struct EditorView {
     pub line: u64,
     pub column: u64,
     pub exit: bool,
-    /// The view will change without a key press, so ask again soon.
-    pub pending: bool,
+    /// The view can change without a key press, so ask again after this time. 0 means it cannot.
+    pub refresh_ms: u16,
 }
 
 fn text(value: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, SchemaError> {
@@ -216,6 +225,14 @@ fn set_pane(mut root: nrpc_capnp::pane::Builder<'_>, value: &Pane) -> Result<(),
         set_span(item.reborrow().init_span(), span);
         item.set_style(style);
     }
+    let count = length(value.colors.len())?;
+    let mut colors = root.reborrow().init_colors(count);
+    for (index, color) in (0..).zip(&value.colors) {
+        let mut item = colors.reborrow().get(index);
+        set_span(item.reborrow().init_span(), color.span);
+        item.set_foreground(color.foreground);
+        item.set_background(color.background);
+    }
     Ok(())
 }
 
@@ -242,6 +259,17 @@ fn pane(root: nrpc_capnp::pane::Reader<'_>) -> Result<Pane, SchemaError> {
                 Ok((span(item.get_span()?), style))
             })
             .collect::<Result<_, SchemaError>>()?,
+        colors: root
+            .get_colors()?
+            .iter()
+            .map(|item| {
+                Ok(ColoredSpan {
+                    span: span(item.get_span()?),
+                    foreground: item.get_foreground(),
+                    background: item.get_background(),
+                })
+            })
+            .collect::<Result<_, SchemaError>>()?,
     })
 }
 
@@ -262,7 +290,7 @@ pub fn encode_editor_view(value: &EditorView) -> Result<Vec<u8>, SchemaError> {
     root.set_line(value.line);
     root.set_column(value.column);
     root.set_exit(value.exit);
-    root.set_pending(value.pending);
+    root.set_refresh_ms(value.refresh_ms);
     Ok(serialize::write_message_to_words(&message))
 }
 
@@ -285,7 +313,7 @@ pub fn decode_editor_view(bytes: &[u8]) -> Result<EditorView, SchemaError> {
         line: root.get_line(),
         column: root.get_column(),
         exit: root.get_exit(),
-        pending: root.get_pending(),
+        refresh_ms: root.get_refresh_ms(),
     })
 }
 
@@ -342,6 +370,11 @@ mod tests {
                     cursors: vec![span(0)],
                     selections: vec![span(0), span(1)],
                     styles: vec![(span(1), Style::Keyword), (span(0), Style::Type)],
+                    colors: vec![ColoredSpan {
+                        span: span(1),
+                        foreground: 0xFF12_3456,
+                        background: 0,
+                    }],
                 },
                 Pane::default(),
             ],
@@ -353,7 +386,7 @@ mod tests {
             line: 6,
             column: 7,
             exit: true,
-            pending: true,
+            refresh_ms: 16,
         };
         assert_eq!(decode_editor_view(&encode_editor_view(&view)?)?, view);
         assert!(decode_editor_view(&[0xff]).is_err());

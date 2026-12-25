@@ -3,6 +3,7 @@
 enum Role {
   ui @0;
   core @1;
+  terminal @2;
 }
 
 enum Compression {
@@ -77,6 +78,8 @@ enum KeyCode {
   down @9;
   home @10;
   end @11;
+  pageUp @12;
+  pageDown @13;
 }
 
 struct ViewSize {
@@ -110,6 +113,7 @@ enum Mode {
   visual @2;
   visualLine @3;
   command @4;
+  terminal @5;
 }
 
 struct Span {
@@ -134,6 +138,13 @@ struct StyledSpan {
   style @1 :Style;
 }
 
+# Colors are 0xFFRRGGBB, and 0 is the default color.
+struct ColoredSpan {
+  span @0 :Span;
+  foreground @1 :UInt32;
+  background @2 :UInt32;
+}
+
 struct Pane {
   row @0 :UInt16;
   column @1 :UInt16;
@@ -145,6 +156,7 @@ struct Pane {
   selections @7 :List(Span);
   rows @8 :UInt16;
   styles @9 :List(StyledSpan);
+  colors @10 :List(ColoredSpan);
 }
 
 struct EditorView {
@@ -159,5 +171,5 @@ struct EditorView {
   line @8 :UInt64;
   column @9 :UInt64;
   exit @10 :Bool;
-  pending @11 :Bool;
+  refreshMs @11 :UInt16;
 }

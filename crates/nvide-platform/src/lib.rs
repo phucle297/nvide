@@ -1,6 +1,42 @@
 //! Local process and IPC platform primitives.
 
+use std::{
+    env, io,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 pub const NRPC_ENDPOINT_ENV: &str = "NVIDE_NRPC_ENDPOINT";
+
+/// A new endpoint name for one listener of this process.
+pub fn local_endpoint() -> io::Result<String> {
+    static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
+    let name = format!(
+        "nvide-{}-{}",
+        std::process::id(),
+        NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed)
+    );
+    if cfg!(windows) {
+        return Ok(name);
+    }
+    let path = env::temp_dir().join(format!("{name}.sock"));
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("temporary IPC path is not UTF-8"))
+}
+
+/// Finds another NVide program installed beside the running one.
+pub fn sibling_executable(name: &str) -> io::Result<PathBuf> {
+    let current = env::current_exe()?;
+    let path = current.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+    if path.is_file() {
+        return Ok(path);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{name} was not found beside {}", current.display()),
+    ))
+}
 
 #[cfg(unix)]
 #[allow(unsafe_code)]

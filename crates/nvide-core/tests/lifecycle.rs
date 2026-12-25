@@ -5,6 +5,7 @@ use std::{
     path::Path,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
@@ -108,6 +109,138 @@ fn the_user_configuration_is_loaded_and_its_errors_are_shown() -> Result<(), Box
     child.kill()?;
     child.wait()?;
     std::fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+type UiClient = nvide_ipc::Client<nvide_ipc::LocalStream>;
+
+const SIZE: schema::ViewSize = schema::ViewSize {
+    rows: 30,
+    columns: 80,
+};
+
+fn press(
+    client: &mut UiClient,
+    code: schema::KeyCode,
+    text: &str,
+    ctrl: bool,
+) -> Result<schema::EditorView, nvide_ipc::ProtocolError> {
+    client.key(&schema::KeyRequest {
+        trace_id: 1,
+        size: SIZE,
+        code,
+        text: text.to_owned(),
+        ctrl,
+    })
+}
+
+/// Asks for views as the UI does until one passes.
+fn view_until(
+    client: &mut UiClient,
+    passes: impl Fn(&schema::EditorView) -> bool,
+) -> Result<schema::EditorView, Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let view = client.view(&schema::ViewRequest {
+            trace_id: 1,
+            size: SIZE,
+            close: false,
+        })?;
+        if passes(&view) {
+            return Ok(view);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the expected view did not come: {view:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(view.refresh_ms.max(10).into()));
+    }
+}
+
+#[test]
+fn losing_the_terminal_host_leaves_the_editor_usable() -> Result<(), Box<dyn Error>> {
+    // `cargo test --workspace` builds the host. A single-package run does not.
+    let host = Path::new(env!("CARGO_BIN_EXE_nvide-core"))
+        .with_file_name(format!("nvide-term{}", std::env::consts::EXE_SUFFIX));
+    assert!(host.is_file(), "run `cargo build -p nvide-term` first");
+    let endpoint = test_endpoint("terminal")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let mut child = core_command(&endpoint, Path::new(env!("CARGO_TARGET_TMPDIR")))
+        .env("SHELL", "/bin/sh")
+        .spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+
+    press(&mut client, schema::KeyCode::Text, "ikept", false)?;
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
+    let view = press(&mut client, schema::KeyCode::Text, "t", true)?;
+    assert_eq!((view.mode, view.panes.len()), (schema::Mode::Terminal, 2));
+    // Typed before the shell is ready, so this also covers keys that wait.
+    let sum = if cfg!(windows) {
+        "set /a 40+2"
+    } else {
+        "echo $((40+2))"
+    };
+    press(&mut client, schema::KeyCode::Text, sum, false)?;
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| {
+        // A prompt can share the line with the output, and the typed command is no output.
+        let mut lines = view.panes.iter().skip(1).flat_map(|pane| &pane.lines);
+        lines.any(|line| line.contains("42") && !line.contains("40+2"))
+    })?;
+    assert_eq!(view.panes[0].lines, ["kept"]);
+    assert!(view.panes[0].cursors.is_empty() && view.panes[1].cursors.len() == 1);
+
+    // Ctrl-T goes back to the text and leaves the terminal on the screen.
+    let view = press(&mut client, schema::KeyCode::Text, "t", true)?;
+    assert_eq!((view.mode, view.panes.len()), (schema::Mode::Normal, 2));
+    press(&mut client, schema::KeyCode::Text, "t", true)?;
+    let kill = if cfg!(windows) {
+        "taskkill /F /IM nvide-term.exe"
+    } else {
+        "kill -9 $PPID"
+    };
+    press(&mut client, schema::KeyCode::Text, kill, false)?;
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| view.panes.len() == 1)?;
+    assert!(
+        view.message.starts_with("terminal lost"),
+        "{}",
+        view.message
+    );
+
+    assert_eq!(view.mode, schema::Mode::Normal);
+    let view = press(&mut client, schema::KeyCode::Text, "x", false)?;
+    assert_eq!(view.panes[0].lines, ["kep"]);
+    client.heartbeat(1)?;
+
+    // A new terminal starts, and leaving its shell closes it.
+    press(&mut client, schema::KeyCode::Text, "t", true)?;
+    press(&mut client, schema::KeyCode::Text, "exit", false)?;
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| view.panes.len() == 1)?;
+    assert!(
+        view.message.starts_with("terminal exited"),
+        "{}",
+        view.message
+    );
+    child.kill()?;
+    child.wait()?;
+    Ok(())
+}
+
+#[test]
+fn a_terminal_that_cannot_start_is_reported() -> Result<(), Box<dyn Error>> {
+    let endpoint = test_endpoint("no-terminal")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let mut child = core_command(&endpoint, Path::new(env!("CARGO_TARGET_TMPDIR")))
+        .env("NVIDE_TERM_BIN", "no-such-program")
+        .spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+    press(&mut client, schema::KeyCode::Text, "t", true)?;
+    let view = view_until(&mut client, |view| view.mode == schema::Mode::Normal)?;
+    let expected = "terminal did not start";
+    assert!(view.message.starts_with(expected), "{}", view.message);
+    child.kill()?;
+    child.wait()?;
     Ok(())
 }
 

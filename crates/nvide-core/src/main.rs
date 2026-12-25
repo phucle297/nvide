@@ -18,7 +18,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
     let mut core = CoreState::default();
     let mut workspace = Workspace::new(Config::load(config_directory()));
-    nvide_ipc::serve(stream, move |request| {
+    nvide_ipc::serve(stream, schema::Role::Core, move |request| {
         Ok(match request {
             Request::Edit(request) => Response::Viewport(core.apply(request)?),
             Request::Key(request) => Response::View(workspace.key(&request)),

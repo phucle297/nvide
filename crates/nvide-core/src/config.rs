@@ -191,7 +191,7 @@ impl Config {
             Mode::Normal => MapMode::Normal,
             Mode::Insert => MapMode::Insert,
             Mode::Visual | Mode::VisualLine => MapMode::Visual,
-            Mode::Command => return Lookup::None,
+            Mode::Command | Mode::Terminal => return Lookup::None,
         };
         let shared = self.shared.borrow();
         let found = shared
@@ -319,6 +319,7 @@ pub fn mode_name(mode: Mode) -> &'static str {
         Mode::Visual => "visual",
         Mode::VisualLine => "visual_line",
         Mode::Command => "command",
+        Mode::Terminal => "terminal",
     }
 }
 
@@ -573,6 +574,8 @@ fn parse_keys(text: &str, leader: char) -> mlua::Result<Vec<Key>> {
             "down" => Key::Down,
             "home" => Key::Home,
             "end" => Key::End,
+            "pageup" => Key::PageUp,
+            "pagedown" => Key::PageDown,
             _ => {
                 let mut letter = name.strip_prefix("c-").unwrap_or_default().chars();
                 match (letter.next(), letter.next()) {

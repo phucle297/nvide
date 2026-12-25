@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use nvide_platform::{monotonic_ns as platform_monotonic_ns, LocalListener, LocalStream};
+pub use nvide_platform::{
+    local_endpoint, monotonic_ns as platform_monotonic_ns, sibling_executable, LocalListener,
+    LocalStream,
+};
 
 pub const HEADER_LEN: usize = 10;
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
@@ -847,32 +850,50 @@ impl<S: Read + Write> Client<S> {
         &mut self,
         request: &schema::KeyRequest,
     ) -> Result<schema::EditorView, ProtocolError> {
-        self.editor_request(MESSAGE_KEY, schema::encode_key(request))
+        self.key_before(request, Instant::now() + QUEUE_WAIT)
+    }
+
+    pub fn key_before(
+        &mut self,
+        request: &schema::KeyRequest,
+        deadline: Instant,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        self.editor_request(MESSAGE_KEY, schema::encode_key(request), deadline)
     }
 
     pub fn view(
         &mut self,
         request: &schema::ViewRequest,
     ) -> Result<schema::EditorView, ProtocolError> {
-        self.editor_request(MESSAGE_VIEW_REQUEST, schema::encode_view_request(request))
+        self.view_before(request, Instant::now() + QUEUE_WAIT)
+    }
+
+    pub fn view_before(
+        &mut self,
+        request: &schema::ViewRequest,
+        deadline: Instant,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        let body = schema::encode_view_request(request);
+        self.editor_request(MESSAGE_VIEW_REQUEST, body, deadline)
     }
 
     pub fn open(
         &mut self,
         request: &schema::OpenRequest,
     ) -> Result<schema::EditorView, ProtocolError> {
-        self.editor_request(MESSAGE_OPEN, schema::encode_open(request))
+        let deadline = Instant::now() + QUEUE_WAIT;
+        self.editor_request(MESSAGE_OPEN, schema::encode_open(request), deadline)
     }
 
     fn editor_request(
         &mut self,
         kind: u8,
         body: Vec<u8>,
+        deadline: Instant,
     ) -> Result<schema::EditorView, ProtocolError> {
         if self.session.minor() < 1 {
-            return Err(ProtocolError::Lifecycle("the core does not speak NRPC 1.1"));
+            return Err(ProtocolError::Lifecycle("the peer does not speak NRPC 1.1"));
         }
-        let deadline = Instant::now() + QUEUE_WAIT;
         let body = self.request(kind, body, MESSAGE_EDITOR_VIEW, deadline)?;
         Ok(schema::decode_editor_view(&body)?)
     }
@@ -947,7 +968,7 @@ impl<S: Read + Write> Client<S> {
     }
 }
 
-/// A request the core answers.
+/// A request the core answers. The terminal host answers `Key` and `View`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     Edit(schema::EditRequest),
@@ -992,13 +1013,14 @@ impl Response {
     }
 }
 
-pub fn serve<S, F>(mut stream: S, mut handle: F) -> Result<(), ProtocolError>
+/// Answers requests as `role` until the peer disconnects.
+pub fn serve<S, F>(mut stream: S, role: schema::Role, mut handle: F) -> Result<(), ProtocolError>
 where
     S: Read + Write,
     F: FnMut(Request) -> Result<Response, schema::RpcError>,
 {
     let handshake_deadline = Instant::now() + QUEUE_WAIT;
-    let mut session = Session::new(Side::Listener, schema::Role::Core, MAX_PAYLOAD);
+    let mut session = Session::new(Side::Listener, role, MAX_PAYLOAD);
     let hello = read_frame_before(&mut stream, MAX_PAYLOAD, handshake_deadline)?
         .ok_or(ProtocolError::TruncatedFrame)?;
     let reply = session.accept_hello(hello)?;
@@ -1382,7 +1404,7 @@ mod tests {
     fn real_stream_roundtrip_uses_generated_messages() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
         let server = std::thread::spawn(move || {
-            serve(server_stream, |request| {
+            serve(server_stream, schema::Role::Core, |request| {
                 let edit = edit_only(request)?;
                 Ok(Response::Viewport(schema::ViewportSnapshot {
                     trace_id: edit.trace_id,
@@ -1603,7 +1625,9 @@ mod tests {
     #[test]
     fn an_idle_server_outlives_the_frame_deadline() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
-        let server = std::thread::spawn(move || serve(server_stream, |_| unreachable!()));
+        let server = std::thread::spawn(move || {
+            serve(server_stream, schema::Role::Core, |_| unreachable!())
+        });
         let mut client = Client::connect(client_stream, schema::Role::Ui)?;
         std::thread::sleep(QUEUE_WAIT + Duration::from_millis(200));
         client.heartbeat(1)?;
@@ -1617,7 +1641,7 @@ mod tests {
     fn an_oversized_response_fails_only_its_request() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
         let server = std::thread::spawn(move || {
-            serve(server_stream, |request| {
+            serve(server_stream, schema::Role::Core, |request| {
                 let mut reply = viewport(edit_only(request)?.trace_id);
                 reply.text = "x".repeat(MAX_PAYLOAD);
                 Ok(Response::Viewport(reply))
@@ -1671,7 +1695,9 @@ mod tests {
     #[test]
     fn malformed_schema_closes_real_stream() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
-        let server = std::thread::spawn(move || serve(server_stream, |_| unreachable!()));
+        let server = std::thread::spawn(move || {
+            serve(server_stream, schema::Role::Core, |_| unreachable!())
+        });
         let mut client = Client::connect(client_stream, schema::Role::Ui)?;
         client
             .session

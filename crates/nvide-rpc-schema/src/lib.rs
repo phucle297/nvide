@@ -21,6 +21,7 @@ pub struct Version {
 pub enum Role {
     Ui,
     Core,
+    Terminal,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -279,6 +280,7 @@ fn role_to_schema(role: Role) -> nrpc_capnp::Role {
     match role {
         Role::Ui => nrpc_capnp::Role::Ui,
         Role::Core => nrpc_capnp::Role::Core,
+        Role::Terminal => nrpc_capnp::Role::Terminal,
     }
 }
 
@@ -286,6 +288,7 @@ fn role_from_schema(role: nrpc_capnp::Role) -> Role {
     match role {
         nrpc_capnp::Role::Ui => Role::Ui,
         nrpc_capnp::Role::Core => Role::Core,
+        nrpc_capnp::Role::Terminal => Role::Terminal,
     }
 }
 

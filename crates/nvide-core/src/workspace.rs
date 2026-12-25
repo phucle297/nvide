@@ -6,6 +6,7 @@ use crate::{
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
+    terminal::{Screen, Terminal},
 };
 use nvide_buffer::Buffer;
 use nvide_ipc::schema::{
@@ -28,6 +29,8 @@ const HIGHLIGHT_PATIENCE: Duration = Duration::from_millis(8);
 /// How far one request can go through events that raise more events (P1.2).
 const MAX_EVENT_DEPTH: usize = 8;
 const MAX_EVENTS: usize = 64;
+/// How soon a view that waits for something is worth asking for again.
+const REFRESH_MS: u16 = 16;
 const EXPLORER_COLUMNS: usize = 30;
 /// The smallest window a split may leave, including its header.
 const MIN_ROWS: usize = 3;
@@ -61,6 +64,10 @@ pub struct Workspace {
     focused: WindowId,
     explorer: Option<Explorer>,
     in_explorer: bool,
+    terminal: Option<Terminal>,
+    /// A hidden terminal keeps running.
+    terminal_shown: bool,
+    in_terminal: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
     choosing_window: bool,
     register: Register,
@@ -86,6 +93,9 @@ impl Default for Workspace {
             focused: 0,
             explorer: None,
             in_explorer: false,
+            terminal: None,
+            terminal_shown: false,
+            in_terminal: false,
             choosing_window: false,
             register: Register::default(),
             config: Config::default(),
@@ -113,6 +123,18 @@ impl Workspace {
 
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
+        let leaves = request.code == KeyCode::Text && request.ctrl && request.text == "t";
+        if self.in_terminal && !leaves {
+            self.message.clear();
+            let size = self.terminal_size();
+            if let Some(terminal) = &mut self.terminal {
+                terminal.key(KeyRequest {
+                    size,
+                    ..request.clone()
+                });
+            }
+            return self.answer(request.trace_id);
+        }
         for key in keys(request) {
             self.message.clear();
             self.press(key);
@@ -145,7 +167,8 @@ impl Workspace {
     fn press(&mut self, key: Key) {
         let editor = &self.tab().editor;
         let mode = editor.mode();
-        if self.choosing_window || self.in_explorer || editor.is_mid_command() {
+        let elsewhere = self.choosing_window || self.in_explorer || self.in_terminal;
+        if elsewhere || editor.is_mid_command() {
             return self.press_unmapped(key);
         }
         self.held.push(key);
@@ -182,6 +205,8 @@ impl Workspace {
         match key {
             Key::Ctrl('w') if normal => self.choosing_window = true,
             Key::Ctrl('e') if normal => self.toggle_explorer(),
+            Key::Ctrl('t') if self.in_terminal => self.in_terminal = false,
+            Key::Ctrl('t') if normal => self.enter_terminal(),
             _ if self.in_explorer => self.explorer_key(key),
             _ => {
                 let effect = self.edit(|editor, register| editor.handle(key, register));
@@ -235,6 +260,11 @@ impl Workspace {
                     self.use_config(self.config.reload());
                 }
             }
+            Effect::Terminal if self.terminal_shown => {
+                self.terminal_shown = false;
+                self.in_terminal = false;
+            }
+            Effect::Terminal => self.enter_terminal(),
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
                 let window = self.window_mut();
@@ -269,6 +299,8 @@ impl Workspace {
             self.focused = window;
         } else if direction == Direction::Left && self.explorer.is_some() {
             self.in_explorer = true;
+        } else if direction == Direction::Down && self.terminal_shown {
+            self.enter_terminal();
         }
     }
 
@@ -706,6 +738,13 @@ impl Workspace {
         }
     }
 
+    fn enter_terminal(&mut self) {
+        self.terminal.get_or_insert_with(Terminal::start);
+        self.terminal_shown = true;
+        self.in_terminal = true;
+        self.in_explorer = false;
+    }
+
     // Presentation
 
     fn begin(&mut self, size: ViewSize) {
@@ -727,16 +766,82 @@ impl Workspace {
         }
     }
 
-    fn place(&self) -> Vec<(WindowId, Rect)> {
+    /// Everything beside the explorer.
+    fn work_area(&self) -> Rect {
         let taken = match self.explorer_columns() {
             0 => 0,
             columns => columns + 1,
         };
-        self.layout.place(Rect {
+        Rect {
             column: taken,
             columns: self.area.columns.saturating_sub(taken),
             ..self.area
+        }
+    }
+
+    /// The terminal's rows with its header: a third of the screen, or none when that is too small.
+    fn terminal_rows(&self) -> usize {
+        let rows = (self.area.rows / 3).max(4).min(self.area.rows / 2);
+        if self.terminal_shown && rows > 1 {
+            rows
+        } else {
+            0
+        }
+    }
+
+    fn terminal_size(&self) -> ViewSize {
+        ViewSize {
+            rows: cells(self.terminal_rows().saturating_sub(1).max(1)),
+            columns: cells(self.work_area().columns.max(1)),
+        }
+    }
+
+    fn place(&self) -> Vec<(WindowId, Rect)> {
+        let area = self.work_area();
+        self.layout.place(Rect {
+            rows: area.rows - self.terminal_rows(),
+            ..area
         })
+    }
+
+    /// Draws the terminal and returns how soon it is worth asking again.
+    fn view_terminal(&mut self, trace_id: u64) -> Option<(Pane, u16)> {
+        let (rows, size, area) = (self.terminal_rows(), self.terminal_size(), self.work_area());
+        let terminal = self.terminal.as_mut().filter(|_| rows > 0)?;
+        let rect = Rect {
+            row: area.rows - rows,
+            rows,
+            ..area
+        };
+        match terminal.screen(trace_id, size) {
+            Screen::Starting => Some((pane(rect, &["terminal".to_owned()], 0), REFRESH_MS)),
+            Screen::Shown(mut view) => {
+                let title = if view.title.is_empty() {
+                    "terminal".to_owned()
+                } else {
+                    view.title
+                };
+                let screen = view.panes.pop().unwrap_or_default();
+                let shown = Pane {
+                    lines: screen.lines,
+                    colors: screen.colors,
+                    cursors: if self.in_terminal {
+                        screen.cursors
+                    } else {
+                        Vec::new()
+                    },
+                    ..pane(rect, &[title], 0)
+                };
+                Some((shown, view.refresh_ms))
+            }
+            Screen::Ended(reason) => {
+                self.terminal = None;
+                self.terminal_shown = false;
+                self.in_terminal = false;
+                self.report(&reason);
+                None
+            }
+        }
     }
 
     /// Asks for the current colors of a window's document and waits briefly for them.
@@ -785,7 +890,9 @@ impl Workspace {
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
         let mut panes = Vec::new();
-        let mut pending = false;
+        // First, because a terminal that ended gives its rows back.
+        let terminal = self.view_terminal(trace_id);
+        let mut refresh_ms = terminal.as_ref().map_or(0, |(_, refresh_ms)| *refresh_ms);
         let explorer_columns = self.explorer_columns();
         if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {
             let rect = Rect {
@@ -805,8 +912,10 @@ impl Workspace {
             if rect.columns == 0 || rect.rows == 0 {
                 continue;
             }
-            let focused = id == self.focused && !self.in_explorer;
-            pending |= self.highlight(id);
+            let focused = id == self.focused && !self.in_explorer && !self.in_terminal;
+            if self.highlight(id) {
+                refresh_ms = REFRESH_MS;
+            }
             let visible = self.view_window(id, rect);
             let Some(window) = self.windows.get(&id) else {
                 continue;
@@ -831,6 +940,7 @@ impl Workspace {
             }
             panes.push(shown);
         }
+        panes.extend(terminal.map(|(pane, _)| pane));
         let (line, column) = self.edit(|editor, _| editor.position());
         let tab = self.tab();
         let document = self.documents.get(&tab.document);
@@ -843,7 +953,11 @@ impl Workspace {
             trace_id,
             version: document.map_or(0, |document| document.buffer().version()),
             panes,
-            mode: tab.editor.mode(),
+            mode: if self.in_terminal {
+                Mode::Terminal
+            } else {
+                tab.editor.mode()
+            },
             title: document.map(title).unwrap_or_default(),
             dirty: document.is_some_and(Document::is_dirty),
             message: message.to_owned(),
@@ -851,7 +965,7 @@ impl Workspace {
             line: line as u64,
             column: column as u64,
             exit: self.exit,
-            pending,
+            refresh_ms,
         }
     }
 }
@@ -879,9 +993,12 @@ fn title(document: &Document) -> String {
     )
 }
 
+fn cells(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
 /// A pane with its header. The header scrolls so the active title is visible.
 fn pane(rect: Rect, titles: &[String], active: usize) -> Pane {
-    let cells = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
     let mut header = String::new();
     let mut range = 0..0;
     for (index, title) in titles.iter().enumerate() {
@@ -930,6 +1047,8 @@ fn keys(request: &KeyRequest) -> Vec<Key> {
         KeyCode::Down => Key::Down,
         KeyCode::Home => Key::Home,
         KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
     }]
 }
 
@@ -1029,14 +1148,14 @@ mod tests {
         std::fs::write(&path, "fn a() {}\n")?;
         let mut workspace = Workspace::default();
         command(&mut workspace, &format!(":e {}", path.display()));
-        // Parsing may outlast one answer on a busy machine, which is what `pending` is for.
+        // Parsing may outlast one answer on a busy machine, which is what `refresh_ms` is for.
         let settled = |workspace: &mut Workspace| loop {
             let view = workspace.view(&ViewRequest {
                 trace_id: 1,
                 size: SIZE,
                 close: false,
             });
-            if !view.pending {
+            if view.refresh_ms == 0 {
                 break view;
             }
         };

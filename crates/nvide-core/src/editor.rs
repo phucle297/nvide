@@ -32,6 +32,8 @@ pub enum Key {
     Down,
     Home,
     End,
+    PageUp,
+    PageDown,
 }
 
 /// Work the owner of the documents must do.
@@ -55,6 +57,8 @@ pub enum Effect {
     SaveAll,
     /// Load the configuration again.
     ReloadConfig,
+    /// Show or hide the terminal.
+    Terminal,
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -146,6 +150,8 @@ pub struct Editor {
     /// The first visible line and display column.
     top: usize,
     left: usize,
+    /// How many lines the window showed last, which is one page.
+    rows: usize,
 }
 
 impl Default for Editor {
@@ -168,6 +174,7 @@ impl Editor {
             message: String::new(),
             top: 0,
             left: 0,
+            rows: 1,
         }
     }
 
@@ -208,6 +215,7 @@ impl Editor {
             search: self.search.clone(),
             top: self.top,
             left: self.left,
+            rows: self.rows,
             ..Self::default()
         }
     }
@@ -252,7 +260,8 @@ impl Editor {
         match self.mode {
             Mode::Insert => self.insert_key(key),
             Mode::Command => return self.command_key(key),
-            Mode::Normal | Mode::Visual | Mode::VisualLine => {
+            // Only a workspace is ever in the terminal mode.
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::Terminal => {
                 return self.normal_key(key, register);
             }
         }
@@ -269,6 +278,7 @@ impl Editor {
         styles: impl FnOnce(Range<usize>) -> Vec<(Range<usize>, Style)>,
     ) -> Visible {
         let (rows, columns) = (rows.max(1), columns.max(1));
+        self.rows = rows;
         let digits = (self.last_line() + 1).to_string().len();
         // Line numbers give way when they would leave no room for text.
         let numbered = self.options.number && digits + 1 < columns;
@@ -505,6 +515,11 @@ impl Editor {
                 vertical(line.saturating_add(times).min(self.last_line().max(line)))
             }
             Key::Char('k') | Key::Up => vertical(line.saturating_sub(times)),
+            Key::PageUp => vertical(line.saturating_sub(times.saturating_mul(self.rows))),
+            Key::PageDown => {
+                let target = line.saturating_add(times.saturating_mul(self.rows));
+                vertical(target.min(self.last_line().max(line)))
+            }
             Key::Char('w') => (self.repeat(at, times, Self::next_word), Kind::Exclusive),
             Key::Char('b') => (self.repeat(at, times, Self::previous_word), Kind::Exclusive),
             Key::Char('e') => (self.repeat(at, times, Self::word_end), Kind::Inclusive),
@@ -1268,7 +1283,13 @@ impl Editor {
                 self.cursors = heads.into_iter().map(Cursor::at).collect();
                 self.merge_cursors();
             }
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home => {
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::PageUp
+            | Key::PageDown => {
                 self.group = Group::Starting;
                 self.move_cursors(key, None);
             }
@@ -1439,6 +1460,7 @@ impl Editor {
             }
             ("wa", "") => return Effect::SaveAll,
             ("reload", "") => return Effect::ReloadConfig,
+            ("term", "") => return Effect::Terminal,
             ("sp" | "vs", path) => {
                 return Effect::Split {
                     vertical: name == "vs",
@@ -1856,6 +1878,10 @@ mod tests {
             ],
             "styles cross tabs and line breaks and stop at the edge"
         );
+        editor.handle(Key::PageDown, &mut Register::default());
+        assert_eq!(editor.position().0, 2);
+        editor.handle(Key::PageUp, &mut Register::default());
+        assert_eq!(editor.position(), (1, 1));
         // Line numbers move everything right, and options set the tab width.
         editor.options.number = true;
         editor.options.tabstop = 8;
