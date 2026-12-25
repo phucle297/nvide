@@ -20,7 +20,7 @@ cargo test --workspace --all-targets --all-features --locked
 | `P1-R4`, `P1-A3` | [`nvide-syntax`](../../crates/nvide-syntax/src/lib.rs): golden Rust and Lua styles, `a_late_result_for_old_text_is_discarded`, `incremental_parses_equal_full_parses` | `c37556a` | [51765831052](https://github.com/phucle297/nvide/actions/runs/51765831052) | PENDING |
 | `P1-R5`, `P1-A3` | `config::tests::*` in [`config.rs`](../../crates/nvide-core/src/config.rs) and `the_user_configuration_is_loaded_and_its_errors_are_shown` | `c6bb479` | [51766802831](https://github.com/phucle297/nvide/actions/runs/51766802831) | PENDING |
 | `P1-R6`, `P1-A4` | [`nvide-term`](../../crates/nvide-term/src/screen.rs) golden screens and the real shell in [`host.rs`](../../crates/nvide-term/tests/host.rs); `losing_the_terminal_host_leaves_the_editor_usable` kills the host from inside | `04b5c03` | [51769056870](https://github.com/phucle297/nvide/actions/runs/51769056870) | PENDING |
-| `P1-R7`, `P1-A5` | `session::tests::*` in [`session.rs`](../../crates/nvide-core/src/session.rs); the session and autosave tests in `workspace.rs`; `a_killed_core_gives_unsaved_text_back` | `34bdaee` | [51770439030](https://github.com/phucle297/nvide/actions/runs/51770439030) | PENDING |
+| `P1-R7`, `P1-A5` | `session::tests::*` in [`session.rs`](../../crates/nvide-core/src/session.rs); the session and autosave tests in `workspace.rs`; `a_killed_core_gives_unsaved_text_back` | `34bdaee`, `7438c79` | [51772096598](https://github.com/phucle297/nvide/actions/runs/51772096598) | PENDING |
 | `P1-A5` dogfood | [P1.3](../phase-1/P1.3-dogfood-startup.md) needs 14 days of use by a person | — | — | NOT STARTED |
 | `P1-A5` cold start | P1.3 needs five cold launches on the reference laptop | — | — | NOT STARTED |
 
