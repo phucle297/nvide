@@ -301,7 +301,9 @@ impl Editor {
         let head = self.cursors[0].head;
         let line = self.line_of(head);
         let column = self.display_column(line, head);
-        self.top = scroll(self.top, line, rows);
+        // A window that grew shows more lines above instead of empty rows below the end.
+        let lowest_top = self.document.buffer().line_count().saturating_sub(rows);
+        self.top = scroll(self.top, line, rows).min(lowest_top);
         self.left = scroll(self.left, column, columns);
 
         let last = self.document.buffer().line_count().min(self.top + rows);
@@ -1896,6 +1898,13 @@ mod tests {
         assert_eq!(editor.position().0, 2);
         editor.handle(Key::PageUp, &mut Register::default());
         assert_eq!(editor.position(), (1, 1));
+        editor.view(1, 5, |_| Vec::new());
+        assert_eq!(editor.top, 0);
+        editor.handle(Key::Char('G'), &mut Register::default());
+        editor.view(1, 5, |_| Vec::new());
+        let grown = editor.view(2, 5, |_| Vec::new());
+        assert_eq!(grown.lines.len(), 2);
+        editor.handle(Key::PageUp, &mut Register::default());
         // Line numbers move everything right, and options set the tab width.
         editor.options.number = true;
         editor.options.tabstop = 8;
