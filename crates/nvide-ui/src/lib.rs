@@ -554,7 +554,7 @@ impl ApplicationHandler for App {
             .map(|core| core.heartbeat(self.heartbeat_sequence));
         match health {
             Some(CoreHealth::Unhealthy(error)) => {
-                self.set_status(event_loop, Some(format!("Core degraded: {error}")));
+                self.set_status(Some(format!("Core degraded: {error}")));
             }
             Some(CoreHealth::Recovered) => {
                 self.status = None;
@@ -567,7 +567,7 @@ impl ApplicationHandler for App {
                 match self.core.as_mut().map(CoreSupervisor::restart) {
                     Some(Err(restart_error)) => {
                         let status = format!("Core disabled: {restart_error}");
-                        self.set_status(event_loop, Some(status));
+                        self.set_status(Some(status));
                     }
                     _ => {
                         self.version = 0;
@@ -575,7 +575,7 @@ impl ApplicationHandler for App {
                         self.open_first_view(event_loop);
                         let status =
                             format!("Core restarted, the last seconds may be lost: {error}");
-                        self.set_status(event_loop, Some(status));
+                        self.set_status(Some(status));
                     }
                 }
             }
@@ -600,14 +600,14 @@ impl App {
         }
     }
 
-    fn set_status(&mut self, event_loop: &ActiveEventLoop, status: Option<String>) {
+    fn set_status(&mut self, status: Option<String>) {
         if self.status != status {
             self.status = status;
-            self.refresh_scene(event_loop);
+            self.refresh_scene();
         }
     }
 
-    fn refresh_scene(&mut self, event_loop: &ActiveEventLoop) {
+    fn refresh_scene(&mut self) {
         // A benchmark draws its own text.
         if self.benchmark.is_none() {
             if let Some(renderer) = self.renderer.as_mut() {
@@ -619,9 +619,7 @@ impl App {
                 };
                 let view = composed.as_ref().or(self.view.as_ref());
                 let scene = scene(view, self.status.as_deref(), renderer.grid());
-                if let Err(error) = renderer.set_scene(scene) {
-                    self.handle_render_error(event_loop, error);
-                }
+                renderer.set_scene(scene);
             }
         }
         self.request_redraw();
@@ -646,7 +644,7 @@ impl App {
         let size = self.text_size();
         self.next_view = None;
         let Some(core) = self.core.as_mut() else {
-            self.refresh_scene(event_loop);
+            self.refresh_scene();
             return false;
         };
         match request(&mut core.client, self.trace_id, size) {
@@ -670,7 +668,7 @@ impl App {
                 }
                 self.view = Some(view);
                 self.follow_input_method();
-                self.refresh_scene(event_loop);
+                self.refresh_scene();
                 if exit {
                     event_loop.exit();
                 }
@@ -678,7 +676,7 @@ impl App {
             }
             Err(error) => {
                 self.view_is_stale = true;
-                self.set_status(event_loop, Some(format!("Core did not answer: {error}")));
+                self.set_status(Some(format!("Core did not answer: {error}")));
                 false
             }
         }
@@ -727,11 +725,11 @@ impl App {
             }
             Ime::Preedit(text, _) => {
                 self.preedit = text;
-                self.refresh_scene(event_loop);
+                self.refresh_scene();
             }
             Ime::Enabled | Ime::Disabled => {
                 self.preedit.clear();
-                self.refresh_scene(event_loop);
+                self.refresh_scene();
             }
         }
     }
@@ -915,11 +913,7 @@ impl App {
             nvide_render::RenderError::AtlasFull if self.benchmark.is_none() => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     let notice = format!("Cannot display text: {error}");
-                    if let Err(error) =
-                        renderer.set_scene(scene(None, Some(&notice), renderer.grid()))
-                    {
-                        self.fail(event_loop, error);
-                    }
+                    renderer.set_scene(scene(None, Some(&notice), renderer.grid()));
                 }
                 self.request_redraw();
             }

@@ -143,6 +143,8 @@ pub struct Renderer {
     swash_cache: SwashCache,
     cell_width: f32,
     scene: Vec<Block>,
+    /// The next frame must shape and upload `scene` first.
+    scene_changed: bool,
     text: String,
     benchmark_marker: Option<u64>,
     glyph_count: usize,
@@ -359,6 +361,7 @@ impl Renderer {
             swash_cache: SwashCache::new(),
             cell_width,
             scene: Vec::new(),
+            scene_changed: false,
             text: String::new(),
             benchmark_marker: None,
             glyph_count: 0,
@@ -378,7 +381,10 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
         match self.benchmark_marker {
             Some(sequence) => self.shape(&format!("{}\nframe:{sequence}", self.text)),
-            None => self.shape_scene(),
+            None => {
+                self.scene_changed = true;
+                Ok(())
+            }
         }
     }
 
@@ -395,11 +401,13 @@ impl Renderer {
         (self.cell_width, LINE_HEIGHT)
     }
 
-    pub fn set_scene(&mut self, scene: Vec<Block>) -> Result<(), RenderError> {
+    /// Replaces what the next frame shows. Fast input can replace it many times for each frame, and
+    /// the GPU keeps every upload until a frame is drawn, so the work waits for `render`.
+    pub fn set_scene(&mut self, scene: Vec<Block>) {
         self.scene = scene;
+        self.scene_changed = true;
         self.benchmark_marker = None;
         self.shaping.set_wrap(&mut self.font_system, Wrap::None);
-        self.shape_scene()
     }
 
     fn shape_scene(&mut self) -> Result<(), RenderError> {
@@ -451,6 +459,7 @@ impl Renderer {
     }
 
     fn shape(&mut self, text: &str) -> Result<(), RenderError> {
+        self.scene_changed = false;
         self.fit_shaping();
         self.shaping.set_text(
             &mut self.font_system,
@@ -540,6 +549,9 @@ impl Renderer {
         self.check_device()?;
         if capture_deadline.is_some() && !self.readback_supported {
             return Err(RenderError::ReadbackUnsupported);
+        }
+        if std::mem::take(&mut self.scene_changed) {
+            self.shape_scene()?;
         }
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
