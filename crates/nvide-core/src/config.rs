@@ -15,6 +15,7 @@ const CALLBACK_INSTRUCTIONS: u64 = 2_000_000;
 const HOOK_INTERVAL: u32 = 1_000;
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_TABSTOP: i64 = 16;
+const MAX_AUTOSAVE_MS: i64 = 60_000;
 /// Bounds the commands and messages one file or callback can produce.
 const MAX_OUTPUTS: usize = 64;
 const MAX_CONSECUTIVE_ERRORS: u8 = 3;
@@ -24,6 +25,8 @@ pub struct Options {
     pub tabstop: usize,
     pub expandtab: bool,
     pub number: bool,
+    /// Milliseconds without a change before files are saved; 0 is never.
+    pub autosave: u64,
     leader: char,
 }
 
@@ -33,6 +36,7 @@ impl Default for Options {
             tabstop: 4,
             expandtab: true,
             number: false,
+            autosave: 0,
             leader: ' ',
         }
     }
@@ -416,6 +420,7 @@ fn options_table(lua: &Lua, shared: &Rc<RefCell<Shared>>) -> mlua::Result<Table>
                 "tabstop" => Ok(Value::Integer(options.tabstop as i64)),
                 "expandtab" => Ok(Value::Boolean(options.expandtab)),
                 "number" => Ok(Value::Boolean(options.number)),
+                "autosave" => Ok(Value::Integer(options.autosave as i64)),
                 "leader" => {
                     let leader = lua.create_string(options.leader.to_string())?;
                     Ok(Value::String(leader))
@@ -455,6 +460,14 @@ fn set_option(options: &mut Options, name: &str, value: &Value) -> mlua::Result<
         }
         "expandtab" => options.expandtab = boolean()?,
         "number" => options.number = boolean()?,
+        "autosave" => {
+            let wait = value
+                .as_integer()
+                .filter(|n| (0..=MAX_AUTOSAVE_MS).contains(n));
+            options.autosave = wait.ok_or_else(|| {
+                mlua::Error::runtime(format!("autosave must be from 0 to {MAX_AUTOSAVE_MS}"))
+            })? as u64;
+        }
         "leader" => {
             let text = match value {
                 Value::String(text) => text.to_string_lossy(),

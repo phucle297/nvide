@@ -228,6 +228,43 @@ fn losing_the_terminal_host_leaves_the_editor_usable() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn a_killed_core_gives_unsaved_text_back() -> Result<(), Box<dyn Error>> {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let state = directory.join(format!("state-killed-{}", std::process::id()));
+    let start = |label| -> Result<_, Box<dyn Error>> {
+        let endpoint = test_endpoint(label)?;
+        let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+        let child = core_command_with_state(&endpoint, directory, &state).spawn()?;
+        let client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+        Ok((child, client))
+    };
+    let (mut child, mut client) = start("killed-1")?;
+    press(&mut client, schema::KeyCode::Text, "iprecious", false)?;
+    // The core asks for no more views once everything is stored.
+    view_until(&mut client, |view| view.refresh_ms == 0)?;
+    child.kill()?;
+    child.wait()?;
+
+    let (mut child, mut client) = start("killed-2")?;
+    let view = view_until(&mut client, |_| true)?;
+    assert_eq!(view.panes[0].lines, ["precious"]);
+    assert_eq!((view.title.as_str(), view.dirty), ("Untitled", true));
+    assert!(view.message.contains("restored"), "{}", view.message);
+
+    // Losing the UI stores at once what came last.
+    press(&mut client, schema::KeyCode::Text, "x", false)?;
+    drop(client);
+    child.wait()?;
+    let (mut child, mut client) = start("killed-3")?;
+    let view = view_until(&mut client, |_| true)?;
+    assert_eq!(view.panes[0].lines, ["preciou"]);
+    child.kill()?;
+    child.wait()?;
+    std::fs::remove_dir_all(state)?;
+    Ok(())
+}
+
+#[test]
 fn a_terminal_that_cannot_start_is_reported() -> Result<(), Box<dyn Error>> {
     let endpoint = test_endpoint("no-terminal")?;
     let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
@@ -315,12 +352,21 @@ fn core_process_closes_on_malformed_oversized_and_truncated_frames() -> Result<(
 
 /// Uses `config` as the user's configuration home, so tests never read the real one.
 fn core_command(endpoint: &str, config: &Path) -> Command {
+    let state = config.join(format!("state-{}", std::process::id()));
+    let id = NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed);
+    core_command_with_state(endpoint, config, &state.join(id.to_string()))
+}
+
+fn core_command_with_state(endpoint: &str, config: &Path, state: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nvide-core"));
     command
         .arg("--endpoint")
         .arg(endpoint)
         .env("APPDATA", config)
-        .env("XDG_CONFIG_HOME", config);
+        .env("XDG_CONFIG_HOME", config)
+        // Nothing a test does may reach the sessions of the person who runs it.
+        .env("LOCALAPPDATA", state)
+        .env("XDG_STATE_HOME", state);
     command
 }
 

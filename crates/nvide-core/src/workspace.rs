@@ -2,10 +2,11 @@
 
 use crate::{
     config::{Action, Config, Event, Lookup, Output, Raised},
-    document::Document,
+    document::{Document, DocumentError},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
+    session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
 };
 use nvide_buffer::Buffer;
@@ -15,8 +16,9 @@ use nvide_ipc::schema::{
 use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type DocumentId = usize;
@@ -31,6 +33,11 @@ const MAX_EVENT_DEPTH: usize = 8;
 const MAX_EVENTS: usize = 64;
 /// How soon a view that waits for something is worth asking for again.
 const REFRESH_MS: u16 = 16;
+/// The session is stored after this long without a key, or this long after the first unstored one.
+const STORE_AFTER_IDLE: Duration = Duration::from_secs(1);
+const STORE_AT_LATEST: Duration = Duration::from_secs(10);
+/// Longer unsaved text is not copied into the session.
+const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
 /// The smallest window a split may leave, including its header.
 const MIN_ROWS: usize = 3;
@@ -82,6 +89,16 @@ pub struct Workspace {
     area: Rect,
     next_id: usize,
     exit: bool,
+    /// Where sessions are kept, until the first request tells which one is ours.
+    sessions: Option<PathBuf>,
+    store: Option<Store>,
+    /// The session of a single file is only for recovery, so a normal exit removes it.
+    keep_session: bool,
+    /// When the first and the last key came that the stored session does not know.
+    unstored: Option<(Instant, Instant)>,
+    /// When text last changed, until it is autosaved, and what it was compared with.
+    unsaved_since: Option<Instant>,
+    edits: u64,
 }
 
 impl Default for Workspace {
@@ -108,6 +125,12 @@ impl Default for Workspace {
             area: Rect::default(),
             next_id: 1,
             exit: false,
+            sessions: None,
+            store: None,
+            keep_session: false,
+            unstored: None,
+            unsaved_since: None,
+            edits: 0,
         };
         workspace.reset();
         workspace
@@ -121,8 +144,15 @@ impl Workspace {
         workspace
     }
 
+    /// Restores and stores sessions in `directory`.
+    pub fn with_sessions(mut self, directory: Option<PathBuf>) -> Self {
+        self.sessions = directory;
+        self
+    }
+
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
+        self.start_session(None);
         let leaves = request.code == KeyCode::Text && request.ctrl && request.text == "t";
         if self.in_terminal && !leaves {
             self.message.clear();
@@ -139,11 +169,13 @@ impl Workspace {
             self.message.clear();
             self.press(key);
         }
+        self.note_changes();
         self.answer(request.trace_id)
     }
 
     pub fn view(&mut self, request: &ViewRequest) -> EditorView {
         self.begin(request.size);
+        self.start_session(None);
         if request.close {
             self.close_all(false);
         }
@@ -153,11 +185,13 @@ impl Workspace {
     pub fn open(&mut self, request: &OpenRequest) -> EditorView {
         self.begin(request.size);
         let path = Path::new(&request.path);
-        if path.is_dir() {
-            self.show_explorer(path);
-        } else {
+        self.start_session(Some(path));
+        if !path.is_dir() {
             self.open_path(path);
+        } else if self.explorer.is_none() && self.is_untouched(self.tab().document) {
+            self.show_explorer(path);
         }
+        self.note_changes();
         self.answer(request.trace_id)
     }
 
@@ -588,6 +622,9 @@ impl Workspace {
             self.message = "unsaved changes; :w saves, :q! discards".to_owned();
             return;
         }
+        if self.windows.len() == 1 && self.window().tabs.len() == 1 {
+            self.leave_session();
+        }
         let window = self.window_mut();
         window.tabs.remove(window.active);
         window.active = window.active.min(window.tabs.len().saturating_sub(1));
@@ -625,6 +662,7 @@ impl Workspace {
                 );
             }
             _ => {
+                self.leave_session();
                 self.exit = true;
                 let open: Vec<_> = self
                     .documents
@@ -659,12 +697,22 @@ impl Workspace {
     }
 
     fn save_all(&mut self) {
+        let (saved, failures) = self.save_documents(|_| true);
+        if failures.is_empty() {
+            self.report(&format!("saved {saved} files"));
+        } else {
+            self.report(&format!("not saved: {}", failures.join("; ")));
+        }
+    }
+
+    /// Saves the changed documents that `wanted` accepts. Returns the number and the failures.
+    fn save_documents(&mut self, wanted: impl Fn(&Document) -> bool) -> (usize, Vec<String>) {
         let (mut saved, mut failures) = (0, Vec::new());
         let (focused, in_explorer) = (self.focused, self.in_explorer);
         let dirty: Vec<DocumentId> = self
             .documents
             .iter()
-            .filter(|(_, document)| document.is_dirty())
+            .filter(|(_, document)| document.is_dirty() && wanted(document))
             .map(|(id, _)| *id)
             .collect();
         for id in dirty {
@@ -693,11 +741,225 @@ impl Workspace {
             self.focused = focused;
         }
         self.in_explorer = in_explorer;
-        if failures.is_empty() {
-            self.report(&format!("saved {saved} files"));
-        } else {
-            self.report(&format!("not saved: {}", failures.join("; ")));
+        (saved, failures)
+    }
+
+    // Sessions and autosave
+
+    /// Finds the session for what the first request opens: a directory, or one file.
+    fn start_session(&mut self, opened: Option<&Path>) {
+        let Some(directory) = self.sessions.take() else {
+            return;
+        };
+        let opened = opened.unwrap_or(Path::new("."));
+        let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
+        self.keep_session = opened.is_dir();
+        let found = project.and_then(|project| {
+            let Some(store) = Store::open(&directory, &project)? else {
+                return Ok(None);
+            };
+            let found = store.read()?;
+            Ok(Some((store, found)))
+        });
+        match found {
+            Ok(Some((store, found))) => {
+                self.store = Some(store);
+                match found {
+                    Found::Nothing => {}
+                    Found::Session(session) => self.restore(session),
+                    Found::Damaged(kept) => self.report(&format!(
+                        "the last session was damaged and is kept as {}",
+                        kept.display()
+                    )),
+                }
+            }
+            Ok(None) => self.report("open in another NVide; this one keeps no session"),
+            Err(error) => self.report(&format!("no session: {error}")),
         }
+    }
+
+    fn restore(&mut self, session: Session) {
+        let mut opened = Vec::new();
+        let mut restored = Vec::new();
+        let mut documents = BTreeMap::new();
+        for (id, saved) in session.documents {
+            match open_saved(saved) {
+                Ok(document) => {
+                    if document.is_dirty() {
+                        restored.push(title(&document));
+                    }
+                    if document.path().is_some() {
+                        opened.push(id);
+                    }
+                    if let Ok(true) = document.changed_on_disk() {
+                        let name = title(&document);
+                        self.report(&format!("{name}: {}", DocumentError::ChangedOnDisk));
+                    }
+                    documents.insert(id, document);
+                }
+                Err(problem) => self.report(&problem),
+            }
+        }
+        let mut layout = Some(session.layout);
+        let mut windows = BTreeMap::new();
+        for (id, saved) in session.windows {
+            // Tabs of files that are gone disappear, and so do windows without tabs.
+            let gone = |tab: &&SavedTab| !documents.contains_key(&tab.document);
+            let before = saved.tabs[..saved.active].iter().filter(gone).count();
+            let tabs: Vec<Tab> = saved
+                .tabs
+                .iter()
+                .filter(|tab| !gone(tab))
+                .map(|tab| Tab {
+                    document: tab.document,
+                    editor: Editor::at(tab.offset, tab.top),
+                })
+                .collect();
+            if tabs.is_empty() {
+                layout = layout.and_then(|layout| layout.without(id));
+            } else {
+                let active = (saved.active - before).min(tabs.len() - 1);
+                windows.insert(id, Window { tabs, active });
+            }
+        }
+        let ids = documents.keys().chain(windows.keys());
+        let next_id = ids.max().map_or(Some(0), |id| id.checked_add(1));
+        if let (Some(layout), Some(next_id)) = (layout, next_id) {
+            self.focused = if windows.contains_key(&session.focused) {
+                session.focused
+            } else {
+                layout.windows()[0]
+            };
+            self.next_id = self.next_id.max(next_id);
+            (self.documents, self.windows, self.layout) = (documents, windows, layout);
+            for id in opened {
+                self.raise_open(id);
+            }
+        }
+        if let Some(root) = session.explorer {
+            self.show_explorer(&root);
+            self.in_explorer &= session.in_explorer;
+        }
+        if !restored.is_empty() {
+            self.report(&format!("unsaved text restored: {}", restored.join(", ")));
+        }
+    }
+
+    /// Describes the workspace. `discard` leaves out text that was never saved.
+    fn session(&self, discard: bool) -> Session {
+        let documents = self.documents.iter().map(|(id, document)| {
+            let keep = document.is_dirty()
+                && !discard
+                && document.buffer().len_bytes() <= MAX_STORED_BYTES;
+            let saved = SavedDocument {
+                path: document.path().map(Path::to_owned),
+                unsaved: keep.then(|| Unsaved {
+                    text: document.buffer().text(),
+                    on_disk: document.on_disk(),
+                }),
+            };
+            (*id, saved)
+        });
+        let windows = self.windows.iter().map(|(id, window)| {
+            let tabs = window.tabs.iter().map(|tab| {
+                let (offset, top) = tab.editor.place();
+                SavedTab {
+                    document: tab.document,
+                    offset,
+                    top,
+                }
+            });
+            let saved = SavedWindow {
+                tabs: tabs.collect(),
+                active: window.active,
+            };
+            (*id, saved)
+        });
+        Session {
+            documents: documents.collect(),
+            windows: windows.collect(),
+            layout: self.layout.clone(),
+            focused: self.focused,
+            explorer: self.explorer.as_ref().map(|e| e.root().to_owned()),
+            in_explorer: self.in_explorer,
+        }
+    }
+
+    /// Writes what the stored session does not know yet.
+    pub fn store_session(&mut self) {
+        if self.unstored.take().is_none() {
+            return;
+        }
+        let session = self.session(false);
+        if let Some(Err(error)) = self.store.as_mut().map(|store| store.write(&session)) {
+            self.report(&format!("session not stored: {error}"));
+        }
+    }
+
+    /// Stores the session for the next start and lets go of it.
+    fn leave_session(&mut self) {
+        self.unstored = None;
+        let session = self.session(true);
+        let result = match self.store.take() {
+            Some(mut store) if self.keep_session => store.write(&session),
+            Some(store) => store.remove(),
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            eprintln!("nvide-core: session not stored: {error}");
+        }
+    }
+
+    /// Starts the waits for storing the session and for autosave.
+    fn note_changes(&mut self) {
+        let now = Instant::now();
+        if self.store.is_some() {
+            let first = self.unstored.map_or(now, |(first, _)| first);
+            self.unstored = Some((first, now));
+        }
+        let versions = self.documents.values().map(|d| d.buffer().version());
+        let edits = versions.fold(0, u64::wrapping_add);
+        if edits != self.edits {
+            self.edits = edits;
+            self.unsaved_since = Some(now);
+        }
+    }
+
+    fn store_due(&self) -> Option<Instant> {
+        let (first, last) = self.unstored?;
+        Some((last + STORE_AFTER_IDLE).min(first + STORE_AT_LATEST))
+    }
+
+    /// Autosave waits for normal mode, so it never splits an insertion.
+    fn autosave_due(&self) -> Option<Instant> {
+        let (wait, editor) = (self.config.options().autosave, &self.tab().editor);
+        let ready = wait > 0 && editor.mode() == Mode::Normal && !editor.is_mid_command();
+        let since = self.unsaved_since.filter(|_| ready)?;
+        Some(since + Duration::from_millis(wait))
+    }
+
+    /// Does the work that is due and returns how long the rest can wait.
+    fn work_when_due(&mut self) -> Option<Duration> {
+        if self.exit {
+            // `:qa!` must not save what it discards.
+            return None;
+        }
+        let now = Instant::now();
+        if self.autosave_due().is_some_and(|due| due <= now) {
+            // One try for each change. A file that changed on disk is reported, not overwritten.
+            self.unsaved_since = None;
+            let (_, failures) = self.save_documents(|document| document.path().is_some());
+            if !failures.is_empty() {
+                self.report(&format!("not autosaved: {}", failures.join("; ")));
+            }
+            self.note_changes();
+        }
+        if self.store_due().is_some_and(|due| due <= now) {
+            self.store_session();
+        }
+        let next = [self.autosave_due(), self.store_due()];
+        let next = next.into_iter().flatten().min()?;
+        Some(next.saturating_duration_since(now))
     }
 
     // Explorer
@@ -889,6 +1151,7 @@ impl Workspace {
     }
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
+        let wait = self.work_when_due();
         let mut panes = Vec::new();
         // First, because a terminal that ended gives its rows back.
         let terminal = self.view_terminal(trace_id);
@@ -941,6 +1204,15 @@ impl Workspace {
             panes.push(shown);
         }
         panes.extend(terminal.map(|(pane, _)| pane));
+        if let Some(wait) = wait {
+            // Rounded up, so the next request does not come just too early.
+            let wait = u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1));
+            refresh_ms = if refresh_ms == 0 {
+                wait
+            } else {
+                refresh_ms.min(wait)
+            };
+        }
         let (line, column) = self.edit(|editor, _| editor.position());
         let tab = self.tab();
         let document = self.documents.get(&tab.document);
@@ -967,6 +1239,26 @@ impl Workspace {
             exit: self.exit,
             refresh_ms,
         }
+    }
+}
+
+/// Opens a document as it was left. A file that is gone and had no unsaved text is a problem.
+fn open_saved(saved: SavedDocument) -> Result<Document, String> {
+    let SavedDocument { path, unsaved } = saved;
+    let on_disk = path.as_deref().map(Document::open);
+    if let Some(unsaved) = unsaved {
+        return Ok(match on_disk {
+            // The text reached the file before the session did.
+            Some(Ok(document)) if document.buffer().text() == unsaved.text => document,
+            _ => Document::with_unsaved(path, &unsaved.text, unsaved.on_disk),
+        });
+    }
+    match on_disk {
+        None => Ok(Document::default()),
+        Some(Ok(document)) if document.on_disk().is_none() => {
+            Err(format!("{} is gone", title(&document)))
+        }
+        Some(document) => document.map_err(|error| error.to_string()),
     }
 }
 
@@ -1405,6 +1697,198 @@ mod tests {
         let view = send(&mut workspace, KeyCode::Text, "e", true);
         assert_eq!(view.panes.len(), 1);
         std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    fn open(workspace: &mut Workspace, path: &Path) -> EditorView {
+        workspace.open(&OpenRequest {
+            trace_id: 1,
+            size: SIZE,
+            path: path.display().to_string(),
+        })
+    }
+
+    /// A project with `a.txt` and `b.txt`, and a directory for sessions beside it.
+    fn project(name: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+        let root = directory(name)?;
+        let project = root.join("project");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join("a.txt"), "one\ntwo\nthree\n")?;
+        fs::write(project.join("b.txt"), "bee\n")?;
+        Ok((root.join("state"), project))
+    }
+
+    fn start(state: &Path) -> Workspace {
+        Workspace::default().with_sessions(Some(state.to_owned()))
+    }
+
+    /// Ends as if the process was killed right after the session was stored.
+    fn crash(mut workspace: Workspace) {
+        workspace.store_session();
+    }
+
+    #[test]
+    fn a_normal_exit_restores_windows_tabs_and_cursors_without_discarded_text() -> TestResult {
+        let (state, project) = project("session-exit")?;
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &project);
+        assert_eq!((view.panes.len(), view.message.as_str()), (2, ""));
+        press(&mut workspace, KeyCode::Escape, "");
+        command(
+            &mut workspace,
+            &format!(":e {}", project.join("a.txt").display()),
+        );
+        press(&mut workspace, KeyCode::Text, "jl");
+        command(
+            &mut workspace,
+            &format!(":vs {}", project.join("b.txt").display()),
+        );
+        choose(&mut workspace, "h");
+        press(&mut workspace, KeyCode::Text, "x");
+        assert!(command(&mut workspace, ":qa!").exit);
+        drop(workspace);
+
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &project);
+        let headers: Vec<_> = view.panes.iter().map(|p| p.header.as_str()).collect();
+        assert_eq!(headers, [" project ", " a.txt ", " b.txt "]);
+        assert_eq!((view.line, view.column, view.dirty), (2, 2, false));
+        assert_eq!(
+            view.panes[1].cursors.len(),
+            1,
+            "the same window has the focus"
+        );
+        assert_eq!(view.panes[1].lines[1], "two");
+
+        // A file that is gone takes its window along.
+        assert!(command(&mut workspace, ":qa").exit);
+        drop(workspace);
+        fs::remove_file(project.join("a.txt"))?;
+        let view = open(&mut start(&state), &project);
+        assert_eq!((view.panes.len(), view.title.as_str()), (2, "b.txt"));
+        assert!(view.message.contains("a.txt is gone"), "{}", view.message);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[test]
+    fn unsaved_text_survives_a_crash_and_never_overwrites_a_newer_file() -> TestResult {
+        let (state, project) = project("session-crash")?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "inameless");
+        press(&mut workspace, KeyCode::Escape, "");
+        for name in ["a.txt", "b.txt"] {
+            command(
+                &mut workspace,
+                &format!(":e {}", project.join(name).display()),
+            );
+            press(&mut workspace, KeyCode::Text, "x");
+        }
+        crash(workspace);
+        fs::write(project.join("b.txt"), "newer\n")?;
+
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &project);
+        assert!(view.panes[1]
+            .header
+            .ends_with(" Untitled +  a.txt +  b.txt + "));
+        assert!(
+            view.message.contains("b.txt: changed on disk"),
+            "{}",
+            view.message
+        );
+        assert_eq!((view.panes[1].lines[0].as_str(), view.dirty), ("ee", true));
+        let view = command(&mut workspace, ":w");
+        assert!(view.message.contains("changed on disk"), "{}", view.message);
+        assert_eq!(fs::read_to_string(project.join("b.txt"))?, "newer\n");
+
+        press(&mut workspace, KeyCode::Text, "gT");
+        command(&mut workspace, ":w");
+        assert_eq!(
+            fs::read_to_string(project.join("a.txt"))?,
+            "ne\ntwo\nthree\n"
+        );
+        let view = press(&mut workspace, KeyCode::Text, "gT");
+        assert_eq!((view.title.as_str(), view.dirty), ("Untitled", true));
+        assert_eq!(view.panes[1].lines, ["nameless"]);
+        let view = command(&mut workspace, ":w");
+        assert!(view.message.contains("no file name"), "{}", view.message);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_file_keeps_a_session_only_after_a_crash() -> TestResult {
+        let (state, project) = project("session-file")?;
+        let path = project.join("a.txt");
+        let mut workspace = start(&state);
+        open(&mut workspace, &path);
+        press(&mut workspace, KeyCode::Text, "jx");
+        // A second editor works on its own.
+        let view = open(&mut start(&state), &path);
+        assert!(view.message.contains("another NVide") && !view.dirty);
+        crash(workspace);
+
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &path);
+        assert_eq!((view.line, view.dirty), (2, true));
+        assert_eq!(view.panes[0].header, " a.txt + ");
+        assert!(command(&mut workspace, ":q!").exit);
+        drop(workspace);
+        let view = open(&mut start(&state), &path);
+        assert_eq!(
+            (view.line, view.dirty, view.message.as_str()),
+            (1, false, "")
+        );
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_waits_for_a_pause_and_leaves_conflicts_and_untitled_text_alone() -> TestResult {
+        let (state, project) = project("autosave")?;
+        let config = state.with_file_name("config");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("init.lua"), "nvide.opt.autosave = 40")?;
+        let path = project.join("a.txt");
+        let mut workspace = Workspace::new(Config::load(Some(config)));
+        let poll = |workspace: &mut Workspace| {
+            std::thread::sleep(Duration::from_millis(60));
+            workspace.view(&ViewRequest {
+                trace_id: 2,
+                size: SIZE,
+                close: false,
+            })
+        };
+        press(&mut workspace, KeyCode::Text, "iu");
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = poll(&mut workspace);
+        assert_eq!((view.dirty, view.message.as_str()), (true, ""));
+
+        open(&mut workspace, &path);
+        let view = press(&mut workspace, KeyCode::Text, "x");
+        assert!(view.dirty && (1..=41).contains(&view.refresh_ms));
+        press(&mut workspace, KeyCode::Text, "iy");
+        assert!(poll(&mut workspace).dirty, "an insertion is not split");
+        press(&mut workspace, KeyCode::Escape, "");
+        assert!(!poll(&mut workspace).dirty);
+        assert_eq!(fs::read_to_string(&path)?, "yne\ntwo\nthree\n");
+
+        fs::write(&path, "newer\n")?;
+        press(&mut workspace, KeyCode::Text, "x");
+        let view = poll(&mut workspace);
+        assert!(view.dirty && view.message.contains("a.txt: changed on disk"));
+        assert_eq!(fs::read_to_string(&path)?, "newer\n");
+
+        command(&mut workspace, ":e!");
+        press(&mut workspace, KeyCode::Text, "x");
+        press(&mut workspace, KeyCode::Text, ":qa!");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(press(&mut workspace, KeyCode::Enter, "").exit);
+        assert_eq!(fs::read_to_string(&path)?, "newer\n", "discarded text");
+        fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
 }

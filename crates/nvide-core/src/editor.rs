@@ -220,6 +220,20 @@ impl Editor {
         }
     }
 
+    /// An editor that starts at a remembered place. Offsets past the end move back to it.
+    pub fn at(offset: usize, top: usize) -> Self {
+        Self {
+            cursors: vec![Cursor::at(offset)],
+            top,
+            ..Self::default()
+        }
+    }
+
+    /// The primary cursor's offset and the first visible line.
+    pub fn place(&self) -> (usize, usize) {
+        (self.cursors[0].head, self.top)
+    }
+
     /// Whether the next key belongs to a command that has begun, so it cannot start a mapping.
     pub fn is_mid_command(&self) -> bool {
         self.pending.operator.is_some() || self.pending.g

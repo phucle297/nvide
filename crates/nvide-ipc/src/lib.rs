@@ -10,8 +10,8 @@ use std::{
 };
 
 pub use nvide_platform::{
-    local_endpoint, monotonic_ns as platform_monotonic_ns, sibling_executable, LocalListener,
-    LocalStream,
+    local_endpoint, monotonic_ns as platform_monotonic_ns, sibling_executable, FileLock,
+    LocalListener, LocalStream,
 };
 
 pub const HEADER_LEN: usize = 10;

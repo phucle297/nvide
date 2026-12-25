@@ -17,29 +17,42 @@ fn run() -> Result<(), Box<dyn Error>> {
     let endpoint = endpoint_from_args().ok_or("missing --endpoint or NVIDE_NRPC_ENDPOINT")?;
     let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
     let mut core = CoreState::default();
-    let mut workspace = Workspace::new(Config::load(config_directory()));
-    nvide_ipc::serve(stream, schema::Role::Core, move |request| {
+    let mut workspace =
+        Workspace::new(Config::load(config_directory())).with_sessions(session_directory());
+    let served = nvide_ipc::serve(stream, schema::Role::Core, |request| {
         Ok(match request {
             Request::Edit(request) => Response::Viewport(core.apply(request)?),
             Request::Key(request) => Response::View(workspace.key(&request)),
             Request::View(request) => Response::View(workspace.view(&request)),
             Request::Open(request) => Response::View(workspace.open(&request)),
         })
-    })?;
-    Ok(())
+    });
+    // The UI may be gone without a word, so keep what it did not wait for.
+    workspace.store_session();
+    Ok(served?)
 }
 
 /// Only the user's own directory. A workspace cannot supply configuration (ADR-0024).
 fn config_directory() -> Option<PathBuf> {
+    user_directory("APPDATA", "XDG_CONFIG_HOME", ".config")
+}
+
+/// Sessions belong to this machine, not to the settings that roam (ADR-0028).
+fn session_directory() -> Option<PathBuf> {
+    let state = user_directory("LOCALAPPDATA", "XDG_STATE_HOME", ".local/state");
+    Some(state?.join("sessions"))
+}
+
+fn user_directory(windows: &str, unix: &str, below_home: &str) -> Option<PathBuf> {
     let absolute = |name| {
         env::var_os(name)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
     let base = if cfg!(windows) {
-        absolute("APPDATA")
+        absolute(windows)
     } else {
-        absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))
+        absolute(unix).or_else(|| Some(absolute("HOME")?.join(below_home)))
     };
     Some(base?.join("nvide"))
 }

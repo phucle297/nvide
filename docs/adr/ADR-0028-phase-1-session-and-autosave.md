@@ -1,0 +1,59 @@
+# ADR-0028: Phase 1 sessions and autosave
+
+- Status: PROPOSED — IMPLEMENTATION AUTHORIZED BY OWNER, INDEPENDENT REVIEW PENDING
+- Owner: Tech lead
+- Approval required: ADR acceptance rule: tech lead plus one reviewer
+- Prepared-by principals: `agent:claude-code`
+- Authorization: on 2026-12-25 the project owner directed this agent to implement, merge to `main`, and push without waiting for review. That directive permits implementation; it is not a review verdict.
+- Date: 2026-12-25
+- Extends: ADR-0002, ADR-0017, ADR-0024, ADR-0025
+
+## Context
+
+P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe handling of corrupt or stale sessions. The write-ahead log with acknowledged edits is Phase 2 work (P2.3, P2-R7).
+
+## Decision
+
+- The core stores a session: open documents, tabs, windows, the primary cursor and scroll position of each tab, the explorer, and text that was not saved. Terminals and undo history are not stored.
+- A session belongs to the directory NVide was started for, or to the single file it was started with. A directory session is restored at every start. A single-file session exists for recovery only, so a normal exit removes it.
+- The session is stored one second after the last key, at most ten seconds after the first unstored one, and when the UI disconnects. It is a snapshot, not a log: a crash can lose the text typed since the last snapshot. Unsaved text over 16 MiB is not stored.
+- `:q!` and `:qa!` discard text, so the session they leave behind does not contain it.
+- Storing does not wait for the disk, because a flush can take over a second while a build runs and would block typing. A power loss can therefore cost more than a crash. Saving a file with `:w` still waits.
+- Each file is written atomically with a format version and a hash. A file that fails a check is renamed to `*.damaged-<seconds>`, reported, and never used.
+- Unsaved text remembers the file content it started from. If the file changed since, the text is restored and `:w` refuses with the usual choice between `:w!` and `:e!`. A file that is gone and had no unsaved text is reported and its tab is dropped.
+- Untitled text is restored as Untitled. NVide never picks a path for it.
+- An operating-system file lock lets one editor hold a session. A second editor on the same project says so and keeps no session.
+- Sessions are in `$XDG_STATE_HOME/nvide/sessions` or `~/.local/state/nvide/sessions`, and `%LOCALAPPDATA%\nvide\sessions` on Windows. On Unix only the user can read the directory. The text is not encrypted.
+- Autosave writes changed files that have a path after a pause of `nvide.opt.autosave` milliseconds in normal mode. It is off by default. It runs the same events and checks as `:w`, tries once for each change, and never overwrites an external change.
+- The core has no timer. `refreshMs` tells the UI when to ask again, and that request does the work.
+
+## Alternatives
+
+- Autosave on by default would write files the user did not ask to save.
+- Asking at every start whether to restore interrupts the common case.
+- A session inside the project directory could be committed by accident and could bring untrusted state.
+
+## Pros/Cons
+
+Pros: a core crash costs about a second of typing, and no save path changes.
+
+Cons: unsaved text is on disk in plain form, and the whole snapshot is written each time.
+
+## Consequences
+
+The supervisor restarts a failed core and the session brings the text back.
+
+## Migration
+
+The format version lets a later release refuse or convert old files. P2.3 can replace the text snapshot with a log and keep the layout.
+
+## Scalability
+
+Work is proportional to unsaved text, which is bounded for each document.
+
+## Approval record
+
+| Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |

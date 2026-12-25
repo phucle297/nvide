@@ -60,6 +60,14 @@ impl Layout {
         placed
     }
 
+    /// Every window in reading order.
+    pub fn windows(&self) -> Vec<WindowId> {
+        match self {
+            Self::Window(id) => vec![*id],
+            Self::Split { children, .. } => children.iter().flat_map(Self::windows).collect(),
+        }
+    }
+
     /// Puts `new` after `window`, joining an existing split in the same direction.
     pub fn split(&mut self, window: WindowId, new: WindowId, along: bool) {
         match self {

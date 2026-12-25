@@ -5,5 +5,6 @@ pub mod document;
 pub mod editor;
 pub mod explorer;
 pub mod layout;
+pub mod session;
 pub mod terminal;
 pub mod workspace;

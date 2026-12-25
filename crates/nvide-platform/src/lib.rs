@@ -1,8 +1,8 @@
 //! Local process and IPC platform primitives.
 
 use std::{
-    env, io,
-    path::PathBuf,
+    env, fs, io,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -38,6 +38,16 @@ pub fn sibling_executable(name: &str) -> io::Result<PathBuf> {
     ))
 }
 
+/// Holds a file for this process. The system lets go of it even when the process is killed.
+pub struct FileLock(#[allow(dead_code)] fs::File);
+
+impl FileLock {
+    /// Returns `None` when someone else holds `path`. The file itself stays.
+    pub fn try_lock(path: &Path) -> io::Result<Option<Self>> {
+        local::try_lock(path).map(|file| file.map(Self))
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod local {
@@ -46,11 +56,28 @@ mod local {
         io::{self, Read, Write},
         os::unix::{
             fs::FileTypeExt,
+            io::AsRawFd,
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
         time::{Duration, Instant},
     };
+
+    pub fn try_lock(path: &Path) -> io::Result<Option<fs::File>> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // SAFETY: the descriptor belongs to `file`, which is open for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            error => Err(error),
+        }
+    }
 
     pub struct LocalListener {
         inner: UnixListener,
@@ -167,14 +194,18 @@ mod local {
     use std::{
         fs::File,
         io::{self, Read, Write},
-        os::windows::io::{AsRawHandle, FromRawHandle, RawHandle},
+        os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle, RawHandle},
+        },
+        path::Path,
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
-            ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, HANDLE,
-            INVALID_HANDLE_VALUE,
+            ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_SHARING_VIOLATION,
+            HANDLE, INVALID_HANDLE_VALUE,
         },
         Storage::FileSystem::{
             CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -187,6 +218,21 @@ mod local {
             PIPE_UNLIMITED_INSTANCES,
         },
     };
+
+    pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
+        // Sharing nothing makes every other open fail.
+        let opened = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path);
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 
     pub struct LocalListener {
         name: Vec<u16>,

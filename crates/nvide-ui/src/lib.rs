@@ -514,7 +514,8 @@ impl ApplicationHandler for App {
                         self.version = 0;
                         self.text.clear();
                         self.open_first_view(event_loop);
-                        let status = format!("Core restarted, unsaved changes are lost: {error}");
+                        let status =
+                            format!("Core restarted, the last seconds may be lost: {error}");
                         self.set_status(event_loop, Some(status));
                     }
                 }

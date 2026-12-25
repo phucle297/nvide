@@ -42,9 +42,9 @@ impl std::error::Error for DocumentError {}
 
 /// Identifies file content, so touching a file without changing it is not an external change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Fingerprint {
-    len: usize,
-    hash: u64,
+pub struct Fingerprint {
+    pub len: usize,
+    pub hash: u64,
 }
 
 impl Fingerprint {
@@ -58,14 +58,27 @@ impl Fingerprint {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Document {
     buffer: RopeBuffer,
     path: Option<PathBuf>,
     /// Content last read from or written to `path`; `None` when the file did not exist.
     on_disk: Option<Fingerprint>,
     node: UndoNodeId,
-    saved_node: UndoNodeId,
+    /// `None` when no undo step leads to the saved text.
+    saved_node: Option<UndoNodeId>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            buffer: RopeBuffer::default(),
+            path: None,
+            on_disk: None,
+            node: UndoNodeId::default(),
+            saved_node: Some(UndoNodeId::default()),
+        }
+    }
 }
 
 impl Document {
@@ -90,6 +103,23 @@ impl Document {
         })
     }
 
+    /// Brings back text that was never saved. `on_disk` is the content it started from, so a file
+    /// that changed since then counts as an external change.
+    pub fn with_unsaved(path: Option<PathBuf>, text: &str, on_disk: Option<Fingerprint>) -> Self {
+        Self {
+            buffer: RopeBuffer::new(text),
+            path,
+            on_disk,
+            saved_node: None,
+            ..Self::default()
+        }
+    }
+
+    /// The file content last read or written.
+    pub fn on_disk(&self) -> Option<Fingerprint> {
+        self.on_disk
+    }
+
     pub fn buffer(&self) -> &RopeBuffer {
         &self.buffer
     }
@@ -99,7 +129,7 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.node != self.saved_node
+        Some(self.node) != self.saved_node
     }
 
     pub fn apply(&mut self, batch: EditBatch) -> Result<EditOutcome, BufferError> {
@@ -163,10 +193,10 @@ impl Document {
 
     fn write(&mut self, path: PathBuf) -> Result<(), DocumentError> {
         let text = self.buffer.text();
-        write_atomically(&path, text.as_bytes()).map_err(|error| io_error(&path, error))?;
+        write_atomically(&path, text.as_bytes(), true).map_err(|error| io_error(&path, error))?;
         self.on_disk = Some(Fingerprint::of(text.as_bytes()));
         self.path = Some(path);
-        self.saved_node = self.node;
+        self.saved_node = Some(self.node);
         Ok(())
     }
 }
@@ -195,8 +225,9 @@ fn fingerprint(path: &Path) -> Result<Option<Fingerprint>, DocumentError> {
     Ok(read_file(path)?.map(|bytes| Fingerprint::of(&bytes)))
 }
 
-/// Replaces `path` in one rename, so a failure leaves the previous content in place.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces `path` in one rename, so a failure leaves the previous content in place. `durable`
+/// also waits until the content survives a power loss, which can take seconds on a busy disk.
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     // Renaming over a symbolic link would replace the link instead of the file it names.
     let target = match fs::canonicalize(path) {
         Ok(target) => target,
@@ -229,7 +260,9 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&temporary, &target)
     })();
@@ -238,7 +271,9 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
         return result;
     }
-    sync_directory(directory);
+    if durable {
+        sync_directory(directory);
+    }
     Ok(())
 }
 

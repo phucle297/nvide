@@ -31,6 +31,7 @@ Phase 1 runs configuration in one Lua 5.4 state inside `nvide-core`. It is confi
 | `tabstop` | 1 to 16 | 4 | columns between tab stops |
 | `expandtab` | boolean | `true` | `Tab` inserts spaces |
 | `number` | boolean | `false` | show line numbers |
+| `autosave` | 0 to 60000 | 0 | milliseconds without a change before changed files are saved; 0 is never (ADR-0028) |
 | `leader` | one character | space | what `<leader>` means in later mappings |
 
 An unknown name or a wrong type is an error on the line that set it. The other options in the Architecture example wait for the features they control.
