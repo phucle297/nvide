@@ -1,9 +1,11 @@
 //! One-atlas shaped-text renderer for the Phase 0 viewport.
 
 use cosmic_text::{
-    Attrs, Buffer as ShapingBuffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
+    Attrs, Buffer as ShapingBuffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache,
+    SwashContent,
 };
 use std::{
+    collections::HashMap,
     error::Error,
     fmt,
     future::Future,
@@ -160,7 +162,12 @@ impl Renderer {
         let alpha_mode = capabilities.alpha_modes.first().copied().ok_or_else(|| {
             RenderError::Initialization("surface exposes no alpha mode".to_owned())
         })?;
-        let readback_supported = capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let readback_supported = capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && (is_bgra(format)
+                || matches!(
+                    format,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+                ));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | if readback_supported {
@@ -577,6 +584,9 @@ impl Renderer {
         }
         drop(mapped);
         pending.buffer.unmap();
+        if is_bgra(self.config.format) {
+            bgra_to_rgba(&mut rgba);
+        }
         if Instant::now() >= deadline {
             return Err(readback_deadline_error());
         }
@@ -585,6 +595,19 @@ impl Renderer {
             height: pending.height,
             rgba,
         })
+    }
+}
+
+fn is_bgra(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+fn bgra_to_rgba(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
 }
 
@@ -646,11 +669,12 @@ fn build_atlas(
     let mut atlas_y = 1_u32;
     let mut row_height = 0_u32;
     let mut glyph_index = 0_u32;
+    let mut placed = HashMap::<CacheKey, (u32, u32)>::new();
 
     for run in shaping.layout_runs() {
         for glyph in run.glyphs {
             let physical = glyph.physical((0.0, 0.0), 1.0);
-            let Some(image) = cache.get_image(font_system, physical.cache_key).clone() else {
+            let Some(image) = cache.get_image(font_system, physical.cache_key) else {
                 continue;
             };
             let glyph_width = image.placement.width;
@@ -658,16 +682,27 @@ fn build_atlas(
             if glyph_width == 0 || glyph_height == 0 {
                 continue;
             }
-            if atlas_x + glyph_width + 1 > ATLAS_SIZE {
-                atlas_x = 1;
-                atlas_y = atlas_y.saturating_add(row_height + 1);
-                row_height = 0;
-            }
-            if atlas_y + glyph_height + 1 > ATLAS_SIZE {
-                return Err(RenderError::AtlasFull);
-            }
-            row_height = row_height.max(glyph_height);
-            copy_glyph(&mut atlas, atlas_x, atlas_y, &image);
+            let (glyph_x, glyph_y) = match placed.get(&physical.cache_key) {
+                Some(&origin) => origin,
+                None => {
+                    if atlas_x + glyph_width + 1 > ATLAS_SIZE {
+                        atlas_x = 1;
+                        atlas_y = atlas_y.saturating_add(row_height + 1);
+                        row_height = 0;
+                    }
+                    if atlas_x + glyph_width + 1 > ATLAS_SIZE
+                        || atlas_y + glyph_height + 1 > ATLAS_SIZE
+                    {
+                        return Err(RenderError::AtlasFull);
+                    }
+                    let origin = (atlas_x, atlas_y);
+                    copy_glyph(&mut atlas, atlas_x, atlas_y, image);
+                    placed.insert(physical.cache_key, origin);
+                    row_height = row_height.max(glyph_height);
+                    atlas_x += glyph_width + 1;
+                    origin
+                }
+            };
 
             let x = physical.x + image.placement.left;
             let y = run.line_y as i32 + physical.y - image.placement.top;
@@ -675,10 +710,10 @@ fn build_atlas(
             let x1 = pixel_to_ndc_x((x + glyph_width as i32) as f32, width);
             let y0 = pixel_to_ndc_y(y as f32, height);
             let y1 = pixel_to_ndc_y((y + glyph_height as i32) as f32, height);
-            let u0 = atlas_x as f32 / ATLAS_SIZE as f32;
-            let u1 = (atlas_x + glyph_width) as f32 / ATLAS_SIZE as f32;
-            let v0 = atlas_y as f32 / ATLAS_SIZE as f32;
-            let v1 = (atlas_y + glyph_height) as f32 / ATLAS_SIZE as f32;
+            let u0 = glyph_x as f32 / ATLAS_SIZE as f32;
+            let u1 = (glyph_x + glyph_width) as f32 / ATLAS_SIZE as f32;
+            let v0 = glyph_y as f32 / ATLAS_SIZE as f32;
+            let v1 = (glyph_y + glyph_height) as f32 / ATLAS_SIZE as f32;
             for vertex in [
                 [x0, y0, u0, v0],
                 [x1, y0, u1, v0],
@@ -693,7 +728,6 @@ fn build_atlas(
                 indices.extend((glyph_index * 4 + index).to_ne_bytes());
             }
             glyph_index = glyph_index.checked_add(1).ok_or(RenderError::AtlasFull)?;
-            atlas_x += glyph_width + 1;
         }
     }
     Ok((atlas, vertices, indices))
@@ -766,6 +800,37 @@ mod tests {
     #[test]
     fn cosmic_text_shapes_bidi_and_fallback_text() {
         assert!(shape_text("NVide → λ مرحبا") > 5);
+    }
+
+    #[test]
+    fn a_full_screen_of_repeated_glyphs_fits_the_atlas() -> Result<(), RenderError> {
+        let (width, height) = (3_840, 2_160);
+        let mut font_system = FontSystem::new();
+        let mut shaping = ShapingBuffer::new(&mut font_system, Metrics::new(24.0, 32.0));
+        shaping.set_size(&mut font_system, Some(width as f32), Some(height as f32));
+        shaping.set_text(
+            &mut font_system,
+            &"The quick brown fox jumps over the lazy dog. ".repeat(400),
+            &Attrs::new().family(Family::Monospace),
+            Shaping::Advanced,
+        );
+        let (atlas, vertices, indices) = build_atlas(
+            &shaping,
+            &mut font_system,
+            &mut SwashCache::new(),
+            width,
+            height,
+        )?;
+        assert_eq!(atlas.len(), (ATLAS_SIZE * ATLAS_SIZE * 4) as usize);
+        assert_eq!(vertices.len() / (4 * 16), indices.len() / (6 * 4));
+        Ok(())
+    }
+
+    #[test]
+    fn bgra_readback_becomes_rgba() {
+        let mut pixels = vec![3, 2, 1, 255, 6, 5, 4, 0];
+        bgra_to_rgba(&mut pixels);
+        assert_eq!(pixels, [1, 2, 3, 255, 4, 5, 6, 0]);
     }
 
     #[test]
