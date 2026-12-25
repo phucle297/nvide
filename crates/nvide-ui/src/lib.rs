@@ -1,6 +1,7 @@
-//! Winit-owned Phase 0 UI, input routing, and core supervision.
+//! Winit-owned UI, input routing, and core supervision.
 
-use nvide_ipc::schema;
+use nvide_ipc::schema::{self, EditorView, KeyCode, KeyRequest, Mode, ViewSize};
+use nvide_render::{Color, Highlight, Scene};
 use std::{
     collections::VecDeque,
     env,
@@ -26,6 +27,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: usize = 3;
 const UNHEALTHY_MISSES: u8 = 3;
+const CURSOR_COLOR: Color = [130, 170, 255, 160];
+const SELECTION_COLOR: Color = [70, 90, 150, 160];
+const STATUS_COLOR: Color = [40, 46, 64, 255];
 const EDIT_STABILIZATION: Duration = Duration::from_secs(1);
 const EDIT_FINALIZER_DELAY: Duration = Duration::from_millis(50);
 const EDIT_SENTINELS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -68,11 +72,18 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<nvide_render::Renderer>,
     core: Option<CoreSupervisor>,
-    /// Mirrors the core buffer at `version`; notices belong in `status`.
-    text: String,
+    /// The file named on the command line.
+    path: Option<String>,
+    /// What the core last showed. The UI never edits it.
+    view: Option<EditorView>,
+    /// Set when a request went unanswered, so `view` may be behind the core.
+    view_is_stale: bool,
+    /// A notice from the UI itself, shown before the core's own message.
     status: Option<String>,
     modifiers: ModifiersState,
     retry_redraw: bool,
+    /// The Phase 0 benchmark's mirror of its buffer.
+    text: String,
     version: u64,
     trace_id: u64,
     heartbeat_sequence: u64,
@@ -87,23 +98,19 @@ impl App {
             window: None,
             renderer: None,
             core: None,
-            text: String::new(),
+            path: options.path,
+            view: None,
+            view_is_stale: false,
             status: None,
             modifiers: ModifiersState::empty(),
             retry_redraw: false,
+            text: String::new(),
             version: 0,
             trace_id: 0,
             heartbeat_sequence: 0,
             last_heartbeat: Instant::now(),
             failure: None,
             benchmark: options.benchmark,
-        }
-    }
-
-    fn visible_text(&self) -> String {
-        match self.status.as_ref() {
-            Some(status) => format!("{status}\n{}", self.text),
-            None => self.text.clone(),
         }
     }
 
@@ -117,16 +124,123 @@ impl App {
     }
 }
 
-fn typed_text(key: &Key, modifiers: ModifiersState) -> Option<&str> {
+/// The key to send to the core, or `None` for keys it does not handle.
+fn core_key(key: &Key, modifiers: ModifiersState) -> Option<(KeyCode, String, bool)> {
     // AltGr is reported as Ctrl+Alt on Windows and still types text.
-    if modifiers.super_key() || modifiers.control_key() && !modifiers.alt_key() {
+    let ctrl = modifiers.control_key() && !modifiers.alt_key();
+    if modifiers.super_key() {
         return None;
     }
-    match key {
-        Key::Character(text) if !text.chars().any(char::is_control) => Some(text.as_str()),
-        Key::Named(NamedKey::Space) => Some(" "),
-        _ => None,
+    let code = match key {
+        Key::Character(text) if !text.chars().any(char::is_control) => {
+            return Some((KeyCode::Text, text.to_string(), ctrl));
+        }
+        Key::Named(NamedKey::Space) => return Some((KeyCode::Text, " ".to_owned(), ctrl)),
+        Key::Named(NamedKey::Enter) => KeyCode::Enter,
+        Key::Named(NamedKey::Tab) => KeyCode::Tab,
+        Key::Named(NamedKey::Backspace) => KeyCode::Backspace,
+        Key::Named(NamedKey::Delete) => KeyCode::Delete,
+        Key::Named(NamedKey::Escape) => KeyCode::Escape,
+        Key::Named(NamedKey::ArrowLeft) => KeyCode::Left,
+        Key::Named(NamedKey::ArrowRight) => KeyCode::Right,
+        Key::Named(NamedKey::ArrowUp) => KeyCode::Up,
+        Key::Named(NamedKey::ArrowDown) => KeyCode::Down,
+        Key::Named(NamedKey::Home) => KeyCode::Home,
+        Key::Named(NamedKey::End) => KeyCode::End,
+        _ => return None,
+    };
+    Some((code, String::new(), ctrl))
+}
+
+/// Text rows and columns that remain once the status line has its row.
+fn text_size((rows, columns): (usize, usize)) -> ViewSize {
+    ViewSize {
+        rows: u16::try_from(rows.saturating_sub(1).max(1)).unwrap_or(u16::MAX),
+        columns: u16::try_from(columns).unwrap_or(u16::MAX),
     }
+}
+
+/// Lays out a view above a status line on the last row.
+fn scene(
+    view: Option<&EditorView>,
+    status: Option<&str>,
+    (rows, columns): (usize, usize),
+) -> Scene {
+    let status_row = rows.saturating_sub(1);
+    let mut scene = Scene::default();
+    let mut status_line = status.unwrap_or_default().to_owned();
+    if let Some(view) = view {
+        scene.rows = view.lines.iter().take(status_row).cloned().collect();
+        let typing_command = view.mode == Mode::Command;
+        for (spans, color, caret) in [
+            (&view.selections, SELECTION_COLOR, false),
+            (&view.cursors, CURSOR_COLOR, view.mode == Mode::Insert),
+        ] {
+            if color == CURSOR_COLOR && typing_command {
+                continue;
+            }
+            scene.highlights.extend(
+                spans
+                    .iter()
+                    .filter(|span| usize::from(span.row) < status_row)
+                    .map(|span| Highlight {
+                        row: span.row.into(),
+                        start: span.start.into(),
+                        end: span.end.into(),
+                        color,
+                        caret,
+                    }),
+            );
+        }
+        if typing_command {
+            status_line.clone_from(&view.command_line);
+        } else {
+            let mode = match view.mode {
+                Mode::Normal | Mode::Command => "NORMAL",
+                Mode::Insert => "INSERT",
+                Mode::Visual => "VISUAL",
+                Mode::VisualLine => "V-LINE",
+            };
+            let dirty = if view.dirty { " [+]" } else { "" };
+            let notice = status.unwrap_or(&view.message);
+            status_line = format!(
+                "{mode}  {}{dirty}  {}:{}  {notice}",
+                view.title, view.line, view.column
+            );
+        }
+        if typing_command {
+            // Keep the end of a long command visible, with room for the caret.
+            let length = status_line.chars().count();
+            let hidden = (length + 1).saturating_sub(columns);
+            status_line = status_line.chars().skip(hidden).collect();
+            scene.highlights.push(Highlight {
+                row: status_row,
+                start: length - hidden,
+                end: length - hidden + 1,
+                color: CURSOR_COLOR,
+                caret: true,
+            });
+        }
+    }
+    scene.rows.resize(status_row, String::new());
+    scene.rows.push(
+        status_line
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(columns)
+            .collect(),
+    );
+    scene.highlights.insert(
+        0,
+        Highlight {
+            row: status_row,
+            start: 0,
+            end: columns + 1,
+            color: STATUS_COLOR,
+            caret: false,
+        },
+    );
+    scene
 }
 
 impl Drop for App {
@@ -143,7 +257,7 @@ impl ApplicationHandler for App {
         }
         let benchmark = self.benchmark.is_some();
         let attributes = Window::default_attributes()
-            .with_title("NVide Phase 0")
+            .with_title("NVide")
             .with_inner_size(if benchmark {
                 winit::dpi::PhysicalSize::new(1920, 1080)
             } else {
@@ -154,21 +268,15 @@ impl ApplicationHandler for App {
             Err(error) => return self.fail(event_loop, error),
         };
         let size = window.inner_size();
-        let mut renderer =
-            match nvide_render::Renderer::new(window.clone(), size.width, size.height) {
-                Ok(renderer) => renderer,
-                Err(error) => return self.fail(event_loop, error),
-            };
+        let renderer = match nvide_render::Renderer::new(window.clone(), size.width, size.height) {
+            Ok(renderer) => renderer,
+            Err(error) => return self.fail(event_loop, error),
+        };
         let needs_core = !matches!(self.benchmark, Some(Benchmark::Clear { .. }));
         if needs_core {
             match core_executable().and_then(CoreSupervisor::start) {
                 Ok(core) => self.core = Some(core),
-                Err(error) => {
-                    self.status = Some(format!("Core unavailable: {error}"));
-                    if let Err(render_error) = renderer.set_text(&self.visible_text()) {
-                        return self.fail(event_loop, render_error);
-                    }
-                }
+                Err(error) => self.status = Some(format!("Core unavailable: {error}")),
             }
         }
         if let Some(benchmark) = self.benchmark.as_mut() {
@@ -183,6 +291,9 @@ impl ApplicationHandler for App {
         }
         self.renderer = Some(renderer);
         self.window = Some(window.clone());
+        if !benchmark {
+            self.open_first_view(event_loop);
+        }
         window.request_redraw();
     }
 
@@ -196,7 +307,7 @@ impl ApplicationHandler for App {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close(event_loop),
             WindowEvent::Resized(_) if self.is_minimized() => {}
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -205,13 +316,13 @@ impl ApplicationHandler for App {
                     }
                 }
                 if self.benchmark.is_none() {
-                    self.request_redraw();
+                    self.refresh_view(event_loop, false);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Some(text) = typed_text(&event.logical_key, self.modifiers) {
-                    self.apply_text(event_loop, text);
+                if let Some((code, text, ctrl)) = core_key(&event.logical_key, self.modifiers) {
+                    self.send_key(event_loop, code, text, ctrl);
                 }
             }
             WindowEvent::RedrawRequested if self.is_minimized() => {}
@@ -276,17 +387,27 @@ impl ApplicationHandler for App {
             Some(CoreHealth::Unhealthy(error)) => {
                 self.set_status(event_loop, Some(format!("Core degraded: {error}")));
             }
-            Some(CoreHealth::Recovered) => self.set_status(event_loop, None),
+            Some(CoreHealth::Recovered) => {
+                self.status = None;
+                self.refresh_view(event_loop, false);
+            }
+            Some(CoreHealth::Healthy) if self.view_is_stale => {
+                self.refresh_view(event_loop, false);
+            }
             Some(CoreHealth::RestartRequired(error)) => {
-                let status = match self.core.as_mut().map(CoreSupervisor::restart) {
-                    Some(Err(restart_error)) => format!("Core disabled: {restart_error}"),
+                match self.core.as_mut().map(CoreSupervisor::restart) {
+                    Some(Err(restart_error)) => {
+                        let status = format!("Core disabled: {restart_error}");
+                        self.set_status(event_loop, Some(status));
+                    }
                     _ => {
                         self.version = 0;
                         self.text.clear();
-                        format!("Core restarted with an empty buffer: {error}")
+                        self.open_first_view(event_loop);
+                        let status = format!("Core restarted, unsaved changes are lost: {error}");
+                        self.set_status(event_loop, Some(status));
                     }
-                };
-                self.set_status(event_loop, Some(status));
+                }
             }
             Some(CoreHealth::Healthy | CoreHealth::Missed) | None => {}
         }
@@ -307,18 +428,111 @@ impl App {
     fn set_status(&mut self, event_loop: &ActiveEventLoop, status: Option<String>) {
         if self.status != status {
             self.status = status;
-            self.refresh_text(event_loop);
+            self.refresh_scene(event_loop);
         }
     }
 
-    fn refresh_text(&mut self, event_loop: &ActiveEventLoop) {
-        let text = self.visible_text();
-        if let Some(renderer) = self.renderer.as_mut() {
-            if let Err(error) = renderer.set_text(&text) {
-                self.handle_render_error(event_loop, error);
+    fn refresh_scene(&mut self, event_loop: &ActiveEventLoop) {
+        // A benchmark draws its own text.
+        if self.benchmark.is_none() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                let scene = scene(self.view.as_ref(), self.status.as_deref(), renderer.grid());
+                if let Err(error) = renderer.set_scene(scene) {
+                    self.handle_render_error(event_loop, error);
+                }
             }
         }
         self.request_redraw();
+    }
+
+    fn text_size(&self) -> ViewSize {
+        text_size(self.renderer.as_ref().map_or((1, 1), |r| r.grid()))
+    }
+
+    /// Sends one request and shows its view. Returns false when there was no answer.
+    fn show(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: impl FnOnce(
+            &mut nvide_ipc::Client<nvide_ipc::LocalStream>,
+            u64,
+            ViewSize,
+        ) -> Result<EditorView, nvide_ipc::ProtocolError>,
+    ) -> bool {
+        self.trace_id = self.trace_id.saturating_add(1);
+        let size = self.text_size();
+        let Some(core) = self.core.as_mut() else {
+            self.refresh_scene(event_loop);
+            return false;
+        };
+        match request(&mut core.client, self.trace_id, size) {
+            Ok(view) => {
+                self.view_is_stale = false;
+                self.status = None;
+                let exit = view.exit;
+                if let Some(window) = self.window.as_ref() {
+                    let dirty = if view.dirty { "* " } else { "" };
+                    window.set_title(&format!("{dirty}{} - NVide", view.title));
+                }
+                self.view = Some(view);
+                self.refresh_scene(event_loop);
+                if exit {
+                    event_loop.exit();
+                }
+                true
+            }
+            Err(error) => {
+                self.view_is_stale = true;
+                self.set_status(event_loop, Some(format!("Core did not answer: {error}")));
+                false
+            }
+        }
+    }
+
+    fn send_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, text: String, ctrl: bool) {
+        self.show(event_loop, |client, trace_id, size| {
+            client.key(&KeyRequest {
+                trace_id,
+                size,
+                code,
+                text,
+                ctrl,
+            })
+        });
+    }
+
+    fn refresh_view(&mut self, event_loop: &ActiveEventLoop, close: bool) -> bool {
+        self.show(event_loop, |client, trace_id, size| {
+            client.view(&schema::ViewRequest {
+                trace_id,
+                size,
+                close,
+            })
+        })
+    }
+
+    fn open_first_view(&mut self, event_loop: &ActiveEventLoop) {
+        match self.path.clone() {
+            Some(path) => {
+                self.show(event_loop, |client, trace_id, size| {
+                    client.open(&schema::OpenRequest {
+                        trace_id,
+                        size,
+                        path,
+                    })
+                });
+            }
+            None => {
+                self.refresh_view(event_loop, false);
+            }
+        }
+    }
+
+    /// Closes at once unless the core reports unsaved changes.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.benchmark.is_some() || !self.refresh_view(event_loop, true) {
+            event_loop.exit();
+        }
     }
 
     fn after_present(&mut self, event_loop: &ActiveEventLoop, frame: nvide_render::PresentedFrame) {
@@ -428,35 +642,6 @@ impl App {
         }
     }
 
-    fn apply_text(&mut self, event_loop: &ActiveEventLoop, text: &str) {
-        let Some(core) = self.core.as_mut() else {
-            return;
-        };
-        self.trace_id = self.trace_id.saturating_add(1);
-        let request = schema::EditRequest {
-            trace_id: self.trace_id,
-            expected_version: self.version,
-            char_offset: self.text.chars().count() as u64,
-            text: text.to_owned(),
-            dispatch_ns: match nvide_platform::monotonic_ns() {
-                Ok(timestamp) => timestamp,
-                Err(error) => return self.fail(event_loop, error),
-            },
-        };
-        match core.edit(&request) {
-            Ok(viewport)
-                if viewport.trace_id == self.trace_id && viewport.version == self.version + 1 =>
-            {
-                self.version = viewport.version;
-                self.text = viewport.text;
-                self.status = None;
-                self.refresh_text(event_loop);
-            }
-            Ok(_) => self.fail(event_loop, "core returned a stale viewport"),
-            Err(error) => self.set_status(event_loop, Some(format!("Core edit failed: {error}"))),
-        }
-    }
-
     fn handle_render_error(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -471,7 +656,9 @@ impl App {
             // The text is intact in the core, so only this viewport is replaced by the notice.
             nvide_render::RenderError::AtlasFull if self.benchmark.is_none() => {
                 if let Some(renderer) = self.renderer.as_mut() {
-                    if let Err(error) = renderer.set_text(&format!("Cannot display text: {error}"))
+                    let notice = format!("Cannot display text: {error}");
+                    if let Err(error) =
+                        renderer.set_scene(scene(None, Some(&notice), renderer.grid()))
                     {
                         self.fail(event_loop, error);
                     }
@@ -512,6 +699,7 @@ impl App {
 
 struct RunOptions {
     benchmark: Option<Benchmark>,
+    path: Option<String>,
 }
 
 impl RunOptions {
@@ -521,7 +709,17 @@ impl RunOptions {
             .iter()
             .position(|argument| argument == "--phase0-benchmark")
         else {
-            return Ok(Self { benchmark: None });
+            return match args.as_slice() {
+                [] => Ok(Self {
+                    benchmark: None,
+                    path: None,
+                }),
+                [path] if !path.starts_with('-') => Ok(Self {
+                    benchmark: None,
+                    path: Some(path.clone()),
+                }),
+                _ => Err(UiError("usage: nvide [file]".to_owned())),
+            };
         };
         let kind = args
             .get(index + 1)
@@ -571,6 +769,7 @@ impl RunOptions {
         };
         Ok(Self {
             benchmark: Some(benchmark),
+            path: None,
         })
     }
 }
@@ -1218,8 +1417,6 @@ struct CoreSupervisor {
     restart_budget: RestartBudget,
     missed_heartbeats: u8,
     last_healthy: Instant,
-    /// The core may or may not have applied a timed-out edit, so its version is unknown.
-    edit_unresolved: bool,
 }
 
 impl CoreSupervisor {
@@ -1236,17 +1433,7 @@ impl CoreSupervisor {
             restart_budget: RestartBudget::default(),
             missed_heartbeats: 0,
             last_healthy: Instant::now(),
-            edit_unresolved: false,
         })
-    }
-
-    fn edit(
-        &mut self,
-        request: &schema::EditRequest,
-    ) -> Result<schema::ViewportSnapshot, nvide_ipc::ProtocolError> {
-        let result = self.client.edit(request);
-        self.edit_unresolved |= matches!(result, Err(nvide_ipc::ProtocolError::RequestTimeout(_)));
-        result
     }
 
     fn edit_before(
@@ -1258,9 +1445,6 @@ impl CoreSupervisor {
     }
 
     fn heartbeat(&mut self, sequence: u64) -> CoreHealth {
-        if self.edit_unresolved {
-            return CoreHealth::RestartRequired("core edit timed out".to_owned());
-        }
         let result = match self.child.try_wait() {
             Ok(Some(_)) => Err(UiError("core process exited".to_owned())),
             Ok(None) => self
@@ -1302,7 +1486,6 @@ impl CoreSupervisor {
         self.client = client;
         self.missed_heartbeats = 0;
         self.last_healthy = Instant::now();
-        self.edit_unresolved = false;
         Ok(())
     }
 }
@@ -1485,6 +1668,12 @@ mod tests {
         let mut version = 0_u64;
         let mut text = String::new();
         nvide_ipc::serve(stream, move |request| {
+            let nvide_ipc::Request::Edit(request) = request else {
+                return Err(schema::RpcError {
+                    code: schema::ErrorCode::UnknownMethod,
+                    message: "the fixture only edits".to_owned(),
+                });
+            };
             let core_received_ns =
                 nvide_ipc::platform_monotonic_ns().map_err(|error| schema::RpcError {
                     code: schema::ErrorCode::Internal,
@@ -1503,7 +1692,7 @@ mod tests {
                     code: schema::ErrorCode::Internal,
                     message: error.to_string(),
                 })?;
-            Ok(schema::ViewportSnapshot {
+            Ok(nvide_ipc::Response::Viewport(schema::ViewportSnapshot {
                 trace_id: request.trace_id,
                 version,
                 text: text.clone(),
@@ -1515,7 +1704,7 @@ mod tests {
                         message: error.to_string(),
                     }
                 })?,
-            })
+            }))
         })?;
         Ok(())
     }
@@ -1748,18 +1937,7 @@ mod tests {
         supervisor.last_healthy = Instant::now() - Duration::from_secs(3);
         assert_eq!(supervisor.heartbeat(2), CoreHealth::Missed);
         assert_eq!(supervisor.heartbeat(3), CoreHealth::Missed);
-        let CoreHealth::Unhealthy(error) = supervisor.heartbeat(4) else {
-            return Err("supervisor did not enter degraded state".into());
-        };
-        let mut app = App::new(RunOptions { benchmark: None });
-        app.text = "typed".to_owned();
-        app.status = Some(format!("Core degraded: {error}"));
-        assert_eq!(
-            app.visible_text(),
-            "Core degraded: core process exited\ntyped"
-        );
-        assert_eq!(app.text, "typed");
-
+        assert!(matches!(supervisor.heartbeat(4), CoreHealth::Unhealthy(_)));
         supervisor.last_healthy = Instant::now() - Duration::from_secs(5);
         assert!(matches!(
             supervisor.heartbeat(5),
@@ -1769,7 +1947,7 @@ mod tests {
         assert_eq!(supervisor.heartbeat(6), CoreHealth::Healthy);
 
         let dispatch_ns = nvide_ipc::platform_monotonic_ns()?;
-        let viewport = supervisor.edit(&schema::EditRequest {
+        let viewport = supervisor.client.edit(&schema::EditRequest {
             trace_id: 9,
             expected_version: 0,
             char_offset: 0,
@@ -1843,41 +2021,91 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolved_edit_requires_a_restart() -> Result<(), Box<dyn Error>> {
-        let command = fixture_command("tests::phase0_hung_core_fixture", true)?;
-        let mut supervisor = CoreSupervisor::start(command)?;
-        assert!(matches!(
-            supervisor.edit(&schema::EditRequest {
-                trace_id: 1,
-                expected_version: 0,
-                char_offset: 0,
-                text: "x".to_owned(),
-                dispatch_ns: 1,
-            }),
-            Err(nvide_ipc::ProtocolError::RequestTimeout(_))
-        ));
-        assert!(matches!(
-            supervisor.heartbeat(1),
-            CoreHealth::RestartRequired(_)
-        ));
-        supervisor.restart()?;
-        assert!(!supervisor.edit_unresolved);
-        Ok(())
+    fn keys_map_to_the_core_and_system_shortcuts_do_not() {
+        let letter = Key::Character("c".into());
+        let none = ModifiersState::empty();
+        let text = |text: &str, ctrl| Some((KeyCode::Text, text.to_owned(), ctrl));
+        assert_eq!(core_key(&letter, none), text("c", false));
+        assert_eq!(core_key(&letter, ModifiersState::CONTROL), text("c", true));
+        assert_eq!(
+            core_key(&Key::Named(NamedKey::Space), none),
+            text(" ", false)
+        );
+        assert_eq!(
+            core_key(&Key::Named(NamedKey::Enter), none),
+            Some((KeyCode::Enter, String::new(), false))
+        );
+        assert_eq!(core_key(&Key::Named(NamedKey::F1), none), None);
+        assert_eq!(core_key(&letter, ModifiersState::SUPER), None);
+        assert_eq!(
+            core_key(&letter, ModifiersState::CONTROL | ModifiersState::ALT),
+            text("c", false)
+        );
+    }
+
+    fn view(mode: Mode) -> EditorView {
+        let span = |start| schema::Span {
+            row: 0,
+            start,
+            end: start + 1,
+        };
+        EditorView {
+            trace_id: 1,
+            version: 1,
+            lines: vec!["one".to_owned(), "two".to_owned()],
+            cursors: vec![span(0)],
+            selections: vec![span(1)],
+            mode,
+            title: "a.rs".to_owned(),
+            dirty: true,
+            message: "saved".to_owned(),
+            command_line: ":w long".to_owned(),
+            line: 3,
+            column: 4,
+            exit: false,
+        }
     }
 
     #[test]
-    fn typed_text_accepts_space_and_ignores_shortcuts() {
-        let letter = Key::Character("c".into());
-        let none = ModifiersState::empty();
-        assert_eq!(typed_text(&letter, none), Some("c"));
-        assert_eq!(typed_text(&Key::Named(NamedKey::Space), none), Some(" "));
-        assert_eq!(typed_text(&Key::Named(NamedKey::Enter), none), None);
-        assert_eq!(typed_text(&letter, ModifiersState::CONTROL), None);
-        assert_eq!(typed_text(&letter, ModifiersState::SUPER), None);
+    fn the_status_line_sits_below_the_text() {
+        let shown = scene(Some(&view(Mode::Normal)), None, (4, 40));
         assert_eq!(
-            typed_text(&letter, ModifiersState::CONTROL | ModifiersState::ALT),
-            Some("c")
+            shown.rows,
+            ["one", "two", "", "NORMAL  a.rs [+]  3:4  saved"]
         );
+        let colors: Vec<_> = shown.highlights.iter().map(|h| (h.row, h.color)).collect();
+        assert_eq!(
+            colors,
+            [(3, STATUS_COLOR), (0, SELECTION_COLOR), (0, CURSOR_COLOR)]
+        );
+        assert!(!shown.highlights[2].caret);
+        let insert = scene(Some(&view(Mode::Insert)), Some("Core\ndegraded"), (2, 80));
+        assert!(insert.highlights[2].caret);
+        // A UI notice replaces the core's message but not the text.
+        assert_eq!(insert.rows, ["one", "INSERT  a.rs [+]  3:4  Core degraded"]);
+    }
+
+    #[test]
+    fn a_long_command_keeps_its_caret_visible() {
+        let shown = scene(Some(&view(Mode::Command)), None, (3, 5));
+        assert_eq!(shown.rows[2], "long");
+        assert_eq!(
+            shown.highlights.last().map(|h| (h.row, h.start)),
+            Some((2, 4))
+        );
+        // Nothing here may depend on the window being large enough.
+        assert_eq!(scene(None, Some("x"), (1, 1)).rows, ["x"]);
+        assert_eq!(scene(Some(&view(Mode::Command)), None, (1, 1)).rows, [""]);
+    }
+
+    #[test]
+    fn one_file_may_be_named() -> Result<(), UiError> {
+        let parse = |args: &[&str]| RunOptions::parse(args.iter().map(|a| (*a).to_owned()));
+        assert_eq!(parse(&[])?.path, None);
+        assert_eq!(parse(&["a.rs"])?.path.as_deref(), Some("a.rs"));
+        assert!(parse(&["a.rs", "b.rs"]).is_err());
+        assert!(parse(&["--nope"]).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use nvide_buffer::{Buffer, CursorSnapshot, RopeBuffer};
-use nvide_ipc::schema;
+use nvide_core::workspace::Workspace;
+use nvide_ipc::{schema, Request, Response};
 use std::{env, error::Error};
 
-/// Every viewport carries the whole buffer in one NRPC payload; 1 KiB covers the message envelope.
+/// Every Phase 0 viewport carries the whole buffer in one NRPC payload; 1 KiB covers the message envelope.
 const MAX_BUFFER_BYTES: usize = nvide_ipc::MAX_PAYLOAD - 1024;
 
 fn main() {
@@ -16,7 +17,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     let endpoint = endpoint_from_args().ok_or("missing --endpoint or NVIDE_NRPC_ENDPOINT")?;
     let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
     let mut core = CoreState::default();
-    nvide_ipc::serve(stream, move |request| core.apply(request))?;
+    let mut workspace = Workspace::default();
+    nvide_ipc::serve(stream, move |request| {
+        Ok(match request {
+            Request::Edit(request) => Response::Viewport(core.apply(request)?),
+            Request::Key(request) => Response::View(workspace.key(&request)),
+            Request::View(request) => Response::View(workspace.view(&request)),
+            Request::Open(request) => Response::View(workspace.open(&request)),
+        })
+    })?;
     Ok(())
 }
 
@@ -34,6 +43,7 @@ fn nvide_platform_endpoint() -> &'static str {
     "NVIDE_NRPC_ENDPOINT"
 }
 
+/// The Phase 0 whole-buffer path, kept for the P0.2 edit benchmark (ADR-0025).
 #[derive(Default)]
 struct CoreState {
     buffer: RopeBuffer,

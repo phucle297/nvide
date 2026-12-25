@@ -37,6 +37,48 @@ fn core_failure_restarts_and_rebinds_over_local_transport() -> Result<(), Box<dy
 }
 
 #[test]
+fn a_file_is_opened_typed_into_and_saved_over_nrpc() -> Result<(), Box<dyn Error>> {
+    let path = std::env::temp_dir().join(format!("nvide-lifecycle-{}.txt", std::process::id()));
+    std::fs::write(&path, "world\n")?;
+    let endpoint = test_endpoint("editor")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let (mut child, mut client) = spawn(&listener, &endpoint)?;
+    let size = schema::ViewSize {
+        rows: 10,
+        columns: 40,
+    };
+    let view = client.open(&schema::OpenRequest {
+        trace_id: 1,
+        size,
+        path: path.display().to_string(),
+    })?;
+    assert_eq!((view.trace_id, view.lines[0].as_str()), (1, "world"));
+
+    let mut press = |code, text: &str| {
+        client.key(&schema::KeyRequest {
+            trace_id: 2,
+            size,
+            code,
+            text: text.to_owned(),
+            ctrl: false,
+        })
+    };
+    let view = press(schema::KeyCode::Text, "ihello ")?;
+    assert_eq!((view.mode, view.dirty), (schema::Mode::Insert, true));
+    assert_eq!(view.lines[0], "hello world");
+    press(schema::KeyCode::Escape, "")?;
+    press(schema::KeyCode::Text, ":w")?;
+    let view = press(schema::KeyCode::Enter, "")?;
+    assert!(!view.dirty, "{}", view.message);
+    assert_eq!(std::fs::read_to_string(&path)?, "hello world\n");
+
+    child.kill()?;
+    child.wait()?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
 fn core_process_enforces_version_handshake() -> Result<(), Box<dyn Error>> {
     let endpoint = test_endpoint("compatible-version")?;
     let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
@@ -47,7 +89,7 @@ fn core_process_enforces_version_handshake() -> Result<(), Box<dyn Error>> {
         &reply.payload,
         nvide_ipc::MESSAGE_HELLO_ACK,
     )?)?;
-    assert_eq!(ack.selected_version, schema::Version { major: 1, minor: 0 });
+    assert_eq!(ack.selected_version, schema::Version { major: 1, minor: 1 });
     child.kill()?;
     child.wait()?;
 

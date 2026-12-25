@@ -61,3 +61,75 @@ struct ViewportSnapshot {
 struct Heartbeat {
   sequence @0 :UInt64;
 }
+
+# NRPC 1.1 (ADR-0025).
+
+enum KeyCode {
+  text @0;
+  enter @1;
+  tab @2;
+  backspace @3;
+  delete @4;
+  escape @5;
+  left @6;
+  right @7;
+  up @8;
+  down @9;
+  home @10;
+  end @11;
+}
+
+struct ViewSize {
+  rows @0 :UInt16;
+  columns @1 :UInt16;
+}
+
+struct KeyRequest {
+  traceId @0 :UInt64;
+  size @1 :ViewSize;
+  code @2 :KeyCode;
+  text @3 :Text;
+  ctrl @4 :Bool;
+}
+
+struct ViewRequest {
+  traceId @0 :UInt64;
+  size @1 :ViewSize;
+  close @2 :Bool;
+}
+
+struct OpenRequest {
+  traceId @0 :UInt64;
+  size @1 :ViewSize;
+  path @2 :Text;
+}
+
+enum Mode {
+  normal @0;
+  insert @1;
+  visual @2;
+  visualLine @3;
+  command @4;
+}
+
+struct Span {
+  row @0 :UInt16;
+  start @1 :UInt16;
+  end @2 :UInt16;
+}
+
+struct EditorView {
+  traceId @0 :UInt64;
+  version @1 :UInt64;
+  lines @2 :List(Text);
+  cursors @3 :List(Span);
+  selections @4 :List(Span);
+  mode @5 :Mode;
+  title @6 :Text;
+  dirty @7 :Bool;
+  message @8 :Text;
+  commandLine @9 :Text;
+  line @10 :UInt64;
+  column @11 :UInt64;
+  exit @12 :Bool;
+}

@@ -1,14 +1,15 @@
-//! One-atlas shaped-text renderer for the Phase 0 viewport.
+//! One-atlas shaped-text renderer for a grid of monospace rows.
 
 use cosmic_text::{
     Attrs, Buffer as ShapingBuffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache,
-    SwashContent,
+    SwashContent, Wrap,
 };
 use std::{
     collections::HashMap,
     error::Error,
     fmt,
     future::Future,
+    mem::size_of,
     sync::{mpsc, Arc, Mutex},
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -17,26 +18,57 @@ use std::{
 use wgpu::util::DeviceExt;
 
 const ATLAS_SIZE: u32 = 1_024;
+/// The atlas starts with opaque white texels, so filled rectangles share the glyph pipeline.
+const WHITE_TEXELS: u32 = 2;
+const FONT_SIZE: f32 = 24.0;
+const LINE_HEIGHT: f32 = 32.0;
+const FLOATS_PER_VERTEX: usize = 8;
+
+/// An sRGB color with straight alpha.
+pub type Color = [u8; 4];
+
+const TEXT_COLOR: Color = [238, 241, 255, 255];
+const WHITE: Color = [255; 4];
+
+/// A filled part of one row, drawn below the text. Columns count characters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Highlight {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+    pub color: Color,
+    /// Fills only the left edge, as an insertion caret.
+    pub caret: bool,
+}
+
+/// Everything one frame shows. Every row is one line; long lines are clipped.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Scene {
+    pub rows: Vec<String>,
+    pub highlights: Vec<Highlight>,
+}
 const SHADER: &str = r#"
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
 };
 
 @group(0) @binding(0) var atlas: texture_2d<f32>;
 @group(0) @binding(1) var atlas_sampler: sampler;
 
 @vertex
-fn vs_main(@location(0) input: vec4<f32>) -> VertexOutput {
+fn vs_main(@location(0) input: vec4<f32>, @location(1) color: vec4<f32>) -> VertexOutput {
     var output: VertexOutput;
     output.position = vec4<f32>(input.xy, 0.0, 1.0);
     output.uv = input.zw;
+    output.color = color;
     return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(atlas, atlas_sampler, input.uv);
+    return textureSample(atlas, atlas_sampler, input.uv) * input.color;
 }
 "#;
 
@@ -94,6 +126,8 @@ pub struct Renderer {
     font_system: FontSystem,
     shaping: ShapingBuffer,
     swash_cache: SwashCache,
+    cell_width: f32,
+    scene: Scene,
     text: String,
     benchmark_marker: Option<u64>,
     glyph_count: usize,
@@ -265,13 +299,9 @@ impl Renderer {
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 16,
+                    array_stride: (FLOATS_PER_VERTEX * size_of::<f32>()) as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x4,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -294,7 +324,9 @@ impl Renderer {
             empty_buffer(&device, "nvide-empty-vertices", wgpu::BufferUsages::VERTEX);
         let index_buffer = empty_buffer(&device, "nvide-empty-indices", wgpu::BufferUsages::INDEX);
         let mut font_system = FontSystem::new();
-        let shaping = ShapingBuffer::new(&mut font_system, Metrics::new(24.0, 32.0));
+        let mut shaping =
+            ShapingBuffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+        let cell_width = measure_cell(&mut shaping, &mut font_system);
         Ok(Self {
             adapter_info,
             surface,
@@ -310,6 +342,8 @@ impl Renderer {
             font_system,
             shaping,
             swash_cache: SwashCache::new(),
+            cell_width,
+            scene: Scene::default(),
             text: String::new(),
             benchmark_marker: None,
             glyph_count: 0,
@@ -327,18 +361,32 @@ impl Renderer {
         self.config.width = width.max(1);
         self.config.height = height.max(1);
         self.surface.configure(&self.device, &self.config);
-        let text = match self.benchmark_marker {
-            Some(sequence) => format!("{}\nframe:{sequence}", self.text),
-            None => self.text.clone(),
-        };
-        self.shape(&text)
+        match self.benchmark_marker {
+            Some(sequence) => self.shape(&format!("{}\nframe:{sequence}", self.text), &[]),
+            None => self.shape_scene(),
+        }
     }
 
-    pub fn set_text(&mut self, text: &str) -> Result<(), RenderError> {
-        self.text.clear();
-        self.text.push_str(text);
+    /// The whole rows and columns that fit the surface, at least one of each.
+    pub fn grid(&self) -> (usize, usize) {
+        (
+            ((self.config.height as f32 / LINE_HEIGHT) as usize).max(1),
+            ((self.config.width as f32 / self.cell_width) as usize).max(1),
+        )
+    }
+
+    pub fn set_scene(&mut self, scene: Scene) -> Result<(), RenderError> {
+        self.scene = scene;
         self.benchmark_marker = None;
-        self.shape(text)
+        self.shaping.set_wrap(&mut self.font_system, Wrap::None);
+        self.shape_scene()
+    }
+
+    fn shape_scene(&mut self) -> Result<(), RenderError> {
+        let scene = std::mem::take(&mut self.scene);
+        let result = self.shape(&scene.rows.join("\n"), &scene.highlights);
+        self.scene = scene;
+        result
     }
 
     pub fn set_benchmark_text(&mut self, text: &str) -> Result<u64, RenderError> {
@@ -346,11 +394,11 @@ impl Renderer {
         self.text.push_str(text);
         let sequence = self.frame_sequence.saturating_add(1);
         self.benchmark_marker = Some(sequence);
-        self.shape(&format!("{text}\nframe:{sequence}"))?;
+        self.shape(&format!("{text}\nframe:{sequence}"), &[])?;
         Ok(sequence)
     }
 
-    fn shape(&mut self, text: &str) -> Result<(), RenderError> {
+    fn shape(&mut self, text: &str, highlights: &[Highlight]) -> Result<(), RenderError> {
         self.shaping.set_size(
             &mut self.font_system,
             Some(self.config.width as f32),
@@ -366,6 +414,8 @@ impl Renderer {
             &self.shaping,
             &mut self.font_system,
             &mut self.swash_cache,
+            highlights,
+            self.cell_width,
             self.config.width,
             self.config.height,
         )?;
@@ -403,7 +453,7 @@ impl Renderer {
                 usage: wgpu::BufferUsages::INDEX,
             });
         self.index_count = u32::try_from(indices.len() / 4).map_err(|_| RenderError::AtlasFull)?;
-        self.glyph_count = self.index_count as usize / 6;
+        self.glyph_count = self.index_count as usize / 6 - highlights.len();
         Ok(())
     }
 
@@ -654,21 +704,41 @@ fn surface_error(error: wgpu::SurfaceError) -> RenderError {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn build_atlas(
     shaping: &ShapingBuffer,
     font_system: &mut FontSystem,
     cache: &mut SwashCache,
+    highlights: &[Highlight],
+    cell_width: f32,
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), RenderError> {
     let mut atlas = vec![0_u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut atlas_x = 1_u32;
+    for row in 0..WHITE_TEXELS {
+        let start = (row * ATLAS_SIZE * 4) as usize;
+        atlas[start..start + (WHITE_TEXELS * 4) as usize].fill(255);
+    }
+    let mut quads = Quads {
+        width,
+        height,
+        ..Quads::default()
+    };
+    // The corner shared by all four white texels samples as white under linear filtering.
+    let white = 1.0 / ATLAS_SIZE as f32;
+    for highlight in highlights {
+        let x = column_x(shaping, highlight.row, highlight.start, cell_width);
+        let right = if highlight.caret {
+            x + 2.0
+        } else {
+            column_x(shaping, highlight.row, highlight.end, cell_width)
+        };
+        let y = highlight.row as f32 * LINE_HEIGHT;
+        quads.push([x, y, right, y + LINE_HEIGHT], [white; 4], highlight.color)?;
+    }
+    let mut atlas_x = WHITE_TEXELS + 1;
     let mut atlas_y = 1_u32;
     let mut row_height = 0_u32;
-    let mut glyph_index = 0_u32;
     let mut placed = HashMap::<CacheKey, (u32, u32)>::new();
 
     for run in shaping.layout_runs() {
@@ -706,31 +776,116 @@ fn build_atlas(
 
             let x = physical.x + image.placement.left;
             let y = run.line_y as i32 + physical.y - image.placement.top;
-            let x0 = pixel_to_ndc_x(x as f32, width);
-            let x1 = pixel_to_ndc_x((x + glyph_width as i32) as f32, width);
-            let y0 = pixel_to_ndc_y(y as f32, height);
-            let y1 = pixel_to_ndc_y((y + glyph_height as i32) as f32, height);
-            let u0 = glyph_x as f32 / ATLAS_SIZE as f32;
-            let u1 = (glyph_x + glyph_width) as f32 / ATLAS_SIZE as f32;
-            let v0 = glyph_y as f32 / ATLAS_SIZE as f32;
-            let v1 = (glyph_y + glyph_height) as f32 / ATLAS_SIZE as f32;
-            for vertex in [
-                [x0, y0, u0, v0],
-                [x1, y0, u1, v0],
-                [x1, y1, u1, v1],
-                [x0, y1, u0, v1],
-            ] {
-                for value in vertex {
-                    vertices.extend(value.to_ne_bytes());
-                }
-            }
-            for index in [0, 1, 2, 0, 2, 3] {
-                indices.extend((glyph_index * 4 + index).to_ne_bytes());
-            }
-            glyph_index = glyph_index.checked_add(1).ok_or(RenderError::AtlasFull)?;
+            let color = match image.content {
+                SwashContent::Mask => TEXT_COLOR,
+                SwashContent::SubpixelMask | SwashContent::Color => WHITE,
+            };
+            let texel = |value: u32| value as f32 / ATLAS_SIZE as f32;
+            quads.push(
+                [
+                    x as f32,
+                    y as f32,
+                    (x + glyph_width as i32) as f32,
+                    (y + glyph_height as i32) as f32,
+                ],
+                [
+                    texel(glyph_x),
+                    texel(glyph_y),
+                    texel(glyph_x + glyph_width),
+                    texel(glyph_y + glyph_height),
+                ],
+                color,
+            )?;
         }
     }
-    Ok((atlas, vertices, indices))
+    Ok((atlas, quads.vertices, quads.indices))
+}
+
+#[derive(Default)]
+struct Quads {
+    vertices: Vec<u8>,
+    indices: Vec<u8>,
+    count: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Quads {
+    /// Adds a rectangle given as left, top, right, bottom in pixels and in atlas coordinates.
+    fn push(
+        &mut self,
+        [left, top, right, bottom]: [f32; 4],
+        [u0, v0, u1, v1]: [f32; 4],
+        color: Color,
+    ) -> Result<(), RenderError> {
+        let (x0, x1) = (
+            pixel_to_ndc_x(left, self.width),
+            pixel_to_ndc_x(right, self.width),
+        );
+        let (y0, y1) = (
+            pixel_to_ndc_y(top, self.height),
+            pixel_to_ndc_y(bottom, self.height),
+        );
+        let [r, g, b, a] = color;
+        let color = [linear(r), linear(g), linear(b), f32::from(a) / 255.0];
+        for corner in [
+            [x0, y0, u0, v0],
+            [x1, y0, u1, v0],
+            [x1, y1, u1, v1],
+            [x0, y1, u0, v1],
+        ] {
+            for value in corner.into_iter().chain(color) {
+                self.vertices.extend(value.to_ne_bytes());
+            }
+        }
+        for index in [0, 1, 2, 0, 2, 3] {
+            self.indices.extend((self.count * 4 + index).to_ne_bytes());
+        }
+        self.count = self.count.checked_add(1).ok_or(RenderError::AtlasFull)?;
+        Ok(())
+    }
+}
+
+/// Decodes one sRGB channel, because blending happens in linear light.
+fn linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Where a character column starts. Wide glyphs make this differ from a fixed grid.
+fn column_x(shaping: &ShapingBuffer, row: usize, column: usize, cell_width: f32) -> f32 {
+    let Some(run) = shaping.layout_runs().find(|run| run.line_i == row) else {
+        return column as f32 * cell_width;
+    };
+    match run.text.char_indices().nth(column) {
+        Some((byte, _)) => run
+            .glyphs
+            .iter()
+            .find(|glyph| (glyph.start..glyph.end).contains(&byte))
+            .map_or(run.line_w, |glyph| glyph.x),
+        None => run.line_w + (column - run.text.chars().count()) as f32 * cell_width,
+    }
+}
+
+fn measure_cell(shaping: &mut ShapingBuffer, font_system: &mut FontSystem) -> f32 {
+    shaping.set_text(
+        font_system,
+        "M",
+        &Attrs::new().family(Family::Monospace),
+        Shaping::Advanced,
+    );
+    shaping.shape_until_scroll(font_system, false);
+    let width = shaping.layout_runs().next().map_or(0.0, |run| run.line_w);
+    // Without any usable font there is still a grid.
+    if width >= 1.0 {
+        width
+    } else {
+        FONT_SIZE / 2.0
+    }
 }
 
 fn copy_glyph(atlas: &mut [u8], x: u32, y: u32, image: &cosmic_text::SwashImage) {
@@ -742,7 +897,7 @@ fn copy_glyph(atlas: &mut [u8], x: u32, y: u32, image: &cosmic_text::SwashImage)
             match image.content {
                 SwashContent::Mask => {
                     let alpha = image.data[row * width + column];
-                    atlas[destination..destination + 4].copy_from_slice(&[238, 241, 255, alpha]);
+                    atlas[destination..destination + 4].copy_from_slice(&[255, 255, 255, alpha]);
                 }
                 SwashContent::SubpixelMask | SwashContent::Color => {
                     let source = (row * width + column) * 4;
@@ -818,12 +973,34 @@ mod tests {
             &shaping,
             &mut font_system,
             &mut SwashCache::new(),
+            &[],
+            FONT_SIZE,
             width,
             height,
         )?;
         assert_eq!(atlas.len(), (ATLAS_SIZE * ATLAS_SIZE * 4) as usize);
-        assert_eq!(vertices.len() / (4 * 16), indices.len() / (6 * 4));
+        let vertex_bytes = FLOATS_PER_VERTEX * size_of::<f32>();
+        assert_eq!(vertices.len() / (4 * vertex_bytes), indices.len() / (6 * 4));
         Ok(())
+    }
+
+    #[test]
+    fn columns_follow_the_shaped_text() {
+        let mut font_system = FontSystem::new();
+        let mut shaping =
+            ShapingBuffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+        let cell = measure_cell(&mut shaping, &mut font_system);
+        shaping.set_text(
+            &mut font_system,
+            "abc\n\nd",
+            &Attrs::new().family(Family::Monospace),
+            Shaping::Advanced,
+        );
+        shaping.shape_until_scroll(&mut font_system, false);
+        for (row, column) in [(0, 0), (0, 2), (0, 5), (1, 0), (1, 3), (2, 1), (9, 4)] {
+            let x = column_x(&shaping, row, column, cell);
+            assert!((x - column as f32 * cell).abs() < 0.5, "{row}:{column} {x}");
+        }
     }
 
     #[test]

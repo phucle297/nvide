@@ -14,7 +14,7 @@ pub enum DocumentError {
     Io { path: PathBuf, error: io::Error },
     NotAFile(PathBuf),
     NotUtf8(PathBuf),
-    ChangedOnDisk(PathBuf),
+    ChangedOnDisk,
     AlreadyExists(PathBuf),
     NoPath,
 }
@@ -25,11 +25,9 @@ impl fmt::Display for DocumentError {
             Self::Io { path, error } => write!(formatter, "{}: {error}", path.display()),
             Self::NotAFile(path) => write!(formatter, "{} is not a regular file", path.display()),
             Self::NotUtf8(path) => write!(formatter, "{} is not valid UTF-8", path.display()),
-            Self::ChangedOnDisk(path) => write!(
-                formatter,
-                "{} changed on disk; use :w! to overwrite or :e! to reload",
-                path.display()
-            ),
+            Self::ChangedOnDisk => {
+                formatter.write_str("changed on disk; :w! overwrites, :e! reloads")
+            }
             Self::AlreadyExists(path) => write!(
                 formatter,
                 "{} already exists; use :w! to overwrite",
@@ -146,7 +144,7 @@ impl Document {
     pub fn save(&mut self, force: bool) -> Result<(), DocumentError> {
         let path = self.path.clone().ok_or(DocumentError::NoPath)?;
         if !force && self.changed_on_disk()? {
-            return Err(DocumentError::ChangedOnDisk(path));
+            return Err(DocumentError::ChangedOnDisk);
         }
         self.write(path)
     }
@@ -355,7 +353,7 @@ mod tests {
         assert!(document.changed_on_disk()?);
         assert!(matches!(
             document.save(false),
-            Err(DocumentError::ChangedOnDisk(_))
+            Err(DocumentError::ChangedOnDisk)
         ));
         assert!(document.is_dirty());
         assert_eq!(fs::read_to_string(&path)?, "two");
@@ -400,7 +398,10 @@ mod tests {
         // Occupying the temporary name fails the save for every user, including root.
         let blocker = directory.file(&format!(".a.txt.nvide-{}.tmp", std::process::id()));
         fs::write(&blocker, "")?;
-        assert!(matches!(document.save(false), Err(DocumentError::Io { .. })));
+        assert!(matches!(
+            document.save(false),
+            Err(DocumentError::Io { .. })
+        ));
         assert!(document.is_dirty());
         assert_eq!(fs::read_to_string(&path)?, "one");
         assert!(blocker.exists(), "a file this save did not create is kept");

@@ -34,6 +34,13 @@ pub const MESSAGE_ERROR: u8 = 3;
 pub const MESSAGE_EDIT: u8 = 10;
 pub const MESSAGE_VIEWPORT: u8 = 11;
 pub const MESSAGE_HEARTBEAT: u8 = 12;
+pub const MESSAGE_KEY: u8 = 13;
+pub const MESSAGE_VIEW_REQUEST: u8 = 14;
+pub const MESSAGE_OPEN: u8 = 15;
+pub const MESSAGE_EDITOR_VIEW: u8 = 16;
+
+/// The newest minor of major 1 that this build speaks (ADR-0025).
+const NEWEST_MINOR: u16 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
@@ -351,6 +358,7 @@ pub struct Session {
     role: schema::Role,
     state: HandshakeState,
     maximum: usize,
+    minor: u16,
     next_stream: u32,
     remote_high_water: u32,
     local_open: BTreeSet<u32>,
@@ -366,6 +374,7 @@ impl Session {
             role,
             state: HandshakeState::Awaiting,
             maximum: maximum.min(MAX_PAYLOAD),
+            minor: 0,
             next_stream: if side == Side::Connector { 1 } else { 2 },
             remote_high_water: 0,
             local_open: BTreeSet::new(),
@@ -379,6 +388,11 @@ impl Session {
         self.state == HandshakeState::Established
     }
 
+    /// The negotiated minor version; 0 before the handshake.
+    pub fn minor(&self) -> u16 {
+        self.minor
+    }
+
     pub fn maximum_payload(&self) -> usize {
         self.maximum
     }
@@ -388,7 +402,10 @@ impl Session {
             return Err(ProtocolError::InvalidHandshake);
         }
         let hello = schema::Hello {
-            supported_versions: vec![schema::Version { major: 1, minor: 0 }],
+            supported_versions: (0..=NEWEST_MINOR)
+                .rev()
+                .map(|minor| schema::Version { major: 1, minor })
+                .collect(),
             role: self.role,
             max_payload: self.maximum as u32,
         };
@@ -413,11 +430,14 @@ impl Session {
             self.state = HandshakeState::Closed;
             return Err(ProtocolError::RoleMismatch);
         }
-        if !hello
+        // A peer that speaks a newer minor also speaks every older one.
+        let Some(minor) = hello
             .supported_versions
             .iter()
-            .any(|version| version.major == 1)
-        {
+            .filter(|version| version.major == 1)
+            .map(|version| version.minor.min(NEWEST_MINOR))
+            .max()
+        else {
             self.state = HandshakeState::Closed;
             let error = schema::RpcError {
                 code: schema::ErrorCode::IncompatibleMajor,
@@ -428,7 +448,8 @@ impl Session {
                 RESP | ERR,
                 message(MESSAGE_ERROR, schema::encode_error(&error)),
             );
-        }
+        };
+        self.minor = minor;
         self.maximum = negotiated_maximum(self.maximum, hello.max_payload as usize);
         self.state = HandshakeState::Established;
         Frame::new(
@@ -437,7 +458,7 @@ impl Session {
             message(
                 MESSAGE_HELLO_ACK,
                 schema::encode_hello_ack(schema::HelloAck {
-                    selected_version: schema::Version { major: 1, minor: 0 },
+                    selected_version: schema::Version { major: 1, minor },
                     role: self.role,
                     max_payload: self.maximum as u32,
                 }),
@@ -471,11 +492,12 @@ impl Session {
             self.state = HandshakeState::Closed;
             return Err(ProtocolError::IncompatibleMajor);
         }
-        if ack.selected_version.minor != 0 {
-            // Only 1.0 was advertised, so the listener cannot select another minor.
+        if ack.selected_version.minor > NEWEST_MINOR {
+            // The listener cannot select a minor that was not advertised.
             self.state = HandshakeState::Closed;
             return Err(ProtocolError::InvalidHandshake);
         }
+        self.minor = ack.selected_version.minor;
         self.maximum = negotiated_maximum(self.maximum, ack.max_payload as usize);
         self.state = HandshakeState::Established;
         Ok(())
@@ -812,11 +834,58 @@ impl<S: Read + Write> Client<S> {
         request: &schema::EditRequest,
         deadline: Instant,
     ) -> Result<schema::ViewportSnapshot, ProtocolError> {
-        self.require_open()?;
-        let frame = self.session.open_request(application_message(
+        let body = self.request(
             MESSAGE_EDIT,
             schema::encode_edit(request),
-        ))?;
+            MESSAGE_VIEWPORT,
+            deadline,
+        )?;
+        Ok(schema::decode_viewport(&body)?)
+    }
+
+    pub fn key(
+        &mut self,
+        request: &schema::KeyRequest,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        self.editor_request(MESSAGE_KEY, schema::encode_key(request))
+    }
+
+    pub fn view(
+        &mut self,
+        request: &schema::ViewRequest,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        self.editor_request(MESSAGE_VIEW_REQUEST, schema::encode_view_request(request))
+    }
+
+    pub fn open(
+        &mut self,
+        request: &schema::OpenRequest,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        self.editor_request(MESSAGE_OPEN, schema::encode_open(request))
+    }
+
+    fn editor_request(
+        &mut self,
+        kind: u8,
+        body: Vec<u8>,
+    ) -> Result<schema::EditorView, ProtocolError> {
+        if self.session.minor() < 1 {
+            return Err(ProtocolError::Lifecycle("the core does not speak NRPC 1.1"));
+        }
+        let deadline = Instant::now() + QUEUE_WAIT;
+        let body = self.request(kind, body, MESSAGE_EDITOR_VIEW, deadline)?;
+        Ok(schema::decode_editor_view(&body)?)
+    }
+
+    fn request(
+        &mut self,
+        kind: u8,
+        body: Vec<u8>,
+        expected: u8,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        self.require_open()?;
+        let frame = self.session.open_request(application_message(kind, body))?;
         let stream_id = frame.stream_id;
         self.send(&frame, deadline)?;
         let accepted = loop {
@@ -835,9 +904,9 @@ impl<S: Read + Write> Client<S> {
             }
         };
         let result = match accepted {
-            AcceptedFrame::Response(frame) if frame.flags & ERR == 0 => Ok(
-                schema::decode_viewport(application_body(&frame.payload, MESSAGE_VIEWPORT)?)?,
-            ),
+            AcceptedFrame::Response(frame) if frame.flags & ERR == 0 => {
+                Ok(application_body(&frame.payload, expected)?.to_vec())
+            }
             AcceptedFrame::Response(frame) => {
                 let error = schema::decode_error(application_body(&frame.payload, MESSAGE_ERROR)?)?;
                 Err(ProtocolError::Lifecycle(match error.code {
@@ -848,7 +917,7 @@ impl<S: Read + Write> Client<S> {
                     schema::ErrorCode::Internal => "core failure",
                 }))
             }
-            _ => Err(ProtocolError::Lifecycle("expected edit response")),
+            _ => Err(ProtocolError::Lifecycle("expected a response")),
         };
         if Instant::now() >= deadline {
             return Err(ProtocolError::RequestTimeout(stream_id));
@@ -878,10 +947,55 @@ impl<S: Read + Write> Client<S> {
     }
 }
 
-pub fn serve<S, F>(mut stream: S, mut apply_edit: F) -> Result<(), ProtocolError>
+/// A request the core answers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Request {
+    Edit(schema::EditRequest),
+    Key(schema::KeyRequest),
+    View(schema::ViewRequest),
+    Open(schema::OpenRequest),
+}
+
+impl Request {
+    /// Returns `None` for a method the negotiated minor does not have.
+    fn decode(payload: &[u8], minor: u16) -> Result<Option<Self>, ProtocolError> {
+        let Some((&kind, body)) = payload.split_first() else {
+            return Ok(None);
+        };
+        Ok(Some(match kind {
+            MESSAGE_EDIT => Self::Edit(schema::decode_edit(body)?),
+            MESSAGE_KEY if minor >= 1 => Self::Key(schema::decode_key(body)?),
+            MESSAGE_VIEW_REQUEST if minor >= 1 => Self::View(schema::decode_view_request(body)?),
+            MESSAGE_OPEN if minor >= 1 => Self::Open(schema::decode_open(body)?),
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// `Edit` is answered by `Viewport` and every other request by `View`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Response {
+    Viewport(schema::ViewportSnapshot),
+    View(schema::EditorView),
+}
+
+impl Response {
+    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        Ok(match self {
+            Self::Viewport(viewport) => {
+                application_message(MESSAGE_VIEWPORT, schema::encode_viewport(viewport))
+            }
+            Self::View(view) => {
+                application_message(MESSAGE_EDITOR_VIEW, schema::encode_editor_view(view)?)
+            }
+        })
+    }
+}
+
+pub fn serve<S, F>(mut stream: S, mut handle: F) -> Result<(), ProtocolError>
 where
     S: Read + Write,
-    F: FnMut(schema::EditRequest) -> Result<schema::ViewportSnapshot, schema::RpcError>,
+    F: FnMut(Request) -> Result<Response, schema::RpcError>,
 {
     let handshake_deadline = Instant::now() + QUEUE_WAIT;
     let mut session = Session::new(Side::Listener, schema::Role::Core, MAX_PAYLOAD);
@@ -897,37 +1011,29 @@ where
     while let Some(frame) = read_frame_when_ready(&mut stream, session.maximum_payload())? {
         match session.accept_frame(frame)? {
             Some(AcceptedFrame::Request(frame)) => {
-                let response = match application_body(&frame.payload, MESSAGE_EDIT) {
-                    Err(_) => session.error_response(
+                let response = match Request::decode(&frame.payload, session.minor())? {
+                    None => session.error_response(
                         frame.stream_id,
                         schema::RpcError {
                             code: schema::ErrorCode::UnknownMethod,
-                            message: "unknown Phase 0 method".to_owned(),
+                            message: "unknown method".to_owned(),
                         },
                     )?,
-                    Ok(body) => {
-                        let edit = schema::decode_edit(body)?;
-                        match apply_edit(edit) {
-                            Ok(viewport) => match session.response(
-                                frame.stream_id,
-                                application_message(
-                                    MESSAGE_VIEWPORT,
-                                    schema::encode_viewport(&viewport),
-                                ),
-                            ) {
-                                Err(error @ ProtocolError::Oversized { .. }) => session
-                                    .error_response(
-                                        frame.stream_id,
-                                        schema::RpcError {
-                                            code: schema::ErrorCode::Internal,
-                                            message: error.to_string(),
-                                        },
-                                    )?,
-                                response => response?,
-                            },
-                            Err(error) => session.error_response(frame.stream_id, error)?,
-                        }
-                    }
+                    Some(request) => match handle(request) {
+                        Ok(response) => match session.response(frame.stream_id, response.encode()?)
+                        {
+                            Err(error @ ProtocolError::Oversized { .. }) => session
+                                .error_response(
+                                    frame.stream_id,
+                                    schema::RpcError {
+                                        code: schema::ErrorCode::Internal,
+                                        message: error.to_string(),
+                                    },
+                                )?,
+                            response => response?,
+                        },
+                        Err(error) => session.error_response(frame.stream_id, error)?,
+                    },
                 };
                 response.write_to(&mut stream)?;
                 stream.flush()?;
@@ -945,6 +1051,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit_only(request: Request) -> Result<schema::EditRequest, schema::RpcError> {
+        match request {
+            Request::Edit(edit) => Ok(edit),
+            other => Err(schema::RpcError {
+                code: schema::ErrorCode::UnknownMethod,
+                message: format!("{other:?}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn methods_need_the_minor_that_added_them() -> Result<(), ProtocolError> {
+        let request = schema::ViewRequest {
+            trace_id: 1,
+            size: schema::ViewSize {
+                rows: 1,
+                columns: 1,
+            },
+            close: false,
+        };
+        let payload =
+            application_message(MESSAGE_VIEW_REQUEST, schema::encode_view_request(&request));
+        assert_eq!(Request::decode(&payload, 0)?, None);
+        assert_eq!(Request::decode(&payload, 1)?, Some(Request::View(request)));
+        assert_eq!(Request::decode(&[], 1)?, None);
+        assert_eq!(Request::decode(&[200], 1)?, None);
+        assert!(Request::decode(&[MESSAGE_KEY, 0xff], 1).is_err());
+        Ok(())
+    }
 
     struct SlowReader {
         bytes: Vec<u8>,
@@ -1055,6 +1191,16 @@ mod tests {
         connector.accept_hello_ack(reply)?;
         assert!(connector.is_established() && listener.is_established());
         assert_eq!(connector.maximum_payload(), 2048);
+        assert_eq!((connector.minor(), listener.minor()), (1, 1));
+
+        let mut listener = Session::new(Side::Listener, schema::Role::Core, 2048);
+        hello.supported_versions = vec![schema::Version { major: 1, minor: 0 }];
+        listener.accept_hello(Frame::new(
+            0,
+            REQ,
+            application_message(MESSAGE_HELLO, schema::encode_hello(&hello)?),
+        )?)?;
+        assert_eq!(listener.minor(), 0);
         Ok(())
     }
 
@@ -1235,15 +1381,16 @@ mod tests {
     fn real_stream_roundtrip_uses_generated_messages() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
         let server = std::thread::spawn(move || {
-            serve(server_stream, |edit| {
-                Ok(schema::ViewportSnapshot {
+            serve(server_stream, |request| {
+                let edit = edit_only(request)?;
+                Ok(Response::Viewport(schema::ViewportSnapshot {
                     trace_id: edit.trace_id,
                     version: edit.expected_version + 1,
                     text: edit.text,
                     core_received_ns: edit.dispatch_ns + 1,
                     version_increment_ns: edit.dispatch_ns + 2,
                     viewport_emit_ns: edit.dispatch_ns + 3,
-                })
+                }))
             })
         });
         let mut client = Client::connect(client_stream, schema::Role::Ui)?;
@@ -1331,7 +1478,10 @@ mod tests {
     fn connector_rejects_an_unadvertised_minor() -> Result<(), ProtocolError> {
         let mut connector = Session::new(Side::Connector, schema::Role::Ui, MAX_PAYLOAD);
         let ack = schema::encode_hello_ack(schema::HelloAck {
-            selected_version: schema::Version { major: 1, minor: 1 },
+            selected_version: schema::Version {
+                major: 1,
+                minor: NEWEST_MINOR + 1,
+            },
             role: schema::Role::Core,
             max_payload: MAX_PAYLOAD as u32,
         });
@@ -1466,10 +1616,10 @@ mod tests {
     fn an_oversized_response_fails_only_its_request() -> Result<(), Box<dyn std::error::Error>> {
         let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
         let server = std::thread::spawn(move || {
-            serve(server_stream, |edit| {
-                let mut reply = viewport(edit.trace_id);
+            serve(server_stream, |request| {
+                let mut reply = viewport(edit_only(request)?.trace_id);
                 reply.text = "x".repeat(MAX_PAYLOAD);
-                Ok(reply)
+                Ok(Response::Viewport(reply))
             })
         });
         let mut client = Client::connect(client_stream, schema::Role::Ui)?;

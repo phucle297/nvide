@@ -2,10 +2,16 @@
 
 use crate::document::Document;
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
+use nvide_ipc::schema::{EditorView, Span, ViewSize};
 use std::{ops::Range, path::PathBuf};
+
+pub use nvide_ipc::schema::Mode;
 
 const MAX_COUNT: usize = 99_999;
 const TAB_WIDTH: usize = 4;
+/// Bounds one view message well below the NRPC payload limit.
+const MAX_ROWS: u16 = 1_000;
+const MAX_COLUMNS: u16 = 2_000;
 /// Bounds a counted put, which could otherwise exhaust memory in one key press.
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -24,16 +30,6 @@ pub enum Key {
     Down,
     Home,
     End,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Mode {
-    #[default]
-    Normal,
-    Insert,
-    Visual,
-    VisualLine,
-    Command,
 }
 
 /// Work the owner of the documents must do.
@@ -104,7 +100,6 @@ enum Group {
     Open,
 }
 
-#[derive(Default)]
 pub struct Editor {
     document: Document,
     /// The first cursor is the primary one. Never empty after `new`.
@@ -115,6 +110,15 @@ pub struct Editor {
     command: String,
     search: String,
     message: String,
+    /// The first visible line and display column.
+    top: usize,
+    left: usize,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new(Document::default())
+    }
 }
 
 impl Editor {
@@ -122,7 +126,14 @@ impl Editor {
         Self {
             document,
             cursors: vec![Cursor::default()],
-            ..Self::default()
+            mode: Mode::Normal,
+            pending: Pending::default(),
+            group: Group::default(),
+            command: String::new(),
+            search: String::new(),
+            message: String::new(),
+            top: 0,
+            left: 0,
         }
     }
 
@@ -169,6 +180,104 @@ impl Editor {
             Mode::Normal | Mode::Visual | Mode::VisualLine => self.normal_key(key, register),
         }
         Effect::None
+    }
+
+    // Presentation
+
+    /// Scrolls to the primary cursor and describes what is visible. The caller fills in the trace.
+    pub fn view(&mut self, size: ViewSize) -> EditorView {
+        let rows = usize::from(size.rows.clamp(1, MAX_ROWS));
+        let columns = usize::from(size.columns.clamp(1, MAX_COLUMNS));
+        let head = self.cursors[0].head;
+        let line = self.line_of(head);
+        let column = self.display_column(line, head);
+        self.top = scroll(self.top, line, rows);
+        self.left = scroll(self.left, column, columns);
+
+        let last = self.document.buffer().line_count().min(self.top + rows);
+        let lines = (self.top..last)
+            .map(|line| {
+                let text = self.slice(self.line_start(line)..self.line_end(line));
+                displayed(&text)
+                    .skip(self.left)
+                    .take(columns)
+                    .collect::<String>()
+            })
+            .collect();
+        let width = |at: usize| self.display_width(at);
+        let cursors = self
+            .cursors
+            .iter()
+            .filter_map(|cursor| {
+                let line = self.line_of(cursor.head);
+                let start = self.display_column(line, cursor.head);
+                self.span(line, start..start + width(cursor.head), rows, columns)
+            })
+            .collect();
+        let mut selections = Vec::new();
+        for selection in self.selections() {
+            if selection.is_empty() {
+                continue;
+            }
+            let first = self.line_of(selection.start).max(self.top);
+            let end = (self.line_of(selection.end - 1) + 1).min(last);
+            for line in first..end {
+                let from = selection.start.max(self.line_start(line));
+                let to = selection.end.min(self.line_end(line)).max(from);
+                let start = self.display_column(line, from);
+                // A selected line break shows as one cell, so empty lines are visible.
+                let line_break = usize::from(selection.end > self.line_end(line));
+                let end = self.display_column(line, to) + line_break;
+                selections.extend(self.span(line, start..end, rows, columns));
+            }
+        }
+        EditorView {
+            trace_id: 0,
+            version: self.document.buffer().version(),
+            lines,
+            cursors,
+            selections,
+            mode: self.mode,
+            title: self.document.path().map_or_else(
+                || "Untitled".to_owned(),
+                |path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            ),
+            dirty: self.document.is_dirty(),
+            message: self.message.clone(),
+            command_line: self.command.clone(),
+            line: line as u64 + 1,
+            column: (head - self.line_start(line)) as u64 + 1,
+            exit: false,
+        }
+    }
+
+    /// Clips display columns of a line to the window.
+    fn span(&self, line: usize, range: Range<usize>, rows: usize, columns: usize) -> Option<Span> {
+        let row = line.checked_sub(self.top).filter(|&row| row < rows)?;
+        let start = range.start.max(self.left) - self.left;
+        let end = range.end.min(self.left + columns).checked_sub(self.left)?;
+        (start < end).then_some(Span {
+            row: row as u16,
+            start: start as u16,
+            end: end as u16,
+        })
+    }
+
+    fn display_column(&self, line: usize, at: usize) -> usize {
+        let start = self.line_start(line);
+        displayed(&self.slice(start..at.max(start))).count()
+    }
+
+    fn display_width(&self, at: usize) -> usize {
+        if self.char_at(at) != Some('\t') {
+            return 1;
+        }
+        TAB_WIDTH - self.display_column(self.line_of(at), at) % TAB_WIDTH
     }
 
     // Geometry
@@ -278,10 +387,9 @@ impl Editor {
                 at.saturating_add(times).min(self.line_end(line)),
                 Kind::Exclusive,
             ),
-            Key::Char('j') | Key::Down => vertical(
-                line.saturating_add(times)
-                    .min(self.last_line().max(line)),
-            ),
+            Key::Char('j') | Key::Down => {
+                vertical(line.saturating_add(times).min(self.last_line().max(line)))
+            }
             Key::Char('k') | Key::Up => vertical(line.saturating_sub(times)),
             Key::Char('w') => (self.repeat(at, times, Self::next_word), Kind::Exclusive),
             Key::Char('b') => (self.repeat(at, times, Self::previous_word), Kind::Exclusive),
@@ -427,9 +535,7 @@ impl Editor {
                 continue;
             };
             match merged.last_mut() {
-                Some(last)
-                    if change.range.start < last.range.end || change.range == last.range =>
-                {
+                Some(last) if change.range.start < last.range.end || change.range == last.range => {
                     last.range.end = last.range.end.max(change.range.end);
                 }
                 _ => merged.push(change),
@@ -599,7 +705,9 @@ impl Editor {
 
     fn lines_from(&self, at: usize, count: usize) -> Range<usize> {
         let line = self.line_of(at);
-        let last = line.saturating_add(count - 1).min(self.last_line().max(line));
+        let last = line
+            .saturating_add(count - 1)
+            .min(self.last_line().max(line));
         self.line_start(line)..self.line_start(last + 1)
     }
 
@@ -880,7 +988,11 @@ impl Editor {
             return;
         }
         let bytes: usize = register.texts.iter().map(String::len).sum();
-        if bytes.saturating_mul(times).saturating_mul(self.cursors.len()) > MAX_PUT_BYTES {
+        if bytes
+            .saturating_mul(times)
+            .saturating_mul(self.cursors.len())
+            > MAX_PUT_BYTES
+        {
             self.message = "too much text to put".to_owned();
             return;
         }
@@ -1124,11 +1236,7 @@ impl Editor {
             return;
         };
         let found = self.matches(&self.slice(last.clone()), false);
-        let taken: Vec<usize> = self
-            .cursors
-            .iter()
-            .map(|c| c.anchor.min(c.head))
-            .collect();
+        let taken: Vec<usize> = self.cursors.iter().map(|c| c.anchor.min(c.head)).collect();
         let after = found.partition_point(|&start| start <= last.start);
         let next = found[after..]
             .iter()
@@ -1263,6 +1371,25 @@ enum Class {
     Blank,
     Word,
     Other,
+}
+
+/// The characters shown for a line: tabs become spaces and control characters stay visible.
+fn displayed(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut column = 0;
+    text.chars().flat_map(move |c| {
+        let (c, count) = match c {
+            '\t' => (' ', TAB_WIDTH - column % TAB_WIDTH),
+            c if c.is_control() => ('\u{fffd}', 1),
+            c => (c, 1),
+        };
+        column += count;
+        std::iter::repeat_n(c, count)
+    })
+}
+
+/// Moves a scroll offset by the least that shows `target`.
+fn scroll(offset: usize, target: usize, visible: usize) -> usize {
+    offset.clamp((target + 1).saturating_sub(visible), target)
 }
 
 fn snapshot(offset: usize) -> CursorSnapshot {
@@ -1500,7 +1627,7 @@ mod tests {
             check(text, input, expected);
         }
         assert_eq!(run("ab", "vv").0.mode(), Mode::Normal);
-        assert_eq!(run("abc", "vl").0.selections(), [0..2]);
+        assert_eq!(run("abc", "vl").0.selections().first(), Some(&(0..2)));
     }
 
     #[test]
@@ -1553,6 +1680,43 @@ mod tests {
         }
         assert_eq!(run("a", "/zz<CR>").0.message(), "not found: zz");
         assert_eq!(run("a", ":s/z/y/<CR>").0.message(), "not found: z");
+    }
+
+    #[test]
+    fn views_scroll_clip_and_expand_tabs() {
+        let size = |rows, columns| ViewSize { rows, columns };
+        let span = |row, start, end| Span { row, start, end };
+        let (mut editor, _) = run("a\tb\r\nc\u{1}\nd", "$");
+        let view = editor.view(size(2, 10));
+        assert_eq!(view.lines, ["a   b", "c\u{fffd}"]);
+        assert_eq!(view.cursors, [span(0, 4, 5)]);
+        assert_eq!((view.line, view.column, view.dirty), (1, 3, true));
+
+        let (mut editor, _) = run("a\nb\nc\nd", "G");
+        assert_eq!(editor.view(size(2, 10)).lines, ["c", "d"]);
+        editor.handle(Key::Char('k'), &mut Register::default());
+        assert_eq!(
+            editor.view(size(2, 10)).lines,
+            ["c", "d"],
+            "no needless scroll"
+        );
+
+        let (mut editor, _) = run("0123456789", "$");
+        let view = editor.view(size(1, 4));
+        assert_eq!(
+            (view.lines, view.cursors),
+            (vec!["6789".to_owned()], vec![span(0, 3, 4)])
+        );
+
+        let (mut editor, _) = run("ab\n\ncd", "lvjj");
+        let view = editor.view(size(9, 9));
+        assert_eq!(
+            view.selections,
+            [span(0, 1, 3), span(1, 0, 1), span(2, 0, 2)]
+        );
+        // Nothing to show still yields a cursor cell and never panics.
+        let view = Editor::default().view(size(0, 0));
+        assert_eq!((view.lines.len(), view.cursors), (1, vec![span(0, 0, 1)]));
     }
 
     #[test]

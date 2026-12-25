@@ -8,6 +8,9 @@ pub mod nrpc_capnp {
     include!("generated/nrpc_capnp.rs");
 }
 
+mod editor;
+pub use editor::*;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Version {
     pub major: u16,
