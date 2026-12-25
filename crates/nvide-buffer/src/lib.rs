@@ -188,6 +188,40 @@ impl RopeBuffer {
         self.nodes.get(node).map(|node| node.timestamp)
     }
 
+    pub fn char_at(&self, offset: usize) -> Option<char> {
+        self.rope.get_char(offset)
+    }
+
+    /// Applies a batch to the current undo node, so one typing session undoes at once. A node that
+    /// already has redo branches is left alone and the batch gets a node of its own.
+    pub fn amend_batch(&mut self, batch: EditBatch) -> Result<EditOutcome, BufferError> {
+        if self.nodes[self.current].parent.is_none()
+            || !self.nodes[self.current].children.is_empty()
+            || batch.edits.is_empty()
+        {
+            return self.apply_batch(batch);
+        }
+        Self::validate_cursor(&self.rope, batch.before)?;
+        if self.version == Version::MAX {
+            return Err(BufferError::VersionExhausted);
+        }
+        let mut candidate = self.rope.clone();
+        let mut inverse = Self::apply_edits(&mut candidate, &batch.edits)?;
+        Self::validate_cursor(&candidate, batch.after)?;
+        let version = self.increment_version()?;
+        self.rope = candidate;
+        let node = &mut self.nodes[self.current];
+        inverse.append(&mut node.inverse);
+        node.inverse = inverse;
+        node.forward.extend(batch.edits);
+        node.after = batch.after;
+        Ok(EditOutcome {
+            version,
+            cursor: batch.after,
+            node: self.current,
+        })
+    }
+
     fn validate_cursor(rope: &Rope, cursor: CursorSnapshot) -> Result<(), BufferError> {
         let len = rope.len_chars();
         if cursor.anchor <= len && cursor.head <= len {
@@ -471,6 +505,31 @@ mod tests {
             anchor: offset,
             head: offset,
         }
+    }
+
+    #[test]
+    fn amended_edits_undo_and_redo_as_one_node() -> Result<(), BufferError> {
+        let batch = |edits, after| EditBatch {
+            edits,
+            before: cursor(0),
+            after: cursor(after),
+        };
+        let mut buffer = RopeBuffer::new("z");
+        let typed = |at, text: &str| Edit::Insert {
+            at,
+            text: text.to_owned(),
+        };
+        let first = buffer.amend_batch(batch(vec![typed(0, "ab")], 2))?;
+        assert_ne!(first.node, 0, "the root is never amended");
+        let second = buffer.amend_batch(batch(vec![Edit::Delete { range: 1..2 }], 1))?;
+        assert_eq!(second.node, first.node);
+        assert!(second.version > first.version);
+        assert_eq!(buffer.text(), "az");
+        assert_eq!(buffer.undo()?.cursor, cursor(0));
+        assert_eq!(buffer.text(), "z");
+        assert_eq!(buffer.redo(None)?.cursor, cursor(1));
+        assert_eq!(buffer.text(), "az");
+        Ok(())
     }
 
     #[test]

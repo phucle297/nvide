@@ -110,6 +110,16 @@ impl Document {
         Ok(outcome)
     }
 
+    /// Applies a batch to the current undo node, unless that node is the saved state.
+    pub fn amend(&mut self, batch: EditBatch) -> Result<EditOutcome, BufferError> {
+        if !self.is_dirty() {
+            return self.apply(batch);
+        }
+        let outcome = self.buffer.amend_batch(batch)?;
+        self.node = outcome.node;
+        Ok(outcome)
+    }
+
     pub fn undo(&mut self) -> Result<EditOutcome, BufferError> {
         let outcome = self.buffer.undo()?;
         self.node = outcome.node;
