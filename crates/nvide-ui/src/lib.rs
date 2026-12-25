@@ -1,7 +1,7 @@
 //! Winit-owned UI, input routing, and core supervision.
 
-use nvide_ipc::schema::{self, EditorView, KeyCode, KeyRequest, Mode, Pane, ViewSize};
-use nvide_render::{Block, Color, Highlight};
+use nvide_ipc::schema::{self, EditorView, KeyCode, KeyRequest, Mode, Pane, Style, ViewSize};
+use nvide_render::{Block, Color, Highlight, TextColor};
 use std::{
     collections::VecDeque,
     env,
@@ -32,6 +32,8 @@ const SELECTION_COLOR: Color = [70, 90, 150, 160];
 const STATUS_COLOR: Color = [40, 46, 64, 255];
 const HEADER_COLOR: Color = [30, 34, 48, 255];
 const ACTIVE_TAB_COLOR: Color = [62, 72, 104, 255];
+/// How soon to ask again for a view the core marked as pending.
+const PENDING_INTERVAL: Duration = Duration::from_millis(16);
 const EDIT_STABILIZATION: Duration = Duration::from_secs(1);
 const EDIT_FINALIZER_DELAY: Duration = Duration::from_millis(50);
 const EDIT_SENTINELS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -80,6 +82,8 @@ struct App {
     view: Option<EditorView>,
     /// Set when a request went unanswered, so `view` may be behind the core.
     view_is_stale: bool,
+    /// When to ask the core for a changed view.
+    next_view: Option<Instant>,
     /// A notice from the UI itself, shown before the core's own message.
     status: Option<String>,
     modifiers: ModifiersState,
@@ -103,6 +107,7 @@ impl App {
             path: options.path,
             view: None,
             view_is_stale: false,
+            next_view: None,
             status: None,
             modifiers: ModifiersState::empty(),
             retry_redraw: false,
@@ -162,6 +167,19 @@ fn text_size((rows, columns): (usize, usize)) -> ViewSize {
     }
 }
 
+fn style_color(style: Style) -> Color {
+    match style {
+        Style::Attribute => [214, 170, 120, 255],
+        Style::Comment => [128, 138, 158, 255],
+        Style::Constant => [240, 160, 120, 255],
+        Style::Function => [130, 190, 255, 255],
+        Style::Keyword => [200, 150, 250, 255],
+        Style::Property => [150, 215, 225, 255],
+        Style::String => [165, 215, 140, 255],
+        Style::Type => [240, 205, 120, 255],
+    }
+}
+
 fn fill(row: usize, start: usize, end: usize, color: Color) -> Highlight {
     Highlight {
         row,
@@ -203,6 +221,7 @@ fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
             fill(0, 0, columns, HEADER_COLOR),
             fill(0, tab.start.into(), tab.end.into(), ACTIVE_TAB_COLOR),
         ],
+        colors: Vec::new(),
     });
     if column > 0 {
         blocks.push(Block {
@@ -211,6 +230,7 @@ fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
             columns: 1,
             lines: Vec::new(),
             highlights: (0..rows).map(|row| fill(row, 0, 1, HEADER_COLOR)).collect(),
+            colors: Vec::new(),
         });
     }
     let spans = |spans: &[schema::Span], color, caret| {
@@ -233,6 +253,16 @@ fn pane_blocks(pane: &Pane, mode: Mode, blocks: &mut Vec<Block>) {
         columns,
         lines: pane.lines.clone(),
         highlights,
+        colors: pane
+            .styles
+            .iter()
+            .map(|(span, style)| TextColor {
+                row: span.row.into(),
+                start: span.start.into(),
+                end: span.end.into(),
+                color: style_color(*style),
+            })
+            .collect(),
     });
 }
 
@@ -276,6 +306,7 @@ fn status_line(view: Option<&EditorView>, status: Option<&str>, columns: usize) 
             .take(columns)
             .collect()],
         highlights,
+        colors: Vec::new(),
     }
 }
 
@@ -403,10 +434,13 @@ impl ApplicationHandler for App {
             self.fail(event_loop, "benchmark edit timed out after five seconds");
             return;
         }
+        if self.next_view.is_some_and(|at| at <= Instant::now()) {
+            self.refresh_view(event_loop, false);
+        }
         if self.last_heartbeat.elapsed() < HEARTBEAT_INTERVAL {
             event_loop.set_control_flow(idle_control_flow(
                 self.benchmark.is_some(),
-                self.last_heartbeat + HEARTBEAT_INTERVAL,
+                self.next_wake(),
             ));
             return;
         }
@@ -449,12 +483,17 @@ impl ApplicationHandler for App {
         }
         event_loop.set_control_flow(idle_control_flow(
             self.benchmark.is_some(),
-            self.last_heartbeat + HEARTBEAT_INTERVAL,
+            self.next_wake(),
         ));
     }
 }
 
 impl App {
+    fn next_wake(&self) -> Instant {
+        let heartbeat = self.last_heartbeat + HEARTBEAT_INTERVAL;
+        self.next_view.map_or(heartbeat, |at| at.min(heartbeat))
+    }
+
     fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
@@ -497,6 +536,7 @@ impl App {
     ) -> bool {
         self.trace_id = self.trace_id.saturating_add(1);
         let size = self.text_size();
+        self.next_view = None;
         let Some(core) = self.core.as_mut() else {
             self.refresh_scene(event_loop);
             return false;
@@ -506,6 +546,7 @@ impl App {
                 self.view_is_stale = false;
                 self.status = None;
                 let exit = view.exit;
+                self.next_view = view.pending.then(|| Instant::now() + PENDING_INTERVAL);
                 if let Some(window) = self.window.as_ref() {
                     let dirty = if view.dirty { "* " } else { "" };
                     window.set_title(&format!("{dirty}{} - NVide", view.title));
@@ -2098,6 +2139,7 @@ mod tests {
                 lines: vec!["one".to_owned(), "two".to_owned()],
                 cursors: vec![span(0)],
                 selections: vec![span(1)],
+                styles: vec![(span(2), Style::String)],
             }],
             mode,
             title: "a.rs".to_owned(),
@@ -2107,6 +2149,7 @@ mod tests {
             line: 3,
             column: 4,
             exit: false,
+            pending: false,
         }
     }
 
@@ -2120,6 +2163,8 @@ mod tests {
         assert_eq!((separator.column, separator.highlights.len()), (30, 3));
         assert_eq!((text.row, text.column), (1, 31));
         assert_eq!(text.lines, ["one", "two"]);
+        let colors: Vec<_> = text.colors.iter().map(|c| (c.start, c.color)).collect();
+        assert_eq!(colors, [(2, style_color(Style::String))]);
         assert_eq!(
             text.highlights,
             [fill(0, 1, 2, SELECTION_COLOR), fill(0, 0, 1, CURSOR_COLOR)]

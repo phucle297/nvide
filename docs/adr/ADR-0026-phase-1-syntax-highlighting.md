@@ -1,0 +1,51 @@
+# ADR-0026: Phase 1 syntax highlighting
+
+- Status: PROPOSED — IMPLEMENTATION AUTHORIZED BY OWNER, INDEPENDENT REVIEW PENDING
+- Owner: Tech lead
+- Approval required: ADR acceptance rule: tech lead plus one reviewer
+- Prepared-by principals: `agent:claude-code`
+- Authorization: on 2026-12-25 the project owner directed this agent to implement, merge to `main`, and push without waiting for review. That directive permits implementation; it is not a review verdict.
+- Date: 2026-12-25
+- Extends: ADR-0001, ADR-0011
+
+## Context
+
+The Architecture parses with Tree-sitter on a background thread, applies a result only when its version matches, and loads grammars dynamically. Phase 1 needs only Rust and Lua.
+
+## Decision
+
+- `nvide-syntax` depends on no other NVide crate, and only `nvide-core` depends on it.
+- The Rust and Lua grammars and their published highlight queries are linked statically. Dynamic grammar loading waits for a phase that needs more languages.
+- One thread parses. Each request carries a document, a version, and the text; the worker finds the changed range itself and reuses the previous tree.
+- The core waits at most 8 ms for the current version. After that it answers without colors and marks the view as pending, and the UI asks again.
+- Files over 4 MiB are shown without colors.
+
+## Alternatives
+
+- Dynamic grammars now would add a loader, a file format, and a trust decision for two languages.
+- Parsing on the core thread would delay typing in large files.
+
+## Pros/Cons
+
+Pros: no plugin or loader surface, and typing never waits longer than the limit.
+
+Cons: grammars increase the binary size, and each edit copies the text.
+
+## Consequences
+
+Builds need a C compiler for the grammars.
+
+## Migration
+
+A loader can later supply the same language and query pair.
+
+## Scalability
+
+Queries run only over visible text.
+
+## Approval record
+
+| Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |

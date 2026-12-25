@@ -50,6 +50,17 @@ pub struct Block {
     pub columns: usize,
     pub lines: Vec<String>,
     pub highlights: Vec<Highlight>,
+    /// Text colors, sorted by row and column without overlaps. Other text has the default color.
+    pub colors: Vec<TextColor>,
+}
+
+/// Colors the characters `start..end` of one row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextColor {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+    pub color: Color,
 }
 const SHADER: &str = r#"
 struct VertexOutput {
@@ -390,11 +401,23 @@ impl Renderer {
         self.fit_shaping();
         let mut atlas = Atlas::new(self.config.width, self.config.height);
         for block in &self.scene {
-            self.shaping.set_text(
+            let plain = Attrs::new().family(Family::Monospace);
+            let runs = colored_runs(&block.lines, &block.colors);
+            let runs = runs.iter().map(|(text, color)| {
+                let attrs = match color {
+                    Some([r, g, b, a]) => plain
+                        .clone()
+                        .color(cosmic_text::Color::rgba(*r, *g, *b, *a)),
+                    None => plain.clone(),
+                };
+                (text.as_str(), attrs)
+            });
+            self.shaping.set_rich_text(
                 &mut self.font_system,
-                &block.lines.join("\n"),
-                &Attrs::new().family(Family::Monospace),
+                runs,
+                &plain,
                 Shaping::Advanced,
+                None,
             );
             let left = block.column as f32 * self.cell_width;
             atlas.add(
@@ -741,6 +764,30 @@ fn surface_error(error: wgpu::SurfaceError) -> RenderError {
     }
 }
 
+/// Joins lines into runs of one color. `None` is the default color.
+fn colored_runs(lines: &[String], colors: &[TextColor]) -> Vec<(String, Option<Color>)> {
+    let mut runs: Vec<(String, Option<Color>)> = Vec::new();
+    let mut colors = colors.iter().peekable();
+    for (row, line) in lines.iter().enumerate() {
+        let line_break = (row + 1 < lines.len()).then_some('\n');
+        for (column, c) in line.chars().chain(line_break).enumerate() {
+            while colors
+                .next_if(|next| (next.row, next.end) <= (row, column))
+                .is_some()
+            {}
+            let color = colors
+                .peek()
+                .filter(|next| next.row == row && next.start <= column)
+                .map(|next| next.color);
+            match runs.last_mut() {
+                Some((text, same)) if *same == color => text.push(c),
+                _ => runs.push((c.to_string(), color)),
+            }
+        }
+    }
+    runs
+}
+
 /// Where one shaped buffer goes, in pixels.
 struct Placement<'a> {
     left: f32,
@@ -829,7 +876,9 @@ impl Atlas {
                 let x = physical.x + image.placement.left;
                 let y = run.line_y as i32 + physical.y - image.placement.top;
                 let color = match image.content {
-                    SwashContent::Mask => TEXT_COLOR,
+                    SwashContent::Mask => {
+                        glyph.color_opt.map_or(TEXT_COLOR, |color| color.as_rgba())
+                    }
                     SwashContent::SubpixelMask | SwashContent::Color => WHITE,
                 };
                 let texel = |value: u32| value as f32 / ATLAS_SIZE as f32;
@@ -1079,6 +1128,26 @@ mod tests {
         let corner = &clipped.quads.vertices[vertex_bytes..vertex_bytes + 4];
         assert_eq!(corner, pixel_to_ndc_x(100.0, width).to_ne_bytes());
         Ok(())
+    }
+
+    #[test]
+    fn colors_split_text_into_runs() {
+        let color = |row, start, end| TextColor {
+            row,
+            start,
+            end,
+            color: WHITE,
+        };
+        let lines = ["aβc".to_owned(), String::new(), "de".to_owned()];
+        let runs = colored_runs(&lines, &[color(0, 1, 2), color(2, 0, 9), color(7, 0, 1)]);
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(t, c)| (t.as_str(), c.is_some()))
+            .collect();
+        assert_eq!(
+            runs,
+            [("a", false), ("β", true), ("c\n\n", false), ("de", true)]
+        );
     }
 
     #[test]

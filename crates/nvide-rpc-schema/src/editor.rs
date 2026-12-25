@@ -10,7 +10,7 @@ pub struct ViewSize {
     pub columns: u16,
 }
 
-pub use nrpc_capnp::{KeyCode, Mode};
+pub use nrpc_capnp::{KeyCode, Mode, Style};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyRequest {
@@ -60,6 +60,7 @@ pub struct Pane {
     /// Empty when the pane is not focused.
     pub cursors: Vec<Span>,
     pub selections: Vec<Span>,
+    pub styles: Vec<(Span, Style)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +77,8 @@ pub struct EditorView {
     pub line: u64,
     pub column: u64,
     pub exit: bool,
+    /// The view will change without a key press, so ask again soon.
+    pub pending: bool,
 }
 
 fn text(value: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, SchemaError> {
@@ -206,6 +209,13 @@ fn set_pane(mut root: nrpc_capnp::pane::Builder<'_>, value: &Pane) -> Result<(),
     set_spans(root.reborrow().init_cursors(count), &value.cursors);
     let count = length(value.selections.len())?;
     set_spans(root.reborrow().init_selections(count), &value.selections);
+    let count = length(value.styles.len())?;
+    let mut styles = root.reborrow().init_styles(count);
+    for (index, &(span, style)) in (0..).zip(&value.styles) {
+        let mut item = styles.reborrow().get(index);
+        set_span(item.reborrow().init_span(), span);
+        item.set_style(style);
+    }
     Ok(())
 }
 
@@ -224,6 +234,14 @@ fn pane(root: nrpc_capnp::pane::Reader<'_>) -> Result<Pane, SchemaError> {
             .collect::<Result<_, _>>()?,
         cursors: spans(root.get_cursors())?,
         selections: spans(root.get_selections())?,
+        styles: root
+            .get_styles()?
+            .iter()
+            .map(|item| {
+                let style = item.get_style().map_err(|_| SchemaError::UnknownEnum)?;
+                Ok((span(item.get_span()?), style))
+            })
+            .collect::<Result<_, SchemaError>>()?,
     })
 }
 
@@ -244,6 +262,7 @@ pub fn encode_editor_view(value: &EditorView) -> Result<Vec<u8>, SchemaError> {
     root.set_line(value.line);
     root.set_column(value.column);
     root.set_exit(value.exit);
+    root.set_pending(value.pending);
     Ok(serialize::write_message_to_words(&message))
 }
 
@@ -266,6 +285,7 @@ pub fn decode_editor_view(bytes: &[u8]) -> Result<EditorView, SchemaError> {
         line: root.get_line(),
         column: root.get_column(),
         exit: root.get_exit(),
+        pending: root.get_pending(),
     })
 }
 
@@ -321,6 +341,7 @@ mod tests {
                     lines: vec!["fn main() {}".to_owned(), String::new()],
                     cursors: vec![span(0)],
                     selections: vec![span(0), span(1)],
+                    styles: vec![(span(1), Style::Keyword), (span(0), Style::Type)],
                 },
                 Pane::default(),
             ],
@@ -332,6 +353,7 @@ mod tests {
             line: 6,
             column: 7,
             exit: true,
+            pending: true,
         };
         assert_eq!(decode_editor_view(&encode_editor_view(&view)?)?, view);
         assert!(decode_editor_view(&[0xff]).is_err());

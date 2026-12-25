@@ -2,7 +2,7 @@
 
 use crate::document::Document;
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
-use nvide_ipc::schema::Span;
+use nvide_ipc::schema::{Span, Style};
 use std::{ops::Range, path::PathBuf};
 
 pub use nvide_ipc::schema::Mode;
@@ -57,6 +57,7 @@ pub struct Visible {
     /// The primary cursor is first when it is visible.
     pub cursors: Vec<Span>,
     pub selections: Vec<Span>,
+    pub styles: Vec<(Span, Style)>,
 }
 
 /// Character offsets. Only `head` matters outside the visual modes.
@@ -239,8 +240,13 @@ impl Editor {
 
     // Presentation
 
-    /// Scrolls to the primary cursor and describes what is visible.
-    pub fn view(&mut self, rows: usize, columns: usize) -> Visible {
+    /// Scrolls to the primary cursor and describes what is visible. `styles` colors a byte range.
+    pub fn view(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        styles: impl FnOnce(Range<usize>) -> Vec<(Range<usize>, Style)>,
+    ) -> Visible {
         let (rows, columns) = (rows.max(1), columns.max(1));
         let head = self.cursors[0].head;
         let line = self.line_of(head);
@@ -285,10 +291,33 @@ impl Editor {
                 selections.extend(self.span(line, start..end, rows, columns));
             }
         }
+        let buffer = self.document.buffer();
+        let byte = |at| buffer.char_to_byte(at).unwrap_or(0);
+        let shown = byte(self.line_start(self.top))..byte(self.line_start(last));
+        let mut colored = Vec::new();
+        for (bytes, style) in styles(shown) {
+            let (Ok(start), Ok(end)) = (
+                buffer.byte_to_char(bytes.start),
+                buffer.byte_to_char(bytes.end),
+            ) else {
+                continue;
+            };
+            for line in self.line_of(start)..=self.line_of(end) {
+                let from = start.max(self.line_start(line));
+                let to = end.min(self.line_end(line));
+                if from < to {
+                    let columns_shown =
+                        self.display_column(line, from)..self.display_column(line, to);
+                    let span = self.span(line, columns_shown, rows, columns);
+                    colored.extend(span.map(|span| (span, style)));
+                }
+            }
+        }
         Visible {
             lines,
             cursors,
             selections,
+            styles: colored,
         }
     }
 
@@ -1739,31 +1768,48 @@ mod tests {
     fn views_scroll_clip_and_expand_tabs() {
         let span = |row, start, end| Span { row, start, end };
         let (mut editor, _) = run("a\tb\r\nc\u{1}\nd", "$");
-        let view = editor.view(2, 10);
+        let view = editor.view(2, 10, |_| Vec::new());
         assert_eq!(view.lines, ["a   b", "c\u{fffd}"]);
         assert_eq!(view.cursors, [span(0, 4, 5)]);
         assert_eq!(editor.position(), (1, 3));
 
         let (mut editor, _) = run("a\nb\nc\nd", "G");
-        assert_eq!(editor.view(2, 10).lines, ["c", "d"]);
+        assert_eq!(editor.view(2, 10, |_| Vec::new()).lines, ["c", "d"]);
         editor.handle(Key::Char('k'), &mut Register::default());
-        assert_eq!(editor.view(2, 10).lines, ["c", "d"], "no needless scroll");
+        assert_eq!(
+            editor.view(2, 10, |_| Vec::new()).lines,
+            ["c", "d"],
+            "no needless scroll"
+        );
 
         let (mut editor, _) = run("0123456789", "$");
-        let view = editor.view(1, 4);
+        let view = editor.view(1, 4, |_| Vec::new());
         assert_eq!(
             (view.lines, view.cursors),
             (vec!["6789".to_owned()], vec![span(0, 3, 4)])
         );
 
         let (mut editor, _) = run("ab\n\ncd", "lvjj");
-        let view = editor.view(9, 9);
+        let view = editor.view(9, 9, |_| Vec::new());
         assert_eq!(
             view.selections,
             [span(0, 1, 3), span(1, 0, 1), span(2, 0, 2)]
         );
+        let (mut editor, _) = run("aβ\tcd\nef", "");
+        let view = editor.view(2, 4, |bytes| {
+            assert_eq!(bytes, 0..9);
+            vec![(1..5, Style::Type), (5..9, Style::Comment)]
+        });
+        assert_eq!(
+            view.styles,
+            [
+                (span(0, 1, 4), Style::Type),
+                (span(1, 0, 2), Style::Comment)
+            ],
+            "styles cross tabs and line breaks and stop at the edge"
+        );
         // Nothing to show still yields a cursor cell and never panics.
-        let view = Editor::default().view(0, 0);
+        let view = Editor::default().view(0, 0, |_| Vec::new());
         assert_eq!((view.lines.len(), view.cursors), (1, vec![span(0, 0, 1)]));
     }
 

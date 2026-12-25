@@ -118,6 +118,22 @@ struct Span {
   end @2 :UInt16;
 }
 
+enum Style {
+  attribute @0;
+  comment @1;
+  constant @2;
+  function @3;
+  keyword @4;
+  property @5;
+  string @6;
+  type @7;
+}
+
+struct StyledSpan {
+  span @0 :Span;
+  style @1 :Style;
+}
+
 struct Pane {
   row @0 :UInt16;
   column @1 :UInt16;
@@ -128,6 +144,7 @@ struct Pane {
   cursors @6 :List(Span);
   selections @7 :List(Span);
   rows @8 :UInt16;
+  styles @9 :List(StyledSpan);
 }
 
 struct EditorView {
@@ -142,4 +159,5 @@ struct EditorView {
   line @8 :UInt64;
   column @9 :UInt64;
   exit @10 :Bool;
+  pending @11 :Bool;
 }

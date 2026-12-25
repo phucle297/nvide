@@ -21,6 +21,7 @@ NRPC `1.1` adds messages without changing `1.0` ones. The connector advertises `
 - `ViewRequest` asks for the current view after a resize or reconnect, without a key.
 - `OpenRequest` opens the path named on the command line.
 - All three return an `EditorView`: a list of panes, the mode, the title and dirty flag of the focused file, the status message, the buffer version, and whether to exit. A pane is a rectangle of cells with its header, visible lines, cursors, and selections. The explorer is an ordinary pane.
+- A view marked pending will change without a key press, for example when highlighting finishes. The UI asks again with `ViewRequest`.
 - `ViewRequest` can also ask whether the window may close; the answer is the view's exit flag.
 
 The core owns buffers, modes, registers, files, the window layout, and the scroll position. The UI holds only the last view and never edits it. The Phase 0 `EditRequest` stays for the P0.2 benchmark.

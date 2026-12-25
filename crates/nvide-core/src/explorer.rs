@@ -183,6 +183,7 @@ impl Explorer {
         Visible {
             lines,
             cursors: Vec::new(),
+            styles: Vec::new(),
             selections: if focused && !self.entries.is_empty() {
                 vec![row]
             } else {

@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 nvide-buffer = { path = "../nvide-buffer" }
 nvide-ipc = { path = "../nvide-ipc" }
+nvide-syntax = { path = "../nvide-syntax" }
 
 [lints]
 workspace = true

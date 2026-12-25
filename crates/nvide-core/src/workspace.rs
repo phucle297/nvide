@@ -2,17 +2,19 @@
 
 use crate::{
     document::Document,
-    editor::{Editor, Effect, Key, Register},
+    editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
 };
 use nvide_buffer::Buffer;
 use nvide_ipc::schema::{
-    EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Span, ViewRequest, ViewSize,
+    EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Span, Style, ViewRequest, ViewSize,
 };
+use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 type DocumentId = usize;
@@ -20,6 +22,8 @@ type DocumentId = usize;
 /// Bounds one view message well below the NRPC payload limit.
 const MAX_ROWS: u16 = 1_000;
 const MAX_COLUMNS: u16 = 2_000;
+/// How long one answer may wait for highlighting before it goes out without colors.
+const HIGHLIGHT_PATIENCE: Duration = Duration::from_millis(8);
 const EXPLORER_COLUMNS: usize = 30;
 /// The smallest window a split may leave, including its header.
 const MIN_ROWS: usize = 3;
@@ -56,6 +60,8 @@ pub struct Workspace {
     /// `Ctrl-W` was pressed and its direction has not arrived.
     choosing_window: bool,
     register: Register,
+    highlighter: Highlighter,
+    styler: Styler,
     message: String,
     area: Rect,
     next_id: usize,
@@ -73,6 +79,8 @@ impl Default for Workspace {
             in_explorer: false,
             choosing_window: false,
             register: Register::default(),
+            highlighter: Highlighter::default(),
+            styler: Styler::default(),
             message: String::new(),
             area: Rect::default(),
             next_id: 1,
@@ -303,6 +311,7 @@ impl Workspace {
     fn drop_unused(&mut self, document: DocumentId) {
         if self.uses(document) == 0 {
             self.documents.remove(&document);
+            self.highlighter.forget(document);
         }
     }
 
@@ -316,7 +325,15 @@ impl Workspace {
         };
         match Document::open(&path) {
             Ok(document) => {
-                self.documents.insert(id, document);
+                // A new id, because the new document counts its versions from zero again.
+                let new = self.new_id();
+                self.documents.insert(new, document);
+                for tab in self.windows.values_mut().flat_map(|w| &mut w.tabs) {
+                    if tab.document == id {
+                        tab.document = new;
+                    }
+                }
+                self.drop_unused(id);
             }
             Err(error) => self.message = error.to_string(),
         }
@@ -495,8 +512,51 @@ impl Workspace {
         })
     }
 
+    /// Asks for the current colors of a window's document and waits briefly for them.
+    fn highlight(&mut self, window: WindowId) -> bool {
+        let Some(window) = self.windows.get(&window) else {
+            return false;
+        };
+        let id = window.tabs[window.active].document;
+        let Some(document) = self.documents.get(&id) else {
+            return false;
+        };
+        let buffer = document.buffer();
+        match document.path().and_then(Language::of) {
+            Some(language) if buffer.len_bytes() <= nvide_syntax::MAX_BYTES => {
+                self.highlighter
+                    .request(id, buffer.version(), language, || buffer.text());
+                self.highlighter.wait(id, HIGHLIGHT_PATIENCE);
+                self.highlighter.is_pending(id)
+            }
+            _ => {
+                self.highlighter.forget(id);
+                false
+            }
+        }
+    }
+
+    fn view_window(&mut self, id: WindowId, rect: Rect) -> Visible {
+        let window = self.windows.entry(id).or_default();
+        let tab = &mut window.tabs[window.active];
+        let document = self.documents.entry(tab.document).or_default();
+        let syntax = self.highlighter.wait(tab.document, Duration::ZERO);
+        let styler = &mut self.styler;
+        tab.editor.with_document(document, |editor| {
+            editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
+                Some(syntax) => styler
+                    .styles(syntax, bytes)
+                    .into_iter()
+                    .map(|(range, style)| (range, wire_style(style)))
+                    .collect(),
+                None => Vec::new(),
+            })
+        })
+    }
+
     fn answer(&mut self, trace_id: u64) -> EditorView {
         let mut panes = Vec::new();
+        let mut pending = false;
         let explorer_columns = self.explorer_columns();
         if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {
             let rect = Rect {
@@ -517,7 +577,8 @@ impl Workspace {
                 continue;
             }
             let focused = id == self.focused && !self.in_explorer;
-            let visible = self.edit_window(id, |editor| editor.view(rect.rows - 1, rect.columns));
+            pending |= self.highlight(id);
+            let visible = self.view_window(id, rect);
             let Some(window) = self.windows.get(&id) else {
                 continue;
             };
@@ -534,6 +595,7 @@ impl Workspace {
             if rect.rows > 1 {
                 shown.lines = visible.lines;
                 shown.selections = visible.selections;
+                shown.styles = visible.styles;
                 if focused {
                     shown.cursors = visible.cursors;
                 }
@@ -560,7 +622,21 @@ impl Workspace {
             line: line as u64,
             column: column as u64,
             exit: self.exit,
+            pending,
         }
+    }
+}
+
+fn wire_style(style: nvide_syntax::Style) -> Style {
+    match style {
+        nvide_syntax::Style::Attribute => Style::Attribute,
+        nvide_syntax::Style::Comment => Style::Comment,
+        nvide_syntax::Style::Constant => Style::Constant,
+        nvide_syntax::Style::Function => Style::Function,
+        nvide_syntax::Style::Keyword => Style::Keyword,
+        nvide_syntax::Style::Property => Style::Property,
+        nvide_syntax::Style::String => Style::String,
+        nvide_syntax::Style::Type => Style::Type,
     }
 }
 
@@ -713,6 +789,46 @@ mod tests {
         let view = command(&mut workspace, ":wq");
         assert!(view.exit);
         assert_eq!(std::fs::read_to_string(&path)?, "heirs\n");
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn colors_follow_edits_reloads_and_file_names() -> TestResult {
+        let directory = directory("workspace-colors")?;
+        let path = directory.join("a.rs");
+        std::fs::write(&path, "fn a() {}\n")?;
+        let mut workspace = Workspace::default();
+        command(&mut workspace, &format!(":e {}", path.display()));
+        // Parsing may outlast one answer on a busy machine, which is what `pending` is for.
+        let settled = |workspace: &mut Workspace| loop {
+            let view = workspace.view(&ViewRequest {
+                trace_id: 1,
+                size: SIZE,
+                close: false,
+            });
+            if !view.pending {
+                break view;
+            }
+        };
+        let keyword = |start| {
+            let span = Span {
+                row: 0,
+                start,
+                end: start + 2,
+            };
+            (span, Style::Keyword)
+        };
+        assert_eq!(settled(&mut workspace).panes[0].styles[0], keyword(0));
+        press(&mut workspace, KeyCode::Text, "i  ");
+        press(&mut workspace, KeyCode::Escape, "");
+        assert_eq!(settled(&mut workspace).panes[0].styles[0], keyword(2));
+        std::fs::write(&path, " fn a() {}\n")?;
+        command(&mut workspace, ":e!");
+        assert_eq!(settled(&mut workspace).panes[0].styles[0], keyword(1));
+        let text = directory.join("a.txt");
+        command(&mut workspace, &format!(":w {}", text.display()));
+        assert!(settled(&mut workspace).panes[0].styles.is_empty());
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }
