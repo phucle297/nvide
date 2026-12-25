@@ -2,6 +2,9 @@ use nvide_buffer::{Buffer, CursorSnapshot, RopeBuffer};
 use nvide_ipc::schema;
 use std::{env, error::Error};
 
+/// Every viewport carries the whole buffer in one NRPC payload; 1 KiB covers the message envelope.
+const MAX_BUFFER_BYTES: usize = nvide_ipc::MAX_PAYLOAD - 1024;
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("nvide-core: {error}");
@@ -47,6 +50,11 @@ impl CoreState {
                 "stale buffer version {}; expected {}",
                 request.expected_version,
                 self.buffer.version()
+            )));
+        }
+        if self.buffer.len_bytes().saturating_add(request.text.len()) > MAX_BUFFER_BYTES {
+            return Err(invalid_argument(format!(
+                "buffer would exceed {MAX_BUFFER_BYTES} bytes"
             )));
         }
         let at = usize::try_from(request.char_offset)
@@ -119,6 +127,27 @@ mod tests {
                 dispatch_ns: 2,
             })
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_buffer_fits_one_payload_and_growth_is_rejected() -> Result<(), schema::RpcError>
+    {
+        let mut core = CoreState::default();
+        let mut request = schema::EditRequest {
+            trace_id: 1,
+            expected_version: 0,
+            char_offset: 0,
+            text: "x".repeat(MAX_BUFFER_BYTES),
+            dispatch_ns: 1,
+        };
+        let viewport = core.apply(request.clone())?;
+        assert!(schema::encode_viewport(&viewport).len() < nvide_ipc::MAX_PAYLOAD);
+
+        request.expected_version = 1;
+        request.text = "y".to_owned();
+        assert!(core.apply(request).is_err());
+        assert_eq!(core.buffer.version(), 1);
         Ok(())
     }
 }

@@ -204,6 +204,36 @@ fn read_frame_before(
     Ok(Some(Frame::new(stream_id, flags, payload)?))
 }
 
+/// Waits for the next frame without a deadline: ADR-0017 heartbeats govern idle liveness, and the
+/// ADR-0020 frame deadline starts at the first byte.
+fn read_frame_when_ready(
+    reader: &mut impl Read,
+    maximum: usize,
+) -> Result<Option<Frame>, ProtocolError> {
+    let mut first = [0_u8; 1];
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_timeout(&error) => std::thread::sleep(Duration::from_millis(1)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    read_frame_before(
+        &mut first.as_slice().chain(reader),
+        maximum,
+        Instant::now() + QUEUE_WAIT,
+    )
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 fn read_exact_or_truncated(
     reader: &mut impl Read,
     mut bytes: &mut [u8],
@@ -237,14 +267,7 @@ fn read_before(
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(error) if is_timeout(&error) => std::thread::sleep(Duration::from_millis(1)),
             Err(error) => return Err(error.into()),
         }
     }
@@ -270,14 +293,7 @@ fn write_all_before(
                 )
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(error) if is_timeout(&error) => std::thread::sleep(Duration::from_millis(1)),
             Err(error) => return Err(error.into()),
         }
     }
@@ -337,14 +353,10 @@ pub struct Session {
     maximum: usize,
     next_stream: u32,
     remote_high_water: u32,
-    local_allocated: BTreeSet<u32>,
     local_open: BTreeSet<u32>,
     local_cancelled: BTreeSet<u32>,
-    local_terminal: BTreeSet<u32>,
-    remote_allocated: BTreeSet<u32>,
     remote_open: BTreeSet<u32>,
     remote_cancelled: BTreeSet<u32>,
-    remote_terminal: BTreeSet<u32>,
 }
 
 impl Session {
@@ -356,14 +368,10 @@ impl Session {
             maximum: maximum.min(MAX_PAYLOAD),
             next_stream: if side == Side::Connector { 1 } else { 2 },
             remote_high_water: 0,
-            local_allocated: BTreeSet::new(),
             local_open: BTreeSet::new(),
             local_cancelled: BTreeSet::new(),
-            local_terminal: BTreeSet::new(),
-            remote_allocated: BTreeSet::new(),
             remote_open: BTreeSet::new(),
             remote_cancelled: BTreeSet::new(),
-            remote_terminal: BTreeSet::new(),
         }
     }
 
@@ -463,6 +471,11 @@ impl Session {
             self.state = HandshakeState::Closed;
             return Err(ProtocolError::IncompatibleMajor);
         }
+        if ack.selected_version.minor != 0 {
+            // Only 1.0 was advertised, so the listener cannot select another minor.
+            self.state = HandshakeState::Closed;
+            return Err(ProtocolError::InvalidHandshake);
+        }
         self.maximum = negotiated_maximum(self.maximum, ack.max_payload as usize);
         self.state = HandshakeState::Established;
         Ok(())
@@ -470,6 +483,7 @@ impl Session {
 
     pub fn open_request(&mut self, payload: Vec<u8>) -> Result<Frame, ProtocolError> {
         self.require_established()?;
+        self.require_payload_fits(&payload)?;
         if self.local_open.len() >= MAX_OPEN_REQUESTS {
             return Err(ProtocolError::QueueFull);
         }
@@ -478,14 +492,13 @@ impl Session {
             .next_stream
             .checked_add(2)
             .ok_or(ProtocolError::StreamIdExhausted)?;
-        self.local_allocated.insert(stream);
         self.local_open.insert(stream);
         Frame::new(stream, REQ, payload)
     }
 
     pub fn cancel(&mut self, stream: u32) -> Result<Frame, ProtocolError> {
         self.require_established()?;
-        if !self.local_allocated.contains(&stream) {
+        if stream == 0 || stream % 2 != self.next_stream % 2 || stream >= self.next_stream {
             return Err(ProtocolError::InvalidStream(stream));
         }
         self.local_open.remove(&stream);
@@ -509,31 +522,33 @@ impl Session {
             return Ok(Some(AcceptedFrame::Request(frame)));
         }
         if frame.flags & PUSH != 0 {
+            if self.local_open.contains(&frame.stream_id) {
+                return Ok(Some(AcceptedFrame::Push(frame)));
+            }
+            if self.local_cancelled.contains(&frame.stream_id) {
+                return Ok(None);
+            }
             if !self.remote_open.contains(&frame.stream_id) {
                 self.accept_new_remote(frame.stream_id, true)?;
             }
             return Ok(Some(AcceptedFrame::Push(frame)));
         }
         if frame.flags & CANCEL != 0 {
-            if !self.remote_allocated.contains(&frame.stream_id) {
+            if frame.stream_id % 2 != self.remote_parity()
+                || frame.stream_id > self.remote_high_water
+            {
                 return Err(ProtocolError::InvalidStream(frame.stream_id));
             }
-            self.remote_open.remove(&frame.stream_id);
-            self.remote_cancelled.insert(frame.stream_id);
+            if self.remote_open.remove(&frame.stream_id) {
+                self.remote_cancelled.insert(frame.stream_id);
+            }
             return Ok(Some(AcceptedFrame::Cancel(frame.stream_id)));
         }
 
         if self.local_open.remove(&frame.stream_id) {
-            self.local_terminal.insert(frame.stream_id);
             return Ok(Some(AcceptedFrame::Response(frame)));
         }
-        if self.local_terminal.contains(&frame.stream_id)
-            && self.local_cancelled.contains(&frame.stream_id)
-        {
-            return Ok(None);
-        }
         if self.local_cancelled.contains(&frame.stream_id) {
-            self.local_terminal.insert(frame.stream_id);
             return Ok(None);
         }
         Err(ProtocolError::InvalidStream(frame.stream_id))
@@ -541,6 +556,7 @@ impl Session {
 
     pub fn response(&mut self, stream: u32, payload: Vec<u8>) -> Result<Frame, ProtocolError> {
         self.require_established()?;
+        self.require_payload_fits(&payload)?;
         self.finish_remote(stream)?;
         Frame::new(stream, RESP, payload)
     }
@@ -551,12 +567,10 @@ impl Session {
         error: schema::RpcError,
     ) -> Result<Frame, ProtocolError> {
         self.require_established()?;
+        let payload = message(MESSAGE_ERROR, schema::encode_error(&error));
+        self.require_payload_fits(&payload)?;
         self.finish_remote(stream)?;
-        Frame::new(
-            stream,
-            RESP | ERR,
-            message(MESSAGE_ERROR, schema::encode_error(&error)),
-        )
+        Frame::new(stream, RESP | ERR, payload)
     }
 
     pub fn heartbeat(sequence: u64) -> Result<Frame, ProtocolError> {
@@ -568,25 +582,38 @@ impl Session {
     }
 
     fn accept_new_remote(&mut self, stream: u32, terminal: bool) -> Result<(), ProtocolError> {
-        let expected_parity = if self.side == Side::Connector { 0 } else { 1 };
-        if stream % 2 != expected_parity || stream <= self.remote_high_water {
+        if stream % 2 != self.remote_parity() || stream <= self.remote_high_water {
             return Err(ProtocolError::InvalidStream(stream));
         }
         if !terminal && self.remote_open.len() >= MAX_OPEN_REQUESTS {
             return Err(ProtocolError::QueueFull);
         }
         self.remote_high_water = stream;
-        self.remote_allocated.insert(stream);
         Ok(())
     }
 
     fn finish_remote(&mut self, stream: u32) -> Result<(), ProtocolError> {
-        if self.remote_terminal.contains(&stream)
-            || !self.remote_open.remove(&stream) && !self.remote_cancelled.contains(&stream)
-        {
-            return Err(ProtocolError::InvalidStream(stream));
+        if self.remote_open.remove(&stream) || self.remote_cancelled.remove(&stream) {
+            Ok(())
+        } else {
+            Err(ProtocolError::InvalidStream(stream))
         }
-        self.remote_terminal.insert(stream);
+    }
+
+    fn remote_parity(&self) -> u32 {
+        match self.side {
+            Side::Connector => 0,
+            Side::Listener => 1,
+        }
+    }
+
+    fn require_payload_fits(&self, payload: &[u8]) -> Result<(), ProtocolError> {
+        if payload.len() > self.maximum {
+            return Err(ProtocolError::Oversized {
+                length: payload.len(),
+                maximum: self.maximum,
+            });
+        }
         Ok(())
     }
 
@@ -665,14 +692,11 @@ impl BoundedQueue {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(ProtocolError::QueueFull);
             };
-            let (next_state, timeout) = match self.available.wait_timeout(state, remaining) {
-                Ok(result) => result,
-                Err(poisoned) => poisoned.into_inner(),
+            // Capacity is rechecked before the deadline so a slot freed at expiry is not lost.
+            state = match self.available.wait_timeout(state, remaining) {
+                Ok((state, _)) => state,
+                Err(poisoned) => poisoned.into_inner().0,
             };
-            state = next_state;
-            if timeout.timed_out() {
-                return Err(ProtocolError::QueueFull);
-            }
         }
     }
 
@@ -680,7 +704,8 @@ impl BoundedQueue {
         let mut state = self.lock_state();
         let frame = state.frames.pop_front()?;
         state.bytes -= HEADER_LEN + frame.payload.len();
-        self.available.notify_one();
+        // Waiters need different amounts of space, so any one of them may be the one that fits.
+        self.available.notify_all();
         Some(frame)
     }
 
@@ -703,6 +728,21 @@ impl BoundedQueue {
 pub struct Client<S> {
     stream: S,
     session: Session,
+    /// Set once frame boundaries are lost or the peer violates the protocol.
+    closed: bool,
+}
+
+struct CountingReader<'a, S> {
+    inner: &'a mut S,
+    count: usize,
+}
+
+impl<S: Read> Read for CountingReader<'_, S> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(bytes)?;
+        self.count += read;
+        Ok(read)
+    }
 }
 
 impl<S: Read + Write> Client<S> {
@@ -716,7 +756,48 @@ impl<S: Read + Write> Client<S> {
         let reply = read_frame_before(&mut stream, MAX_PAYLOAD, deadline)?
             .ok_or(ProtocolError::TruncatedFrame)?;
         session.accept_hello_ack(reply)?;
-        Ok(Self { stream, session })
+        Ok(Self {
+            stream,
+            session,
+            closed: false,
+        })
+    }
+
+    fn require_open(&self) -> Result<(), ProtocolError> {
+        if self.closed {
+            Err(io::Error::new(io::ErrorKind::NotConnected, "NRPC connection is closed").into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn send(&mut self, frame: &Frame, deadline: Instant) -> Result<(), ProtocolError> {
+        self.require_open()?;
+        let result = frame
+            .write_to_before(&mut self.stream, deadline)
+            .and_then(|()| flush_before(&mut self.stream, deadline));
+        self.closed = result.is_err();
+        result
+    }
+
+    /// Returns `None` for a frame the session ignores, such as a response racing a cancellation.
+    fn receive(&mut self, deadline: Instant) -> Result<Option<AcceptedFrame>, ProtocolError> {
+        self.require_open()?;
+        let mut reader = CountingReader {
+            inner: &mut self.stream,
+            count: 0,
+        };
+        let result = read_frame_before(&mut reader, self.session.maximum_payload(), deadline);
+        let received_nothing = reader.count == 0;
+        let result = result
+            .and_then(|frame| frame.ok_or(ProtocolError::TruncatedFrame))
+            .and_then(|frame| self.session.accept_frame(frame));
+        if let Err(error) = &result {
+            // Only a timeout between frames leaves the connection usable.
+            self.closed = !(received_nothing
+                && matches!(error, ProtocolError::Io(error) if is_timeout(error)));
+        }
+        result
     }
 
     pub fn edit(
@@ -731,32 +812,28 @@ impl<S: Read + Write> Client<S> {
         request: &schema::EditRequest,
         deadline: Instant,
     ) -> Result<schema::ViewportSnapshot, ProtocolError> {
+        self.require_open()?;
         let frame = self.session.open_request(application_message(
             MESSAGE_EDIT,
             schema::encode_edit(request),
         ))?;
         let stream_id = frame.stream_id;
-        frame.write_to_before(&mut self.stream, deadline)?;
-        flush_before(&mut self.stream, deadline)?;
-        let reply =
-            match read_frame_before(&mut self.stream, self.session.maximum_payload(), deadline) {
-                Err(ProtocolError::Io(error))
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
+        self.send(&frame, deadline)?;
+        let accepted = loop {
+            match self.receive(deadline) {
+                // Late replies to earlier requests that timed out are not this response.
+                Ok(None | Some(AcceptedFrame::Heartbeat(_))) => {}
+                Ok(Some(accepted)) => break accepted,
+                Err(ProtocolError::Io(error)) if is_timeout(&error) => {
                     let cancellation = self.session.cancel(stream_id)?;
-                    let _ = cancellation.write_once(&mut self.stream);
+                    if !self.closed {
+                        self.closed = cancellation.write_once(&mut self.stream).is_err();
+                    }
                     return Err(ProtocolError::RequestTimeout(stream_id));
                 }
-                result => result?,
+                Err(error) => return Err(error),
             }
-            .ok_or(ProtocolError::TruncatedFrame)?;
-        let accepted = self
-            .session
-            .accept_frame(reply)?
-            .ok_or(ProtocolError::Lifecycle("terminal response was ignored"))?;
+        };
         let result = match accepted {
             AcceptedFrame::Response(frame) if frame.flags & ERR == 0 => Ok(
                 schema::decode_viewport(application_body(&frame.payload, MESSAGE_VIEWPORT)?)?,
@@ -788,13 +865,15 @@ impl<S: Read + Write> Client<S> {
         sequence: u64,
         deadline: Instant,
     ) -> Result<(), ProtocolError> {
-        Session::heartbeat(sequence)?.write_to_before(&mut self.stream, deadline)?;
-        flush_before(&mut self.stream, deadline)?;
-        let reply = read_frame_before(&mut self.stream, self.session.maximum_payload(), deadline)?
-            .ok_or(ProtocolError::TruncatedFrame)?;
-        match self.session.accept_frame(reply)? {
-            Some(AcceptedFrame::Heartbeat(received)) if received == sequence => Ok(()),
-            _ => Err(ProtocolError::Lifecycle("heartbeat sequence mismatch")),
+        self.send(&Session::heartbeat(sequence)?, deadline)?;
+        loop {
+            match self.receive(deadline)? {
+                Some(AcceptedFrame::Heartbeat(received)) if received == sequence => return Ok(()),
+                // Late replies to earlier requests that timed out are not this heartbeat.
+                None => {}
+                Some(AcceptedFrame::Heartbeat(received)) if received < sequence => {}
+                _ => return Err(ProtocolError::Lifecycle("heartbeat sequence mismatch")),
+            }
         }
     }
 }
@@ -815,7 +894,7 @@ where
         return Err(ProtocolError::IncompatibleMajor);
     }
 
-    while let Some(frame) = read_frame(&mut stream, session.maximum_payload())? {
+    while let Some(frame) = read_frame_when_ready(&mut stream, session.maximum_payload())? {
         match session.accept_frame(frame)? {
             Some(AcceptedFrame::Request(frame)) => {
                 let response = match application_body(&frame.payload, MESSAGE_EDIT) {
@@ -829,13 +908,23 @@ where
                     Ok(body) => {
                         let edit = schema::decode_edit(body)?;
                         match apply_edit(edit) {
-                            Ok(viewport) => session.response(
+                            Ok(viewport) => match session.response(
                                 frame.stream_id,
                                 application_message(
                                     MESSAGE_VIEWPORT,
                                     schema::encode_viewport(&viewport),
                                 ),
-                            )?,
+                            ) {
+                                Err(error @ ProtocolError::Oversized { .. }) => session
+                                    .error_response(
+                                        frame.stream_id,
+                                        schema::RpcError {
+                                            code: schema::ErrorCode::Internal,
+                                            message: error.to_string(),
+                                        },
+                                    )?,
+                                response => response?,
+                            },
                             Err(error) => session.error_response(frame.stream_id, error)?,
                         }
                     }
@@ -1109,7 +1198,11 @@ mod tests {
             written: Vec::new(),
             writes: 0,
         };
-        let mut client = Client { stream, session };
+        let mut client = Client {
+            stream,
+            session,
+            closed: false,
+        };
         let started = Instant::now();
         assert!(matches!(
             client.edit_before(
@@ -1165,6 +1258,261 @@ mod tests {
         assert_eq!(viewport.version, 1);
         drop(client);
         server.join().map_err(|_| "server thread panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn pushes_belong_to_open_or_fresh_streams() -> Result<(), ProtocolError> {
+        let (mut connector, mut listener) = connected_sessions()?;
+        let request = connector.open_request(vec![MESSAGE_EDIT])?;
+        listener.accept_frame(request.clone())?;
+        let push = Frame::new(request.stream_id, PUSH, vec![1])?;
+        assert!(matches!(
+            connector.accept_frame(push.clone())?,
+            Some(AcceptedFrame::Push(_))
+        ));
+        connector.accept_frame(listener.response(request.stream_id, Vec::new())?)?;
+        assert!(connector.accept_frame(push).is_err());
+
+        let cancelled = connector.open_request(vec![MESSAGE_EDIT])?;
+        connector.cancel(cancelled.stream_id)?;
+        let raced = Frame::new(cancelled.stream_id, PUSH, vec![1])?;
+        assert!(connector.accept_frame(raced)?.is_none());
+
+        let standalone = Frame::new(2, PUSH, vec![1])?;
+        assert!(connector.accept_frame(standalone.clone())?.is_some());
+        assert!(connector.accept_frame(standalone).is_err());
+        assert!(connector.cancel(0).is_err());
+        assert!(connector.cancel(2).is_err());
+        assert!(connector.cancel(cancelled.stream_id + 2).is_err());
+        assert!(listener
+            .accept_frame(Frame::new(cancelled.stream_id, CANCEL, Vec::new())?)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_streams_leave_no_session_state() -> Result<(), ProtocolError> {
+        let (mut connector, mut listener) = connected_sessions()?;
+        for _ in 0..MAX_OPEN_REQUESTS + 1 {
+            let request = connector.open_request(Vec::new())?;
+            listener.accept_frame(request.clone())?;
+            let response = listener.response(request.stream_id, Vec::new())?;
+            assert!(connector.accept_frame(response.clone())?.is_some());
+            assert!(connector.accept_frame(response).is_err());
+        }
+        assert!(connector.local_open.is_empty() && connector.local_cancelled.is_empty());
+        assert!(listener.remote_open.is_empty() && listener.remote_cancelled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn negotiated_limit_bounds_outbound_payloads_without_leaking_streams(
+    ) -> Result<(), ProtocolError> {
+        let mut connector = Session::new(Side::Connector, schema::Role::Ui, MAX_PAYLOAD);
+        let mut listener = Session::new(Side::Listener, schema::Role::Core, 1024);
+        connector.accept_hello_ack(listener.accept_hello(connector.start_handshake()?)?)?;
+        assert!(matches!(
+            connector.open_request(vec![0; 1025]),
+            Err(ProtocolError::Oversized {
+                length: 1025,
+                maximum: 1024
+            })
+        ));
+        let request = connector.open_request(vec![0; 1024])?;
+        assert_eq!(request.stream_id, 1);
+        listener.accept_frame(request)?;
+        assert!(listener.response(1, vec![0; 1025]).is_err());
+        listener.response(1, vec![0; 1024])?;
+        Ok(())
+    }
+
+    #[test]
+    fn connector_rejects_an_unadvertised_minor() -> Result<(), ProtocolError> {
+        let mut connector = Session::new(Side::Connector, schema::Role::Ui, MAX_PAYLOAD);
+        let ack = schema::encode_hello_ack(schema::HelloAck {
+            selected_version: schema::Version { major: 1, minor: 1 },
+            role: schema::Role::Core,
+            max_payload: MAX_PAYLOAD as u32,
+        });
+        let frame = Frame::new(0, RESP, application_message(MESSAGE_HELLO_ACK, ack))?;
+        assert!(matches!(
+            connector.accept_hello_ack(frame),
+            Err(ProtocolError::InvalidHandshake)
+        ));
+        assert!(!connector.is_established());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_frames_never_panic_a_session() -> Result<(), ProtocolError> {
+        let mut state = 5_u64;
+        for _case in 0..64 {
+            let (mut connector, mut listener) = connected_sessions()?;
+            for _frame in 0..64 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let bits = state >> 32;
+                let flags = [REQ, RESP, RESP | ERR, PUSH, CANCEL][bits as usize % 5];
+                let payload = if flags == CANCEL {
+                    Vec::new()
+                } else {
+                    vec![(bits >> 8) as u8; (bits >> 16) as usize % 4]
+                };
+                let frame = Frame::new((bits >> 4) as u32 % 8, flags, payload)?;
+                let _ = connector.accept_frame(frame.clone());
+                let _ = listener.accept_frame(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_request(trace_id: u64) -> schema::EditRequest {
+        schema::EditRequest {
+            trace_id,
+            expected_version: 0,
+            char_offset: 0,
+            text: "x".to_owned(),
+            dispatch_ns: 1,
+        }
+    }
+
+    fn viewport(trace_id: u64) -> schema::ViewportSnapshot {
+        schema::ViewportSnapshot {
+            trace_id,
+            version: 1,
+            text: "x".to_owned(),
+            core_received_ns: 1,
+            version_increment_ns: 1,
+            viewport_emit_ns: 1,
+        }
+    }
+
+    fn viewport_frame(stream: u32, trace_id: u64) -> Result<Frame, ProtocolError> {
+        Frame::new(
+            stream,
+            RESP,
+            application_message(
+                MESSAGE_VIEWPORT,
+                schema::encode_viewport(&viewport(trace_id)),
+            ),
+        )
+    }
+
+    #[test]
+    fn late_replies_do_not_fail_the_next_request() -> Result<(), ProtocolError> {
+        let (session, _) = connected_sessions()?;
+        let mut client = Client {
+            stream: TimeoutStream::new(Vec::new()),
+            session,
+            closed: false,
+        };
+        let soon = || Instant::now() + Duration::from_millis(20);
+        assert!(client.heartbeat_before(1, soon()).is_err());
+        assert!(client.edit_before(&edit_request(1), soon()).is_err());
+
+        let mut late = Session::heartbeat(1)?.encoded()?;
+        late.extend(viewport_frame(1, 1)?.encoded()?);
+        late.extend(Session::heartbeat(2)?.encoded()?);
+        client.stream.reply = io::Cursor::new(late);
+        client.heartbeat(2)?;
+
+        assert!(client.heartbeat_before(3, soon()).is_err());
+        let mut late = Session::heartbeat(3)?.encoded()?;
+        late.extend(viewport_frame(3, 2)?.encoded()?);
+        client.stream.reply = io::Cursor::new(late);
+        assert_eq!(client.edit(&edit_request(2))?.trace_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_inside_a_frame_closes_the_client() -> Result<(), ProtocolError> {
+        let (session, _) = connected_sessions()?;
+        let reply = viewport_frame(1, 1)?.encoded()?;
+        let mut client = Client {
+            stream: TimeoutStream::new(reply[..HEADER_LEN + 1].to_vec()),
+            session,
+            closed: false,
+        };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            client.edit_before(&edit_request(1), deadline),
+            Err(ProtocolError::RequestTimeout(1))
+        ));
+        client.stream.reply = io::Cursor::new(Session::heartbeat(1)?.encoded()?);
+        assert!(matches!(
+            client.heartbeat(1),
+            Err(ProtocolError::Io(ref error)) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_server_outlives_the_frame_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
+        let server = std::thread::spawn(move || serve(server_stream, |_| unreachable!()));
+        let mut client = Client::connect(client_stream, schema::Role::Ui)?;
+        std::thread::sleep(QUEUE_WAIT + Duration::from_millis(200));
+        client.heartbeat(1)?;
+        drop(client);
+        server.join().map_err(|_| "server thread panicked")??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_response_fails_only_its_request() -> Result<(), Box<dyn std::error::Error>> {
+        let (client_stream, server_stream) = nvide_platform::LocalStream::pair()?;
+        let server = std::thread::spawn(move || {
+            serve(server_stream, |edit| {
+                let mut reply = viewport(edit.trace_id);
+                reply.text = "x".repeat(MAX_PAYLOAD);
+                Ok(reply)
+            })
+        });
+        let mut client = Client::connect(client_stream, schema::Role::Ui)?;
+        assert!(matches!(
+            client.edit(&edit_request(1)),
+            Err(ProtocolError::Lifecycle("core failure"))
+        ));
+        client.heartbeat(1)?;
+        drop(client);
+        server.join().map_err(|_| "server thread panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_waiter_does_not_starve_a_smaller_one() -> Result<(), ProtocolError> {
+        let queue = std::sync::Arc::new(BoundedQueue::default());
+        queue.push(Frame::new(1, PUSH, vec![0; 1024])?)?;
+        queue.push(Frame::new(3, PUSH, vec![0; MAX_PAYLOAD])?)?;
+        queue.push(Frame::new(
+            5,
+            PUSH,
+            vec![0; MAX_PAYLOAD - 1024 - 3 * HEADER_LEN],
+        )?)?;
+        let spawn_push = |stream, length| {
+            let queue = std::sync::Arc::clone(&queue);
+            let handle = std::thread::spawn(move || {
+                queue.push_before(
+                    Frame::new(stream, PUSH, vec![0; length])?,
+                    Instant::now() + Duration::from_secs(2),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            handle
+        };
+        let large = spawn_push(7, MAX_PAYLOAD);
+        let small = spawn_push(9, 512);
+        assert!(queue.pop().is_some());
+        let started = Instant::now();
+        small
+            .join()
+            .map_err(|_| ProtocolError::Lifecycle("queue thread panicked"))??;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(large.join(), Ok(Err(ProtocolError::QueueFull))));
         Ok(())
     }
 
