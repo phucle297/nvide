@@ -1,14 +1,19 @@
 //! The P1.1 modal action and key matrix over one document.
 
-use crate::document::Document;
+use crate::{
+    config::Options,
+    document::{Document, DocumentError},
+};
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
 use nvide_ipc::schema::{Span, Style};
-use std::{ops::Range, path::PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 pub use nvide_ipc::schema::Mode;
 
 const MAX_COUNT: usize = 99_999;
-const TAB_WIDTH: usize = 4;
 /// Bounds a counted put, which could otherwise exhaust memory in one key press.
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -41,7 +46,15 @@ pub enum Effect {
     CloseAll {
         force: bool,
     },
+    Save {
+        /// `None` saves to the document's own path.
+        path: Option<PathBuf>,
+        force: bool,
+        then_close: bool,
+    },
     SaveAll,
+    /// Load the configuration again.
+    ReloadConfig,
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -120,6 +133,7 @@ enum Group {
 }
 
 pub struct Editor {
+    pub options: Options,
     document: Document,
     /// The first cursor is the primary one. Never empty after `new`.
     cursors: Vec<Cursor>,
@@ -143,6 +157,7 @@ impl Default for Editor {
 impl Editor {
     pub fn new(document: Document) -> Self {
         Self {
+            options: Options::default(),
             document,
             cursors: vec![Cursor::default()],
             mode: Mode::Normal,
@@ -189,11 +204,17 @@ impl Editor {
     pub fn same_place(&self) -> Self {
         Self {
             cursors: vec![self.cursors[0]],
+            options: self.options,
             search: self.search.clone(),
             top: self.top,
             left: self.left,
             ..Self::default()
         }
+    }
+
+    /// Whether the next key belongs to a command that has begun, so it cannot start a mapping.
+    pub fn is_mid_command(&self) -> bool {
+        self.pending.operator.is_some() || self.pending.g
     }
 
     /// The primary cursor's line and column in the document, from 1.
@@ -248,6 +269,11 @@ impl Editor {
         styles: impl FnOnce(Range<usize>) -> Vec<(Range<usize>, Style)>,
     ) -> Visible {
         let (rows, columns) = (rows.max(1), columns.max(1));
+        let digits = (self.last_line() + 1).to_string().len();
+        // Line numbers give way when they would leave no room for text.
+        let numbered = self.options.number && digits + 1 < columns;
+        let gutter = if numbered { digits + 1 } else { 0 };
+        let columns = columns - gutter;
         let head = self.cursors[0].head;
         let line = self.line_of(head);
         let column = self.display_column(line, head);
@@ -258,14 +284,20 @@ impl Editor {
         let lines = (self.top..last)
             .map(|line| {
                 let text = self.slice(self.line_start(line)..self.line_end(line));
-                displayed(&text)
-                    .skip(self.left)
-                    .take(columns)
-                    .collect::<String>()
+                let number = match numbered {
+                    true if line <= self.last_line() => format!("{:digits$} ", line + 1),
+                    true => " ".repeat(gutter),
+                    false => String::new(),
+                };
+                let text = displayed(&text, self.options.tabstop);
+                number
+                    .chars()
+                    .chain(text.skip(self.left).take(columns))
+                    .collect()
             })
             .collect();
         let width = |at: usize| self.display_width(at);
-        let cursors = self
+        let mut cursors: Vec<Span> = self
             .cursors
             .iter()
             .filter_map(|cursor| {
@@ -294,7 +326,7 @@ impl Editor {
         let buffer = self.document.buffer();
         let byte = |at| buffer.char_to_byte(at).unwrap_or(0);
         let shown = byte(self.line_start(self.top))..byte(self.line_start(last));
-        let mut colored = Vec::new();
+        let mut colored: Vec<(Span, Style)> = Vec::new();
         for (bytes, style) in styles(shown) {
             let (Ok(start), Ok(end)) = (
                 buffer.byte_to_char(bytes.start),
@@ -312,6 +344,22 @@ impl Editor {
                     colored.extend(span.map(|span| (span, style)));
                 }
             }
+        }
+        if numbered {
+            let spans = cursors.iter_mut().chain(&mut selections);
+            for span in spans.chain(colored.iter_mut().map(|(span, _)| span)) {
+                span.start += gutter as u16;
+                span.end += gutter as u16;
+            }
+            colored.extend((0..last - self.top).map(|row| {
+                let number = Span {
+                    row: row as u16,
+                    start: 0,
+                    end: gutter as u16,
+                };
+                (number, Style::Comment)
+            }));
+            colored.sort_by_key(|(span, _)| (span.row, span.start));
         }
         Visible {
             lines,
@@ -335,14 +383,15 @@ impl Editor {
 
     fn display_column(&self, line: usize, at: usize) -> usize {
         let start = self.line_start(line);
-        displayed(&self.slice(start..at.max(start))).count()
+        displayed(&self.slice(start..at.max(start)), self.options.tabstop).count()
     }
 
     fn display_width(&self, at: usize) -> usize {
         if self.char_at(at) != Some('\t') {
             return 1;
         }
-        TAB_WIDTH - self.display_column(self.line_of(at), at) % TAB_WIDTH
+        let width = self.options.tabstop;
+        width - self.display_column(self.line_of(at), at) % width
     }
 
     // Geometry
@@ -1168,8 +1217,11 @@ impl Editor {
                 self.insert_text(|_, _| line_break.to_owned());
             }
             Key::Tab => self.insert_text(|editor, at| {
-                let column = at - editor.line_start(editor.line_of(at));
-                " ".repeat(TAB_WIDTH - column % TAB_WIDTH)
+                if !editor.options.expandtab {
+                    return "\t".to_owned();
+                }
+                let width = editor.options.tabstop;
+                " ".repeat(width - editor.display_column(editor.line_of(at), at) % width)
             }),
             Key::Backspace => self.change_each(|editor, _, cursor| {
                 let at = cursor.head;
@@ -1353,7 +1405,8 @@ impl Editor {
         Effect::None
     }
 
-    fn run_command(&mut self, line: &str) -> Effect {
+    /// Runs a P1.1 command line, written without its `:`.
+    pub fn run_command(&mut self, line: &str) -> Effect {
         let (name, argument) = match line.split_once(char::is_whitespace) {
             Some((name, argument)) => (name, argument.trim()),
             None => (line, ""),
@@ -1361,12 +1414,18 @@ impl Editor {
         match (name, argument) {
             ("", _) => {}
             ("w" | "w!", _) => {
-                self.save(argument, name.ends_with('!'));
+                return Effect::Save {
+                    path: (!argument.is_empty()).then(|| PathBuf::from(argument)),
+                    force: name.ends_with('!'),
+                    then_close: false,
+                };
             }
             ("wq", "") => {
-                if self.save("", false) {
-                    return Effect::Close { force: false };
-                }
+                return Effect::Save {
+                    path: None,
+                    force: false,
+                    then_close: true,
+                };
             }
             ("q" | "q!", "") => {
                 return Effect::Close {
@@ -1379,6 +1438,7 @@ impl Editor {
                 };
             }
             ("wa", "") => return Effect::SaveAll,
+            ("reload", "") => return Effect::ReloadConfig,
             ("sp" | "vs", path) => {
                 return Effect::Split {
                     vertical: name == "vs",
@@ -1401,22 +1461,10 @@ impl Editor {
         Effect::None
     }
 
-    fn save(&mut self, path: &str, force: bool) -> bool {
-        let result = if path.is_empty() {
-            self.document.save(force)
-        } else {
-            self.document.save_as(path.as_ref(), force)
-        };
-        match result {
-            Ok(()) => {
-                let name = self.document.path().map(|path| path.display().to_string());
-                self.message = format!("saved {}", name.unwrap_or_default());
-                true
-            }
-            Err(error) => {
-                self.message = format!("not saved: {error}");
-                false
-            }
+    pub fn save(&mut self, path: Option<&Path>, force: bool) -> Result<(), DocumentError> {
+        match path {
+            Some(path) => self.document.save_as(path, force),
+            None => self.document.save(force),
         }
     }
 
@@ -1456,11 +1504,11 @@ enum Class {
 }
 
 /// The characters shown for a line: tabs become spaces and control characters stay visible.
-pub(crate) fn displayed(text: &str) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn displayed(text: &str, tab_width: usize) -> impl Iterator<Item = char> + '_ {
     let mut column = 0;
     text.chars().flat_map(move |c| {
         let (c, count) = match c {
-            '\t' => (' ', TAB_WIDTH - column % TAB_WIDTH),
+            '\t' => (' ', tab_width - column % tab_width),
             c if c.is_control() => ('\u{fffd}', 1),
             c => (c, 1),
         };
@@ -1808,6 +1856,26 @@ mod tests {
             ],
             "styles cross tabs and line breaks and stop at the edge"
         );
+        // Line numbers move everything right, and options set the tab width.
+        editor.options.number = true;
+        editor.options.tabstop = 8;
+        let view = editor.view(3, 12, |_| vec![(1..3, Style::Type)]);
+        assert_eq!(view.lines, ["1 aβ      cd", "2 ef"]);
+        assert_eq!(view.cursors, [span(0, 2, 3)]);
+        assert_eq!(
+            view.styles,
+            [
+                (span(0, 0, 2), Style::Comment),
+                (span(0, 3, 4), Style::Type),
+                (span(1, 0, 2), Style::Comment)
+            ]
+        );
+        editor.options.expandtab = false;
+        editor.handle(Key::Char('i'), &mut Register::default());
+        editor.handle(Key::Tab, &mut Register::default());
+        assert!(editor.document().buffer().text().starts_with("\ta"));
+        let narrow = editor.view(3, 2, |_| Vec::new());
+        assert_eq!(narrow.lines[0], " a", "no room for line numbers");
         // Nothing to show still yields a cursor cell and never panics.
         let view = Editor::default().view(0, 0, |_| Vec::new());
         assert_eq!((view.lines.len(), view.cursors), (1, vec![span(0, 0, 1)]));
@@ -1824,7 +1892,13 @@ mod tests {
             path: Some("b".into()),
         };
         assert_eq!(run("a", ":vs b<CR>").1, split);
-        assert_eq!(run("a", ":wq<CR>").1, Effect::None, "there is no path");
+        let save = |path: Option<&str>, force, then_close| Effect::Save {
+            path: path.map(PathBuf::from),
+            force,
+            then_close,
+        };
+        assert_eq!(run("a", ":wq<CR>").1, save(None, false, true));
+        assert_eq!(run("a", ":w! b<CR>").1, save(Some("b"), true, false));
         assert_eq!(run("a", ":e a b<CR>").1, Effect::Open("a b".into()));
         assert_eq!(run("a", ":e!<CR>").1, Effect::Reload);
         for (input, message) in [
@@ -1832,7 +1906,6 @@ mod tests {
             ("d~", "Unsupported: d~"),
             ("2gx", "Unsupported: 2gx"),
             (":nope<CR>", "Unsupported: :nope"),
-            (":w<CR>", "not saved: no file name; use :w path"),
         ] {
             assert_eq!(run("a", input).0.message(), message);
         }

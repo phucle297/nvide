@@ -1,7 +1,7 @@
 use nvide_buffer::{Buffer, CursorSnapshot, RopeBuffer};
-use nvide_core::workspace::Workspace;
+use nvide_core::{config::Config, workspace::Workspace};
 use nvide_ipc::{schema, Request, Response};
-use std::{env, error::Error};
+use std::{env, error::Error, path::PathBuf};
 
 /// Every Phase 0 viewport carries the whole buffer in one NRPC payload; 1 KiB covers the message envelope.
 const MAX_BUFFER_BYTES: usize = nvide_ipc::MAX_PAYLOAD - 1024;
@@ -17,7 +17,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let endpoint = endpoint_from_args().ok_or("missing --endpoint or NVIDE_NRPC_ENDPOINT")?;
     let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
     let mut core = CoreState::default();
-    let mut workspace = Workspace::default();
+    let mut workspace = Workspace::new(Config::load(config_directory()));
     nvide_ipc::serve(stream, move |request| {
         Ok(match request {
             Request::Edit(request) => Response::Viewport(core.apply(request)?),
@@ -27,6 +27,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
     })?;
     Ok(())
+}
+
+/// Only the user's own directory. A workspace cannot supply configuration (ADR-0024).
+fn config_directory() -> Option<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = if cfg!(windows) {
+        absolute("APPDATA")
+    } else {
+        absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))
+    };
+    Some(base?.join("nvide"))
 }
 
 fn endpoint_from_args() -> Option<String> {

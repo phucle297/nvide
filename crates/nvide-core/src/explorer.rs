@@ -170,7 +170,7 @@ impl Explorer {
                     (false, _) => "  ",
                 };
                 let indent = "  ".repeat(entry.depth);
-                crate::editor::displayed(&format!("{indent}{mark}{}", entry.name))
+                crate::editor::displayed(&format!("{indent}{mark}{}", entry.name), 4)
                     .take(columns)
                     .collect()
             })

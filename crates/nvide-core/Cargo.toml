@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+mlua.workspace = true
 nvide-buffer = { path = "../nvide-buffer" }
 nvide-ipc = { path = "../nvide-ipc" }
 nvide-syntax = { path = "../nvide-syntax" }

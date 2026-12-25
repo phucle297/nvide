@@ -20,9 +20,31 @@ Phase 1 runs configuration in one Lua 5.4 state inside `nvide-core`. It is confi
 - The state has only the base, `string`, `table`, `math`, and `utf8` libraries. `io`, `os`, `package`, `debug`, `load`, and `dofile` are absent, and precompiled chunks are rejected.
 - Each load and each callback has an instruction limit and a memory limit. Exceeding one is an ordinary reported error.
 - Only the user configuration directory is read. A workspace cannot supply configuration, so opening an untrusted directory runs no code.
-- `nvide.opt` sets typed options, `nvide.keymap.set` maps keys to P1.1 actions or a function, and `nvide.autocmd` registers P1.2 handlers. There is no `vim` table.
+- `nvide.opt` sets typed options, `nvide.keymap.set` maps keys to P1.1 actions or a function, `nvide.autocmd` registers P1.2 handlers, and `nvide.cmd` runs a P1.1 command line. There is no `vim` table.
+- `nvide.cmd` and `print` take effect after the running file or callback returns. `print` writes to the status line.
 - Load order is core defaults, `init.lua`, `config/options.lua`, `config/keymaps.lua`, `config/autocmds.lua`, then `after/*.lua` in name order. Plugin steps are absent until Phase 3.
-- One failing file is reported and the rest still load. The editor always starts.
+- One failing file is reported and the rest still load. `:reload` loads everything again.
+- The directory is `$XDG_CONFIG_HOME/nvide` or `~/.config/nvide`, and `%APPDATA%\nvide` on Windows. Without it there is no Lua state.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `tabstop` | 1 to 16 | 4 | columns between tab stops |
+| `expandtab` | boolean | `true` | `Tab` inserts spaces |
+| `number` | boolean | `false` | show line numbers |
+| `leader` | one character | space | what `<leader>` means in later mappings |
+
+An unknown name or a wrong type is an error on the line that set it. The other options in the Architecture example wait for the features they control.
+
+`nvide.keymap.set(mode, keys, to, { desc = "…" })` takes mode `n`, `i`, or `v`. `to` is a function or keys, which are not mapped again. No timer decides between mappings, so one mapping cannot start another. Mappings do not apply in the explorer, on the command line, or to a key an operator, `g`, or `Ctrl-W` waits for.
+
+```lua
+nvide.opt.number = true
+nvide.keymap.set("n", "<leader>w", ":w<CR>", { desc = "Save" })
+nvide.keymap.set("n", "<leader>v", function() nvide.cmd("vs") end)
+nvide.autocmd("BufWritePre", function(event)
+  nvide.cmd("%s/\t/    /g")
+end, { pattern = "*.rs" })
+```
 
 No Lua or settings surface is declared stable, so ADR-0015 windows do not apply yet.
 
@@ -35,7 +57,7 @@ No Lua or settings surface is declared stable, so ADR-0015 windows do not apply 
 
 Pros: small, starts without another process, and no ambient authority.
 
-Cons: a defect in the Lua library could take down the core, and configuration may change before 1.0.
+Cons: a defect in the Lua library could take down the core, and configuration may change before 1.0. The instruction limit does not interrupt one long call inside the Lua library, such as `string.find` with a pathological pattern.
 
 ## Consequences
 

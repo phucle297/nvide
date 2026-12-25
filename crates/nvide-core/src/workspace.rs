@@ -1,6 +1,7 @@
 //! The open documents, the windows showing them, and the answers to NRPC 1.1 requests.
 
 use crate::{
+    config::{Action, Config, Event, Lookup, Output, Raised},
     document::Document,
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
@@ -24,6 +25,9 @@ const MAX_ROWS: u16 = 1_000;
 const MAX_COLUMNS: u16 = 2_000;
 /// How long one answer may wait for highlighting before it goes out without colors.
 const HIGHLIGHT_PATIENCE: Duration = Duration::from_millis(8);
+/// How far one request can go through events that raise more events (P1.2).
+const MAX_EVENT_DEPTH: usize = 8;
+const MAX_EVENTS: usize = 64;
 const EXPLORER_COLUMNS: usize = 30;
 /// The smallest window a split may leave, including its header.
 const MIN_ROWS: usize = 3;
@@ -60,6 +64,11 @@ pub struct Workspace {
     /// `Ctrl-W` was pressed and its direction has not arrived.
     choosing_window: bool,
     register: Register,
+    config: Config,
+    /// Keys that began a mapping.
+    held: Vec<Key>,
+    event_depth: usize,
+    events: usize,
     highlighter: Highlighter,
     styler: Styler,
     message: String,
@@ -79,6 +88,10 @@ impl Default for Workspace {
             in_explorer: false,
             choosing_window: false,
             register: Register::default(),
+            config: Config::default(),
+            held: Vec::new(),
+            event_depth: 0,
+            events: 0,
             highlighter: Highlighter::default(),
             styler: Styler::default(),
             message: String::new(),
@@ -92,8 +105,14 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    pub fn new(config: Config) -> Self {
+        let mut workspace = Self::default();
+        workspace.use_config(config);
+        workspace
+    }
+
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
-        self.resize(request.size);
+        self.begin(request.size);
         for key in keys(request) {
             self.message.clear();
             self.press(key);
@@ -102,7 +121,7 @@ impl Workspace {
     }
 
     pub fn view(&mut self, request: &ViewRequest) -> EditorView {
-        self.resize(request.size);
+        self.begin(request.size);
         if request.close {
             self.close_all(false);
         }
@@ -110,7 +129,7 @@ impl Workspace {
     }
 
     pub fn open(&mut self, request: &OpenRequest) -> EditorView {
-        self.resize(request.size);
+        self.begin(request.size);
         let path = Path::new(&request.path);
         if path.is_dir() {
             self.show_explorer(path);
@@ -122,20 +141,67 @@ impl Workspace {
 
     // Input
 
+    /// Applies mappings. Keys that began one are used as typed when it does not complete.
     fn press(&mut self, key: Key) {
+        let editor = &self.tab().editor;
+        let mode = editor.mode();
+        if self.choosing_window || self.in_explorer || editor.is_mid_command() {
+            return self.press_unmapped(key);
+        }
+        self.held.push(key);
+        match self.config.lookup(mode, &self.held) {
+            Lookup::Partial => {}
+            Lookup::Found(Action::Keys(keys)) => {
+                self.held.clear();
+                for key in keys {
+                    self.press_unmapped(key);
+                }
+            }
+            Lookup::Found(Action::Call(function)) => {
+                self.held.clear();
+                self.config.call(&function);
+                self.apply_outputs();
+            }
+            Lookup::None => {
+                let keys = std::mem::take(&mut self.held);
+                self.press_unmapped(keys[0]);
+                for &key in &keys[1..] {
+                    self.press(key);
+                }
+            }
+        }
+    }
+
+    fn press_unmapped(&mut self, key: Key) {
         if std::mem::take(&mut self.choosing_window) {
             self.choose_window(key);
             return;
         }
-        let normal = self.in_explorer || self.tab().editor.mode() == Mode::Normal;
+        let mode = self.tab().editor.mode();
+        let normal = self.in_explorer || mode == Mode::Normal;
         match key {
             Key::Ctrl('w') if normal => self.choosing_window = true,
             Key::Ctrl('e') if normal => self.toggle_explorer(),
             _ if self.in_explorer => self.explorer_key(key),
             _ => {
                 let effect = self.edit(|editor, register| editor.handle(key, register));
-                self.run(effect);
+                self.finish(mode, effect);
             }
+        }
+    }
+
+    /// Does what an editor asked for and reports a mode change.
+    fn finish(&mut self, before: Mode, effect: Effect) {
+        self.run(effect);
+        let tab = self.tab();
+        let (after, buffer) = (tab.editor.mode(), Some(tab.document));
+        if before != after {
+            self.raise(Raised {
+                event: Event::ModeChanged,
+                buffer,
+                path: None,
+                modes: Some((before, after)),
+            });
         }
     }
 
@@ -148,7 +214,27 @@ impl Workspace {
             Effect::Reload => self.reload(),
             Effect::Close { force } => self.close_tab(force),
             Effect::CloseAll { force } => self.close_all(force),
+            Effect::Save {
+                path,
+                force,
+                then_close,
+            } => match self.save(path.as_deref(), force) {
+                Ok(()) if then_close => self.close_tab(false),
+                Ok(()) => {
+                    let id = self.tab().document;
+                    let path = self.documents.get(&id).and_then(Document::path);
+                    let path = path.map(|path| path.display().to_string());
+                    let message = format!("saved {}", path.unwrap_or_default());
+                    self.edit(|editor, _| editor.set_message(message));
+                }
+                Err(problem) => self.report(&format!("not saved: {problem}")),
+            },
             Effect::SaveAll => self.save_all(),
+            Effect::ReloadConfig => {
+                if self.may_continue() {
+                    self.use_config(self.config.reload());
+                }
+            }
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
                 let window = self.window_mut();
@@ -184,6 +270,79 @@ impl Workspace {
         } else if direction == Direction::Left && self.explorer.is_some() {
             self.in_explorer = true;
         }
+    }
+
+    // Configuration
+
+    fn use_config(&mut self, config: Config) {
+        self.config = config;
+        self.held.clear();
+        self.apply_outputs();
+        self.raise(Raised {
+            event: Event::ConfigLoaded,
+            buffer: None,
+            path: None,
+            modes: None,
+        });
+    }
+
+    /// Adds to the message, so one problem does not hide another.
+    fn report(&mut self, message: &str) {
+        if !self.message.is_empty() {
+            self.message.push_str("; ");
+        }
+        self.message.push_str(message);
+    }
+
+    /// Counts work that configuration started, and reports once when there is too much.
+    fn may_continue(&mut self) -> bool {
+        self.events += 1;
+        let allowed = self.event_depth < MAX_EVENT_DEPTH && self.events <= MAX_EVENTS;
+        if !allowed && self.events <= MAX_EVENTS {
+            self.events = MAX_EVENTS;
+            self.report("autocmds raise each other without end; the rest are dropped");
+        }
+        allowed
+    }
+
+    /// Runs the handlers of an event, then what they asked for. Returns why a save must stop.
+    fn raise(&mut self, raised: Raised) -> Option<String> {
+        if !self.config.handles(raised.event) || !self.may_continue() {
+            return None;
+        }
+        let canceled = self.config.raise(&raised);
+        self.apply_outputs();
+        canceled
+    }
+
+    fn apply_outputs(&mut self) {
+        self.event_depth += 1;
+        for output in self.config.take_outputs() {
+            match output {
+                Output::Message(message) => self.report(&message),
+                Output::Command(line) => {
+                    let before = self.tab().editor.mode();
+                    let effect = self.edit(|editor, _| editor.run_command(&line));
+                    self.finish(before, effect);
+                }
+            }
+        }
+        self.event_depth -= 1;
+    }
+
+    fn raise_for(&mut self, event: Event, id: DocumentId, path: Option<PathBuf>) -> Option<String> {
+        self.raise(Raised {
+            event,
+            buffer: Some(id),
+            path,
+            modes: None,
+        })
+    }
+
+    fn raise_open(&mut self, id: DocumentId) {
+        let path = self.documents.get(&id).and_then(Document::path);
+        let path = path.map(Path::to_owned);
+        self.raise_for(Event::BufOpen, id, path);
     }
 
     // Documents and windows
@@ -237,37 +396,39 @@ impl Workspace {
     }
 
     fn edit_window<T>(&mut self, id: WindowId, act: impl FnOnce(&mut Editor) -> T) -> T {
+        let options = self.config.options();
         let window = self.windows.entry(id).or_default();
         let tab = &mut window.tabs[window.active];
         let document = self.documents.entry(tab.document).or_default();
+        tab.editor.options = options;
         tab.editor.with_document(document, act)
     }
 
-    /// Finds or reads a file. Failures become the message.
-    fn load(&mut self, path: &Path) -> Option<DocumentId> {
+    /// Finds or reads a file, and tells whether it was read. Failures become the message.
+    fn load(&mut self, path: &Path) -> Option<(DocumentId, bool)> {
         let absolute = std::path::absolute(path).ok();
         let open = self
             .documents
             .iter()
             .find(|(_, document)| absolute.is_some() && document.path() == absolute.as_deref());
         if let Some((&id, _)) = open {
-            return Some(id);
+            return Some((id, false));
         }
         match Document::open(path) {
             Ok(document) => {
                 let id = self.new_id();
                 self.documents.insert(id, document);
-                Some(id)
+                Some((id, true))
             }
             Err(error) => {
-                self.message = error.to_string();
+                self.report(&error.to_string());
                 None
             }
         }
     }
 
     fn open_path(&mut self, path: &Path) -> bool {
-        let Some(document) = self.load(path) else {
+        let Some((document, is_new)) = self.load(path) else {
             return false;
         };
         self.in_explorer = false;
@@ -291,6 +452,9 @@ impl Workspace {
             window.tabs.insert(active + 1, tab);
             window.active += 1;
         }
+        if is_new {
+            self.raise_open(document);
+        }
         true
     }
 
@@ -310,8 +474,10 @@ impl Workspace {
 
     fn drop_unused(&mut self, document: DocumentId) {
         if self.uses(document) == 0 {
-            self.documents.remove(&document);
+            let closed = self.documents.remove(&document);
             self.highlighter.forget(document);
+            let path = closed.and_then(|closed| closed.path().map(Path::to_owned));
+            self.raise_for(Event::BufClose, document, path);
         }
     }
 
@@ -334,6 +500,7 @@ impl Workspace {
                     }
                 }
                 self.drop_unused(id);
+                self.raise_open(new);
             }
             Err(error) => self.message = error.to_string(),
         }
@@ -352,12 +519,12 @@ impl Workspace {
             self.message = "no room for another window".to_owned();
             return;
         }
-        let document = match path {
+        let (document, is_new) = match path {
             Some(path) => match self.load(path) {
-                Some(document) => document,
+                Some(loaded) => loaded,
                 None => return,
             },
-            None => self.tab().document,
+            None => (self.tab().document, false),
         };
         let editor = if document == self.tab().document {
             self.tab().editor.same_place()
@@ -374,6 +541,9 @@ impl Workspace {
         );
         self.layout.split(self.focused, window, vertical);
         self.focused = window;
+        if is_new {
+            self.raise_open(document);
+        }
     }
 
     fn close_tab(&mut self, force: bool) {
@@ -422,24 +592,80 @@ impl Workspace {
                     title(document)
                 );
             }
-            _ => self.exit = true,
+            _ => {
+                self.exit = true;
+                let open: Vec<_> = self
+                    .documents
+                    .iter()
+                    .map(|(id, document)| (*id, document.path().map(Path::to_owned)))
+                    .collect();
+                for (id, path) in open {
+                    self.raise_for(Event::BufClose, id, path);
+                }
+            }
         }
     }
 
-    fn save_all(&mut self) {
-        let mut saved = 0;
-        let mut failures = Vec::new();
-        for document in self.documents.values_mut().filter(|d| d.is_dirty()) {
-            match document.save(false) {
-                Ok(()) => saved += 1,
-                Err(error) => failures.push(format!("{}: {error}", title(document))),
+    /// Saves the focused document with its events.
+    fn save(&mut self, path: Option<&Path>, force: bool) -> Result<(), String> {
+        let id = self.tab().document;
+        let own = self.documents.get(&id).and_then(Document::path);
+        let target = path.or(own).map(Path::to_owned);
+        if target.is_some() {
+            let canceled = self.raise_for(Event::BufWritePre, id, target.clone());
+            if let Some(reason) = canceled {
+                return Err(reason);
+            }
+            if self.tab().document != id {
+                return Err("a BufWritePre handler left the file".to_owned());
             }
         }
-        self.message = if failures.is_empty() {
-            format!("saved {saved} files")
+        self.edit(|editor, _| editor.save(path, force))
+            .map_err(|error| error.to_string())?;
+        self.raise_for(Event::BufWritePost, id, target);
+        Ok(())
+    }
+
+    fn save_all(&mut self) {
+        let (mut saved, mut failures) = (0, Vec::new());
+        let (focused, in_explorer) = (self.focused, self.in_explorer);
+        let dirty: Vec<DocumentId> = self
+            .documents
+            .iter()
+            .filter(|(_, document)| document.is_dirty())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dirty {
+            // Handlers act on the focused file, so show each one while it is saved.
+            let shown = self.windows.iter().find_map(|(window, content)| {
+                let tab = content.tabs.iter().position(|tab| tab.document == id)?;
+                Some((*window, tab, content.active))
+            });
+            let Some((window, tab, active)) = shown else {
+                continue;
+            };
+            self.focused = window;
+            self.window_mut().active = tab;
+            match self.save(None, false) {
+                Ok(()) => saved += 1,
+                Err(problem) => {
+                    let name = self.documents.get(&id).map(title).unwrap_or_default();
+                    failures.push(format!("{name}: {problem}"));
+                }
+            }
+            if let Some(content) = self.windows.get_mut(&window) {
+                content.active = active.min(content.tabs.len() - 1);
+            }
+        }
+        if self.windows.contains_key(&focused) {
+            self.focused = focused;
+        }
+        self.in_explorer = in_explorer;
+        if failures.is_empty() {
+            self.report(&format!("saved {saved} files"));
         } else {
-            format!("not saved: {}", failures.join("; "))
-        };
+            self.report(&format!("not saved: {}", failures.join("; ")));
+        }
     }
 
     // Explorer
@@ -482,7 +708,8 @@ impl Workspace {
 
     // Presentation
 
-    fn resize(&mut self, size: ViewSize) {
+    fn begin(&mut self, size: ViewSize) {
+        self.events = 0;
         self.area = Rect {
             row: 0,
             column: 0,
@@ -537,11 +764,13 @@ impl Workspace {
     }
 
     fn view_window(&mut self, id: WindowId, rect: Rect) -> Visible {
+        let options = self.config.options();
         let window = self.windows.entry(id).or_default();
         let tab = &mut window.tabs[window.active];
         let document = self.documents.entry(tab.document).or_default();
         let syntax = self.highlighter.wait(tab.document, Duration::ZERO);
         let styler = &mut self.styler;
+        tab.editor.options = options;
         tab.editor.with_document(document, |editor| {
             editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
                 Some(syntax) => styler
@@ -834,11 +1063,103 @@ mod tests {
     }
 
     #[test]
+    fn configuration_maps_keys_and_reacts_to_events() -> TestResult {
+        let directory = directory("workspace-config")?;
+        std::fs::write(
+            directory.join("init.lua"),
+            "nvide.opt.tabstop = 2
+             nvide.keymap.set('n', '<leader>s', ':w<CR>')
+             nvide.keymap.set('i', 'jk', '<Esc>')
+             nvide.keymap.set('n', 'Q', function() nvide.cmd('vs') end)
+             nvide.autocmd('BufOpen', function(e) nvide.cmd('s/one/two/') end, { pattern = 'a.*' })
+             nvide.autocmd('BufWritePre', function(e) nvide.cmd('%s/x/y/g') end)
+             nvide.autocmd('BufWritePre', function(e) return false, 'locked' end, { pattern = 'b' })
+             nvide.autocmd('BufWritePost', function(e) print('wrote') end)
+             nvide.autocmd('ModeChanged', function(e)
+               if e.to == 'visual' then print(e.from, e.to) end
+             end)",
+        )?;
+        let path = directory.join("a.txt");
+        std::fs::write(&path, "one\n")?;
+        let mut workspace = Workspace::new(Config::load(Some(directory.clone())));
+        // The handler's command runs in the opened file.
+        let view = command(&mut workspace, &format!(":e {}", path.display()));
+        assert_eq!((view.panes[0].lines[0].as_str(), view.dirty), ("two", true));
+
+        press(&mut workspace, KeyCode::Text, "ix");
+        press(&mut workspace, KeyCode::Tab, "");
+        let view = press(&mut workspace, KeyCode::Text, "j");
+        assert_eq!(
+            view.panes[0].lines[0], "x two",
+            "the key waits for a mapping"
+        );
+        let view = press(&mut workspace, KeyCode::Text, "ajk");
+        assert_eq!(
+            (view.panes[0].lines[0].as_str(), view.mode),
+            ("x jatwo", Mode::Normal)
+        );
+
+        let view = press(&mut workspace, KeyCode::Text, " s");
+        assert_eq!((view.message.as_str(), view.dirty), ("wrote", false));
+        assert_eq!(std::fs::read_to_string(&path)?, "y jatwo\n");
+        assert_eq!(
+            press(&mut workspace, KeyCode::Text, "v").message,
+            "normal visual"
+        );
+        press(&mut workspace, KeyCode::Escape, "");
+        // A mapping does not take the key an operator waits for.
+        assert_eq!(press(&mut workspace, KeyCode::Text, "dQ").panes.len(), 1);
+        assert_eq!(press(&mut workspace, KeyCode::Text, "Q").panes.len(), 2);
+
+        command(
+            &mut workspace,
+            &format!(":e {}", directory.join("b").display()),
+        );
+        press(&mut workspace, KeyCode::Text, "ixjk");
+        for line in [":w", ":wa"] {
+            let view = command(&mut workspace, line);
+            assert!(
+                view.dirty && view.message.ends_with("locked"),
+                "{}",
+                view.message
+            );
+        }
+        assert!(!directory.join("b").exists());
+
+        std::fs::write(directory.join("init.lua"), "nvide.opt.number = true")?;
+        let view = command(&mut workspace, ":reload");
+        assert_eq!(view.panes[1].lines, ["1 y"]);
+        assert!(!command(&mut workspace, ":w").dirty);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn handlers_that_raise_each_other_stop() -> TestResult {
+        let directory = directory("workspace-loop")?;
+        std::fs::write(
+            directory.join("init.lua"),
+            "nvide.autocmd('BufWritePost', function() nvide.cmd('w') nvide.cmd('w') end)
+             nvide.autocmd('ConfigLoaded', function() nvide.cmd('reload') end)",
+        )?;
+        let mut workspace = Workspace::new(Config::load(Some(directory.clone())));
+        let path = directory.join("a");
+        let view = command(&mut workspace, &format!(":w {}", path.display()));
+        assert_eq!(view.message.matches("without end").count(), 1);
+        assert!(path.exists() && !view.exit);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_open_keeps_the_current_document() {
         let mut workspace = Workspace::default();
         let view = command(&mut workspace, ":e .");
         assert!(view.message.contains("not a regular file"));
         assert_eq!(view.title, "Untitled");
+        assert!(!view.exit);
+        let view = command(&mut workspace, ":wq");
+        assert_eq!(view.message, "not saved: no file name; use :w path");
         assert!(!view.exit);
         assert!(close_window(&mut workspace).exit);
     }

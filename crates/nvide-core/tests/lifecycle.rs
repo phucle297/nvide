@@ -2,6 +2,7 @@ use nvide_ipc::schema;
 use std::{
     error::Error,
     io::Write,
+    path::Path,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -82,6 +83,35 @@ fn a_file_is_opened_typed_into_and_saved_over_nrpc() -> Result<(), Box<dyn Error
 }
 
 #[test]
+fn the_user_configuration_is_loaded_and_its_errors_are_shown() -> Result<(), Box<dyn Error>> {
+    let home = std::env::temp_dir().join(format!("nvide-lifecycle-config-{}", std::process::id()));
+    std::fs::create_dir_all(home.join("nvide/config"))?;
+    std::fs::write(home.join("nvide/init.lua"), "nvide.opt.number = true\n")?;
+    std::fs::write(
+        home.join("nvide/config/options.lua"),
+        "nvide.opt.nope = 1\n",
+    )?;
+    let endpoint = test_endpoint("config")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let mut child = core_command(&endpoint, &home).spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+    let view = client.view(&schema::ViewRequest {
+        trace_id: 1,
+        size: schema::ViewSize {
+            rows: 5,
+            columns: 40,
+        },
+        close: false,
+    })?;
+    assert_eq!(view.panes[0].lines, ["1 "]);
+    assert_eq!(view.message, "config/options.lua:1: unknown option nope");
+    child.kill()?;
+    child.wait()?;
+    std::fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
 fn core_process_enforces_version_handshake() -> Result<(), Box<dyn Error>> {
     let endpoint = test_endpoint("compatible-version")?;
     let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
@@ -150,6 +180,17 @@ fn core_process_closes_on_malformed_oversized_and_truncated_frames() -> Result<(
     Ok(())
 }
 
+/// Uses `config` as the user's configuration home, so tests never read the real one.
+fn core_command(endpoint: &str, config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nvide-core"));
+    command
+        .arg("--endpoint")
+        .arg(endpoint)
+        .env("APPDATA", config)
+        .env("XDG_CONFIG_HOME", config);
+    command
+}
+
 fn spawn(
     listener: &nvide_ipc::LocalListener,
     endpoint: &str,
@@ -160,10 +201,7 @@ fn spawn(
     ),
     Box<dyn Error>,
 > {
-    let child = Command::new(env!("CARGO_BIN_EXE_nvide-core"))
-        .arg("--endpoint")
-        .arg(endpoint)
-        .spawn()?;
+    let child = core_command(endpoint, Path::new(env!("CARGO_TARGET_TMPDIR"))).spawn()?;
     let stream = listener.accept()?;
     let client = nvide_ipc::Client::connect(stream, schema::Role::Ui)?;
     Ok((child, client))
@@ -173,10 +211,7 @@ fn spawn_raw(
     listener: &nvide_ipc::LocalListener,
     endpoint: &str,
 ) -> Result<(std::process::Child, nvide_ipc::LocalStream), Box<dyn Error>> {
-    let child = Command::new(env!("CARGO_BIN_EXE_nvide-core"))
-        .arg("--endpoint")
-        .arg(endpoint)
-        .spawn()?;
+    let child = core_command(endpoint, Path::new(env!("CARGO_TARGET_TMPDIR"))).spawn()?;
     Ok((child, listener.accept()?))
 }
 
