@@ -8,7 +8,10 @@ mod local {
     use std::{
         fs,
         io::{self, Read, Write},
-        os::unix::net::{UnixListener, UnixStream},
+        os::unix::{
+            fs::FileTypeExt,
+            net::{UnixListener, UnixStream},
+        },
         path::{Path, PathBuf},
         time::{Duration, Instant},
     };
@@ -21,7 +24,13 @@ mod local {
     impl LocalListener {
         pub fn bind(endpoint: &str) -> io::Result<Self> {
             let path = Path::new(endpoint);
-            let inner = UnixListener::bind(path)?;
+            let inner = match UnixListener::bind(path) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && is_stale(path) => {
+                    fs::remove_file(path)?;
+                    UnixListener::bind(path)
+                }
+                result => result,
+            }?;
             inner.set_nonblocking(true)?;
             Ok(Self {
                 inner,
@@ -47,6 +56,13 @@ mod local {
                 }
             }
         }
+    }
+
+    /// A killed process leaves its socket file behind; a refused connection proves no listener owns it.
+    fn is_stale(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+            && UnixStream::connect(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
     }
 
     impl Drop for LocalListener {
@@ -309,10 +325,7 @@ mod local {
                     "local named-pipe write would block",
                 )),
                 Ok(written) => Ok(written),
-                Err(error) if is_pending(&error) => Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "local named-pipe write would block",
-                )),
+                // Unlike ReadFile, WriteFile reports ERROR_NO_DATA when the peer closed the pipe.
                 Err(error) => Err(error),
             }
         }
@@ -320,13 +333,6 @@ mod local {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
-    }
-
-    fn is_pending(error: &io::Error) -> bool {
-        matches!(
-            error.raw_os_error(),
-            Some(code) if code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_BUSY as i32
-        )
     }
 
     pub fn monotonic_ns() -> io::Result<u64> {
@@ -367,6 +373,67 @@ mod tests {
         right.read_exact(&mut bytes)?;
         assert_eq!(&bytes, b"nrpc");
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_replaces_only_a_stale_socket() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("nvp-{}.sock", std::process::id()));
+        let endpoint = path
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("test IPC path is not UTF-8"))?;
+        // Dropping a std listener keeps its file, as a killed process does.
+        drop(std::os::unix::net::UnixListener::bind(&path)?);
+        let live = LocalListener::bind(endpoint)?;
+        assert!(LocalListener::bind(endpoint).is_err());
+        assert!(path.exists());
+        drop(live);
+
+        std::fs::write(&path, b"not a socket")?;
+        assert!(LocalListener::bind(endpoint).is_err());
+        assert_eq!(std::fs::read(&path)?, b"not a socket");
+        std::fs::remove_file(&path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_write_reports_a_closed_peer() -> std::io::Result<()> {
+        let endpoint = format!("nvide-platform-closed-{}", std::process::id());
+        let listener = LocalListener::bind(&endpoint)?;
+        let server = std::thread::spawn(move || listener.accept());
+        let client = LocalStream::connect(&endpoint)?;
+        let mut server = server
+            .join()
+            .map_err(|_| std::io::Error::other("server thread panicked"))??;
+        drop(client);
+        let Err(error) = server.write_all(b"nrpc") else {
+            return Err(std::io::Error::other("write to a closed pipe succeeded"));
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_full_buffer_would_block() -> std::io::Result<()> {
+        let endpoint = format!("nvide-platform-full-{}", std::process::id());
+        let listener = LocalListener::bind(&endpoint)?;
+        let server = std::thread::spawn(move || listener.accept());
+        let _client = LocalStream::connect(&endpoint)?;
+        let mut server = server
+            .join()
+            .map_err(|_| std::io::Error::other("server thread panicked"))??;
+        let mut written = 0;
+        while written < 16 * 1024 * 1024 {
+            match server.write(&[0; 4096]) {
+                Ok(count) => written += count,
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                    return Ok(());
+                }
+            }
+        }
+        Err(std::io::Error::other("an unread pipe never filled"))
     }
 
     #[cfg(windows)]
