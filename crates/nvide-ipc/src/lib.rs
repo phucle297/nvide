@@ -1052,6 +1052,7 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn edit_only(request: Request) -> Result<schema::EditRequest, schema::RpcError> {
         match request {
             Request::Edit(edit) => Ok(edit),
