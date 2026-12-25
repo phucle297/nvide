@@ -14,7 +14,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, WindowEvent},
+    event::{ElementState, Ime, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{Window, WindowId},
@@ -82,6 +82,9 @@ struct App {
     /// A notice from the UI itself, shown before the core's own message.
     status: Option<String>,
     modifiers: ModifiersState,
+    /// Text an input method is still composing. The core does not know it yet.
+    preedit: String,
+    ime_allowed: bool,
     retry_redraw: bool,
     /// The Phase 0 benchmark's mirror of its buffer.
     text: String,
@@ -105,6 +108,8 @@ impl App {
             next_view: None,
             status: None,
             modifiers: ModifiersState::empty(),
+            preedit: String::new(),
+            ime_allowed: false,
             retry_redraw: false,
             text: String::new(),
             version: 0,
@@ -200,6 +205,59 @@ fn fill(row: usize, start: usize, end: usize, color: Color) -> Highlight {
         color,
         caret: false,
     }
+}
+
+/// Whether an input method may compose here. Telex would turn `dd` into `đ` and `:w` into `:ư`, so
+/// commands stay plain keys. Searches are text.
+fn composes(view: &EditorView) -> bool {
+    match view.mode {
+        Mode::Insert | Mode::Terminal => true,
+        Mode::Command => !view.command_line.starts_with(':'),
+        Mode::Normal | Mode::Visual | Mode::VisualLine => false,
+    }
+}
+
+/// Shows text that is still being composed where it will go.
+fn with_preedit(view: &EditorView, preedit: &str) -> EditorView {
+    let mut view = view.clone();
+    let length = u16::try_from(preedit.chars().count()).unwrap_or(u16::MAX);
+    if view.mode == Mode::Command {
+        view.command_line.push_str(preedit);
+        return view;
+    }
+    for pane in &mut view.panes {
+        let Some(&caret) = pane.cursors.first() else {
+            continue;
+        };
+        if let Some(line) = pane.lines.get_mut(usize::from(caret.row)) {
+            let start = usize::from(caret.start);
+            // A terminal line can end before the caret.
+            let before = line.chars().chain(std::iter::repeat(' ')).take(start);
+            let mut composed: String = before.collect();
+            composed.push_str(preedit);
+            composed.extend(line.chars().skip(start));
+            *line = composed;
+        }
+        let shift = |span: &mut schema::Span| {
+            if span.row == caret.row && span.start >= caret.start {
+                span.start = span.start.saturating_add(length);
+            }
+            if span.row == caret.row && span.end > caret.start {
+                span.end = span.end.saturating_add(length);
+            }
+        };
+        pane.cursors.iter_mut().for_each(shift);
+        pane.selections.iter_mut().for_each(shift);
+        pane.styles.iter_mut().for_each(|(span, _)| shift(span));
+        pane.colors
+            .iter_mut()
+            .for_each(|color| shift(&mut color.span));
+        pane.selections.push(schema::Span {
+            end: caret.start.saturating_add(length),
+            ..caret
+        });
+    }
+    view
 }
 
 /// Lays out the panes above a status line on the last row.
@@ -432,6 +490,7 @@ impl ApplicationHandler for App {
                     self.send_key(event_loop, code, text, ctrl);
                 }
             }
+            WindowEvent::Ime(event) if self.benchmark.is_none() => self.compose(event_loop, event),
             WindowEvent::RedrawRequested if self.is_minimized() => {}
             WindowEvent::RedrawRequested => {
                 let capture_deadline = self
@@ -552,7 +611,14 @@ impl App {
         // A benchmark draws its own text.
         if self.benchmark.is_none() {
             if let Some(renderer) = self.renderer.as_mut() {
-                let scene = scene(self.view.as_ref(), self.status.as_deref(), renderer.grid());
+                let composed = match &self.view {
+                    Some(view) if !self.preedit.is_empty() => {
+                        Some(with_preedit(view, &self.preedit))
+                    }
+                    _ => None,
+                };
+                let view = composed.as_ref().or(self.view.as_ref());
+                let scene = scene(view, self.status.as_deref(), renderer.grid());
                 if let Err(error) = renderer.set_scene(scene) {
                     self.handle_render_error(event_loop, error);
                 }
@@ -603,6 +669,7 @@ impl App {
                     window.set_title(&format!("{dirty}{} - NVide", view.title));
                 }
                 self.view = Some(view);
+                self.follow_input_method();
                 self.refresh_scene(event_loop);
                 if exit {
                     event_loop.exit();
@@ -613,6 +680,58 @@ impl App {
                 self.view_is_stale = true;
                 self.set_status(event_loop, Some(format!("Core did not answer: {error}")));
                 false
+            }
+        }
+    }
+
+    /// Lets an input method compose text only where text is typed, so normal-mode keys stay keys.
+    fn follow_input_method(&mut self) {
+        let (Some(window), Some(view), Some(renderer)) = (&self.window, &self.view, &self.renderer)
+        else {
+            return;
+        };
+        let allowed = composes(view);
+        if allowed != self.ime_allowed {
+            self.ime_allowed = allowed;
+            self.preedit.clear();
+            window.set_ime_allowed(allowed);
+        }
+        let caret = if view.mode == Mode::Command {
+            let status_row = renderer.grid().0.saturating_sub(1);
+            Some((status_row, view.command_line.chars().count()))
+        } else {
+            view.panes.iter().find_map(|pane| {
+                let caret = pane.cursors.first()?;
+                let (row, column) = (pane.row + 1 + caret.row, pane.column + caret.start);
+                Some((row.into(), column.into()))
+            })
+        };
+        if let (true, Some((row, column))) = (allowed, caret) {
+            // Candidate lists open beside this cell.
+            let (width, height) = renderer.cell_size();
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(column as f32 * width, row as f32 * height),
+                winit::dpi::PhysicalSize::new(width, height),
+            );
+        }
+    }
+
+    fn compose(&mut self, event_loop: &ActiveEventLoop, event: Ime) {
+        match event {
+            Ime::Commit(text) => {
+                self.preedit.clear();
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !text.is_empty() {
+                    self.send_key(event_loop, KeyCode::Text, text, false);
+                }
+            }
+            Ime::Preedit(text, _) => {
+                self.preedit = text;
+                self.refresh_scene(event_loop);
+            }
+            Ime::Enabled | Ime::Disabled => {
+                self.preedit.clear();
+                self.refresh_scene(event_loop);
             }
         }
     }
@@ -2206,6 +2325,33 @@ mod tests {
         // A UI notice replaces the core's message but not the text.
         assert_eq!(insert[2].lines, ["one", "two"]);
         assert_eq!(insert[3].lines, ["INSERT  a.rs [+]  3:4  Core degraded"]);
+    }
+
+    #[test]
+    fn composed_text_shows_at_the_caret_before_it_is_typed() {
+        let mut typed = view(Mode::Insert);
+        typed.panes[0].cursors[0].start = 1;
+        typed.panes[0].cursors[0].end = 2;
+        let shown = with_preedit(&typed, "vi\u{1ec7}");
+        let pane = &shown.panes[0];
+        let columns = |span: &schema::Span| (span.row, span.start, span.end);
+        assert_eq!(pane.lines, ["ovi\u{1ec7}ne", "two"]);
+        assert_eq!(columns(&pane.cursors[0]), (0, 4, 5));
+        assert_eq!(columns(&pane.styles[0].0), (0, 5, 6));
+        let selections: Vec<_> = pane.selections.iter().map(columns).collect();
+        assert_eq!(selections, [(0, 4, 5), (0, 1, 4)]);
+
+        // Past the end of a line, as in a terminal.
+        typed.panes[0].cursors[0].start = 5;
+        assert_eq!(with_preedit(&typed, "a").panes[0].lines[0], "one  a");
+        typed.mode = Mode::Command;
+        let shown = with_preedit(&typed, "a");
+        assert_eq!(shown.command_line, ":w longa");
+        assert_eq!(shown.panes, typed.panes);
+
+        assert!(!composes(&typed) && !composes(&view(Mode::Normal)));
+        typed.command_line = "/long".to_owned();
+        assert!(composes(&typed) && composes(&view(Mode::Insert)));
     }
 
     #[test]

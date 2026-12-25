@@ -390,6 +390,11 @@ impl Renderer {
         )
     }
 
+    /// The width and height of one cell in physical pixels.
+    pub fn cell_size(&self) -> (f32, f32) {
+        (self.cell_width, LINE_HEIGHT)
+    }
+
     pub fn set_scene(&mut self, scene: Vec<Block>) -> Result<(), RenderError> {
         self.scene = scene;
         self.benchmark_marker = None;
