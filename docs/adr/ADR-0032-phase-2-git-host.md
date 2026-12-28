@@ -42,7 +42,9 @@ The Architecture fixes a hybrid: gitoxide reads, and the Git command line writes
 | --- | --- |
 | `:git` | show or hide the changed files |
 | `Enter` in the list | show the diff of the file |
-| `o` in the list | open the file |
+| `Tab` in a diff | change between what is staged and what is not |
+| `Esc` or `q` in a diff | return to the list |
+| `o` in the list or a diff | open the file, from a diff at the same line |
 | `r` in the list | read the changes again; saving a file does so too |
 | `s`, `u` in the list or a diff | stage or unstage the file, or the hunk or lines under the cursor |
 | `:commit message` | commit what is staged |

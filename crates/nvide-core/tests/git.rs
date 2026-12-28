@@ -60,6 +60,19 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     assert_eq!(list(&view).lines, [" M b"]);
     assert_eq!(list(&view).selections.len(), 1);
 
+    let view = press(&mut client, KeyCode::Enter, "", false)?;
+    assert_eq!(list(&view).header, " b, not staged (reading) ");
+    let view = view_until(&mut client, |view| {
+        list(view).header == " b, not staged (1 hunk) "
+    })?;
+    assert_eq!(list(&view).lines, ["line 1", "-1", "+22"]);
+    assert_eq!(list(&view).colors.len(), 2);
+    press(&mut client, KeyCode::Tab, "", false)?;
+    view_until(&mut client, |view| {
+        list(view).header == " b, staged (no changes) "
+    })?;
+    let view = press(&mut client, KeyCode::Escape, "", false)?;
+    assert_eq!(list(&view).lines, [" M b"]);
     let view = press(&mut client, KeyCode::Text, "o", false)?;
     assert_eq!(view.title, "b");
     std::fs::write(project.join("new"), "")?;

@@ -848,7 +848,7 @@ impl Workspace {
             .map_err(|error| error.to_string())?;
         self.raise_for(Event::BufWritePost, id, target);
         if self.places_shown && self.git_listed {
-            self.ask_git(GitAction::Status);
+            self.reread_git();
         }
         Ok(())
     }
@@ -1618,7 +1618,7 @@ impl Workspace {
                 }
             }
         }
-        self.ask_git(GitAction::Status);
+        self.reread_git();
         self.show_places();
         self.git_listed = true;
     }
@@ -1630,6 +1630,13 @@ impl Workspace {
         }
     }
 
+    fn reread_git(&mut self) {
+        let trusted = self.is_trusted();
+        if let Some(git) = &mut self.git {
+            git.reread(trusted);
+        }
+    }
+
     fn git_key(&mut self, key: Key) {
         let choice = match self.git.as_mut() {
             Some(git) => git.handle(key),
@@ -1637,13 +1644,17 @@ impl Workspace {
         };
         match choice {
             git::Choice::None => {}
-            git::Choice::Open(path) if path.is_file() => {
-                self.open_path(&path);
-            }
-            git::Choice::Open(path) => {
+            git::Choice::Open { path, line } if path.is_file() => match line {
+                Some(line) => self.go_to(&path, line, 0),
+                None => {
+                    self.open_path(&path);
+                }
+            },
+            git::Choice::Open { path, .. } => {
                 self.message = format!("{} is not a file", path.display());
             }
-            git::Choice::Reread => self.ask_git(GitAction::Status),
+            git::Choice::Ask(action) => self.ask_git(action),
+            git::Choice::Reread => self.reread_git(),
             git::Choice::Leave => self.focus = Focus::Text,
             git::Choice::Close => {
                 self.places_shown = false;
@@ -1692,8 +1703,9 @@ impl Workspace {
         let mut changes = None;
         if let Some(git) = &mut self.git {
             if self.places_shown && self.git_listed && !explaining && rows > 0 {
-                let visible = git.view(rows - 1, area.columns, focused);
+                let (visible, colors) = git.view(rows - 1, area.columns, focused);
                 let shown = Pane {
+                    colors,
                     lines: visible.lines,
                     selections: visible.selections,
                     ..pane(rect, &[git.title()], 0)
@@ -1920,8 +1932,8 @@ impl Workspace {
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
         self.hear_language();
-        if let Some(git) = &mut self.git {
-            git.poll();
+        if let Some(message) = self.git.as_mut().and_then(Git::poll) {
+            self.report(&message);
         }
         let wait = self.work_when_due();
         self.protect();

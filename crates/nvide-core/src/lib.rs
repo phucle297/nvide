@@ -2,6 +2,7 @@
 
 pub mod completion;
 pub mod config;
+pub mod diff;
 pub mod document;
 pub mod editor;
 pub mod explorer;

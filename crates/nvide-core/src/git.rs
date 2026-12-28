@@ -1,12 +1,14 @@
 //! The core's side of the Git host process, and the list of changed files (ADR-0032).
 
 use crate::{
+    diff::Diff,
     editor::{displayed, scroll, Key, Visible},
     host::Host,
     places::step,
 };
-use nvide_ipc::schema::{FileState, GitAction, GitFile, GitReply, GitRequest, Span};
+use nvide_ipc::schema::{ColoredSpan, FileState, GitAction, GitFile, GitReply, GitRequest, Span};
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
@@ -22,7 +24,12 @@ const REFRESH_MS: u16 = 50;
 #[derive(Debug, Eq, PartialEq)]
 pub enum Choice {
     None,
-    Open(PathBuf),
+    Open {
+        path: PathBuf,
+        /// Where to go in the file, counted from zero.
+        line: Option<usize>,
+    },
+    Ask(GitAction),
     Reread,
     Leave,
     Close,
@@ -31,8 +38,10 @@ pub enum Choice {
 pub struct Git {
     requests: Sender<GitRequest>,
     replies: Receiver<GitReply>,
-    /// Requests without a reply.
-    waiting: usize,
+    /// The requests without a reply, which come in the same order.
+    waiting: VecDeque<GitAction>,
+    /// Shown in place of the list.
+    diff: Option<Diff>,
     root: PathBuf,
     branch: String,
     files: Vec<GitFile>,
@@ -57,7 +66,8 @@ impl Git {
         Ok(Self {
             requests,
             replies,
-            waiting: 0,
+            waiting: VecDeque::new(),
+            diff: None,
             root: PathBuf::new(),
             branch: String::new(),
             files: Vec::new(),
@@ -70,15 +80,38 @@ impl Git {
     }
 
     pub fn ask(&mut self, trusted: bool, action: GitAction) {
-        if self.requests.send(GitRequest { trusted, action }).is_ok() {
-            self.waiting += 1;
+        let request = GitRequest {
+            trusted,
+            action: action.clone(),
+        };
+        if self.requests.send(request).is_ok() {
+            self.waiting.push_back(action);
         }
     }
 
-    /// Takes the replies that came.
-    pub fn poll(&mut self) {
+    /// Reads everything that is shown again.
+    pub fn reread(&mut self, trusted: bool) {
+        self.ask(trusted, GitAction::Status);
+        if let Some(diff) = &self.diff {
+            let (path, staged) = (diff.path.clone(), diff.staged);
+            self.ask(trusted, GitAction::Diff { path, staged });
+        }
+    }
+
+    /// The diff that `action` asked for, if it is still shown.
+    fn asked_by(&mut self, action: Option<&GitAction>) -> Option<&mut Diff> {
+        let Some(GitAction::Diff { path, staged }) = action else {
+            return None;
+        };
+        let diff = self.diff.as_mut();
+        diff.filter(|diff| diff.path == *path && diff.staged == *staged)
+    }
+
+    /// Takes the replies that came. Returns what the user should know.
+    pub fn poll(&mut self) -> Option<String> {
+        let mut message = None;
         while let Ok(reply) = self.replies.try_recv() {
-            self.waiting = self.waiting.saturating_sub(1);
+            let action = self.waiting.pop_front();
             match reply {
                 GitReply::Status {
                     root,
@@ -97,56 +130,120 @@ impl Git {
                     self.complete = complete;
                     self.failure = None;
                 }
-                GitReply::Failure(reason) => {
+                GitReply::Diff(hunks) => {
+                    if let Some(diff) = self.asked_by(action.as_ref()) {
+                        diff.set(hunks);
+                    }
+                }
+                GitReply::Failure(reason) if action == Some(GitAction::Status) => {
                     self.files.clear();
                     self.failure = Some(reason);
                 }
-                GitReply::Diff(_) => {}
+                GitReply::Failure(reason) => {
+                    if self.asked_by(action.as_ref()).is_some() {
+                        self.diff = None;
+                        message = Some(reason);
+                    }
+                }
             }
         }
+        message
     }
 
     /// How soon it is worth asking for a view again.
     pub fn refresh_ms(&self) -> u16 {
-        if self.waiting > 0 {
-            REFRESH_MS
-        } else {
+        if self.waiting.is_empty() {
             0
+        } else {
+            REFRESH_MS
         }
     }
 
     pub fn handle(&mut self, key: Key) -> Choice {
+        if key == Key::Char('r') {
+            return Choice::Reread;
+        }
+        if let Some(diff) = &mut self.diff {
+            if diff.handle(key) {
+                return Choice::None;
+            }
+            match key {
+                Key::Char('o') => {
+                    return Choice::Open {
+                        path: self.root.join(&diff.path),
+                        line: Some(diff.line()),
+                    }
+                }
+                Key::Tab => {
+                    let (path, staged) = (diff.path.clone(), !diff.staged);
+                    return self.open_diff(path, staged);
+                }
+                Key::Escape | Key::Char('q') => self.diff = None,
+                _ => {}
+            }
+            return Choice::None;
+        }
         if let Some(selected) = step(key, self.selected, self.rows, self.files.len()) {
             self.selected = selected;
             return Choice::None;
         }
         match key {
             Key::Char('o') => match self.files.get(self.selected) {
-                Some(file) => Choice::Open(self.root.join(&file.path)),
+                Some(file) => Choice::Open {
+                    path: self.root.join(&file.path),
+                    line: None,
+                },
                 None => Choice::None,
             },
-            Key::Char('r') => Choice::Reread,
+            Key::Enter => match self.files.get(self.selected) {
+                Some(file) => {
+                    // What is not staged yet comes first, because that is what one works on.
+                    let staged = file.unstaged == FileState::Unchanged;
+                    self.open_diff(file.path.clone(), staged)
+                }
+                None => Choice::None,
+            },
             Key::Escape => Choice::Leave,
             Key::Char('q') => Choice::Close,
             _ => Choice::None,
         }
     }
 
+    fn open_diff(&mut self, path: String, staged: bool) -> Choice {
+        self.diff = Some(Diff::new(path.clone(), staged));
+        Choice::Ask(GitAction::Diff { path, staged })
+    }
+
     pub fn title(&self) -> String {
+        if let Some(diff) = &self.diff {
+            return diff.title();
+        }
         let place = match (&self.failure, self.branch.as_str()) {
             (Some(_), _) => return "Git".to_owned(),
             (None, "") => "changes".to_owned(),
             (None, branch) => format!("changes on {branch}"),
         };
-        let more = match (self.waiting, self.complete) {
-            (0, true) => "",
-            (0, false) => ", not all",
+        let more = match (self.waiting.is_empty(), self.complete) {
+            (true, true) => "",
+            (true, false) => ", not all",
             _ => ", reading",
         };
         format!("{place} ({}{more})", self.files.len())
     }
 
-    pub fn view(&mut self, rows: usize, columns: usize, focused: bool) -> Visible {
+    pub fn view(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        focused: bool,
+    ) -> (Visible, Vec<ColoredSpan>) {
+        match &mut self.diff {
+            Some(diff) => diff.view(rows, columns, focused),
+            None => (self.view_files(rows, columns, focused), Vec::new()),
+        }
+    }
+
+    fn view_files(&mut self, rows: usize, columns: usize, focused: bool) -> Visible {
         if rows == 0 {
             return Visible::default();
         }
