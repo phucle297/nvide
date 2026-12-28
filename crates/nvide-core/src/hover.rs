@@ -1,8 +1,10 @@
-//! What a language server knows about a symbol, below the editor until the next key.
+//! Text to read once, such as what a language server knows about a symbol, below the editor until
+//! the next key.
 
 use crate::editor::displayed;
 
 pub struct Hover {
+    pub title: &'static str,
     text: String,
     top: usize,
     /// The rows last shown, which is how far a page key moves.
@@ -10,8 +12,9 @@ pub struct Hover {
 }
 
 impl Hover {
-    pub fn new(text: String) -> Self {
+    pub fn new(title: &'static str, text: String) -> Self {
         Self {
+            title,
             text,
             top: 0,
             rows: 1,
@@ -48,7 +51,7 @@ mod tests {
 
     #[test]
     fn long_lines_wrap_and_pages_stop_at_the_ends() {
-        let mut hover = Hover::new("abcde\n\n\tx".to_owned());
+        let mut hover = Hover::new("", "abcde\n\n\tx".to_owned());
         assert_eq!(hover.view(9, 3), ["abc", "de", "", "   ", " x"]);
         assert_eq!(hover.view(2, 3), ["abc", "de"]);
         hover.page(true);

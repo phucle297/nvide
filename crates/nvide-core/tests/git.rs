@@ -48,6 +48,13 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     let view = view_until(&mut client, |view| list(view).header == " Git ")?;
     assert!(!list(&view).lines[0].is_empty());
     git(&project, &["init", "-q", "-b", "main"])?;
+    for (name, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&project, &["config", name, value])?;
+    }
     std::fs::write(project.join("a"), "1\n")?;
     std::fs::write(project.join("b"), "1\n")?;
     git(&project, &["add", "."])?;
@@ -94,6 +101,26 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     let view = press(&mut client, KeyCode::Text, "s", false)?;
     assert_eq!(view.message, "all of this file is staged");
     press(&mut client, KeyCode::Text, "u", false)?;
+    view_until(&mut client, |view| list(view).lines == [" M b"])?;
+    // Nothing is staged, and Git explains that in several lines.
+    press(&mut client, KeyCode::Text, ":commit x", false)?;
+    let view = press(&mut client, KeyCode::Enter, "", false)?;
+    assert_eq!(view.message, "git is working");
+    let view = view_until(&mut client, |view| list(view).header == " Git ")?;
+    assert!(list(&view).lines.concat().contains("b"));
+    assert_eq!(view.message, "");
+    press(&mut client, KeyCode::Text, "w", true)?;
+    press(&mut client, KeyCode::Text, "js", false)?;
+    view_until(&mut client, |view| list(view).lines == ["M  b"])?;
+    press(&mut client, KeyCode::Text, ":commit second", false)?;
+    press(&mut client, KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| {
+        list(view).header == " changes on main (0) "
+    })?;
+    assert!(view.message.ends_with("] second"), "{}", view.message);
+    std::fs::write(project.join("b"), "333\n")?;
+    press(&mut client, KeyCode::Text, "w", true)?;
+    press(&mut client, KeyCode::Text, "jr", false)?;
     view_until(&mut client, |view| list(view).lines == [" M b"])?;
     let view = press(&mut client, KeyCode::Text, "o", false)?;
     assert_eq!(view.title, "b");

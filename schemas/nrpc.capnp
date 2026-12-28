@@ -369,6 +369,8 @@ struct GitRequest {
       # The changes to take from the diff, or null for the whole file.
       hunk @6 :Hunk;
     }
+    # Commits the index with this message.
+    commit @7 :Text;
   }
 }
 

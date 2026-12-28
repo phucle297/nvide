@@ -34,6 +34,11 @@ pub fn stage(
     }
 }
 
+/// Commits the index. Hooks and signing work as on the command line.
+pub fn commit(directory: &Path, message: &str) -> Result<GitReply, Box<dyn Error>> {
+    git(directory, &["commit", "--file=-"], message)
+}
+
 /// One hunk as `git apply` reads it. `unstage` tells which side the index has now.
 fn patch(path: &str, unstage: bool, hunk: &Hunk) -> Result<String, &'static str> {
     let has = |other| hunk.lines.iter().filter(|line| line.kind != other).count();
@@ -86,7 +91,8 @@ fn quoted(prefix: &str, path: &str) -> String {
 }
 
 /// Runs Git at the root of the repository with the user's environment. There is nobody to answer
-/// a question in a terminal, so nothing may ask there.
+/// a question in a terminal, so nothing may ask there. Returns the first line of the output, or
+/// everything that was said when it failed.
 fn git(directory: &Path, arguments: &[&str], input: &str) -> Result<GitReply, Box<dyn Error>> {
     let repository = open(directory, true)?;
     let root = repository.workdir().ok_or("the repository has no files")?;
@@ -116,11 +122,13 @@ fn git(directory: &Path, arguments: &[&str], input: &str) -> Result<GitReply, Bo
         let _ = pipe.write_all(input.as_bytes());
     }
     let output = child.wait_with_output()?;
+    if output.status.success() {
+        let said = String::from_utf8_lossy(&output.stdout);
+        return Ok(GitReply::Done(said.lines().next().unwrap_or("").to_owned()));
+    }
     let said = [output.stderr, output.stdout].concat();
     let said = String::from_utf8_lossy(&said).trim().to_owned();
-    if output.status.success() {
-        Ok(GitReply::Done(said))
-    } else if said.is_empty() {
+    if said.is_empty() {
         Err(format!("git failed: {}", output.status).into())
     } else {
         Err(said.into())

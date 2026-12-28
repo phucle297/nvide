@@ -240,6 +240,55 @@ fn hunks_and_files_go_into_the_index_and_out_of_it() -> TestResult {
 }
 
 #[test]
+fn a_commit_runs_the_hooks_and_says_why_it_failed() -> TestResult {
+    let directory = Directory::new("commit")?;
+    let root = &directory.0;
+    directory.git(&["init", "-q", "-b", "main"])?;
+    for (name, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        directory.git(&["config", name, value])?;
+    }
+    let failure = nvide_git::commit(root, "none")
+        .err()
+        .ok_or("an empty commit")?;
+    assert!(
+        failure.to_string().contains("nothing to commit"),
+        "{failure}"
+    );
+    directory.write("a", "")?;
+    directory.git(&["add", "a"])?;
+    let hook = root.join(".git").join("hooks").join("pre-commit");
+    fs::create_dir_all(root.join(".git").join("hooks"))?;
+    fs::write(&hook, "#!/bin/sh\necho one\necho two >&2\nexit 1\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    let failure = nvide_git::commit(root, "a")
+        .err()
+        .ok_or("the hook did not run")?;
+    let failure = failure.to_string();
+    assert!(
+        failure.contains("one") && failure.contains("two"),
+        "{failure}"
+    );
+    fs::remove_file(hook)?;
+    let GitReply::Done(said) = nvide_git::commit(root, "# é \"quoted\"")? else {
+        return Err("no answer".into());
+    };
+    assert!(
+        said.starts_with("[main") && said.ends_with("# é \"quoted\""),
+        "{said}"
+    );
+    assert_eq!(files(root, true)?.1, []);
+    Ok(())
+}
+
+#[test]
 fn a_repository_runs_no_program_before_it_is_trusted() -> TestResult {
     let directory = Directory::new("filter")?;
     let name = directory.0.file_name().ok_or("no name")?.to_owned();

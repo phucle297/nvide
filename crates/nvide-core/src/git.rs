@@ -16,8 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A host that reads for longer than this is lost. Only the background thread waits for it.
+/// A host that takes longer than this is lost. Only the background thread waits for it.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// A write can run hooks or use the network.
+const LONG_PATIENCE: Duration = Duration::from_secs(600);
 const REFRESH_MS: u16 = 50;
 
 /// What a key press asks the workspace to do.
@@ -373,9 +375,12 @@ fn work(directory: &Path, requests: &Receiver<GitRequest>, replies: &Sender<GitR
         };
         let reply = match &mut running {
             Ok(running) => {
-                let reply = running
-                    .client
-                    .git_before(&request, Instant::now() + PATIENCE);
+                let patience = match request.action {
+                    GitAction::Status | GitAction::Diff { .. } => PATIENCE,
+                    GitAction::Stage { .. } | GitAction::Commit(_) => LONG_PATIENCE,
+                };
+                let deadline = Instant::now() + patience;
+                let reply = running.client.git_before(&request, deadline);
                 reply.map_err(|error| error.to_string())
             }
             Err(error) => Err(error.to_string()),

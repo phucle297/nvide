@@ -36,6 +36,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 unstage,
                 hunk,
             } => nvide_git::stage(&directory, &path, unstage, hunk.as_ref()),
+            GitAction::Commit(message) => nvide_git::commit(&directory, &message),
         };
         Ok(Response::Git(reply.unwrap_or_else(|error| {
             GitReply::Failure(error.to_string())

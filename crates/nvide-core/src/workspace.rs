@@ -56,6 +56,7 @@ const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
+const WORKING: &str = "git is working";
 const PROBLEMS: &str = "problems";
 const ASKING: &str = "asking the language server";
 /// Behind text with a problem, as 0xFFRRGGBB.
@@ -441,6 +442,7 @@ impl Workspace {
             }
             Effect::Terminal => self.enter_terminal(),
             Effect::Git => self.toggle_git(),
+            Effect::Commit(message) => self.write_git(GitAction::Commit(message)),
             Effect::Problems => self.toggle_problems(),
             Effect::Trust(trust) => self.trust(trust),
             Effect::Ask(question, text) => self.question = Some((question, text)),
@@ -1360,7 +1362,7 @@ impl Workspace {
                     }
                 }
                 News::Text(text) if text.is_empty() => self.report("nothing is known here"),
-                News::Text(text) => self.hover = Some(Hover::new(text)),
+                News::Text(text) => self.hover = Some(Hover::new("about this symbol", text)),
                 News::Places(question, places) => self.show_answer(question, places),
                 News::Edits(question, files) => {
                     let message = match self.apply_files(question, &files) {
@@ -1613,19 +1615,44 @@ impl Workspace {
             self.places_shown = false;
             return;
         }
+        if self.start_git() {
+            self.reread_git();
+            self.show_places();
+            self.git_listed = true;
+        }
+    }
+
+    fn start_git(&mut self) -> bool {
         if self.git.is_none() {
             let root = std::path::absolute(&self.project);
             match root.and_then(|root| Git::start(&root)) {
                 Ok(git) => self.git = Some(git),
-                Err(error) => {
-                    self.message = format!("no Git: {error}");
-                    return;
-                }
+                Err(error) => self.message = format!("no Git: {error}"),
             }
         }
-        self.reread_git();
-        self.show_places();
-        self.git_listed = true;
+        self.git.is_some()
+    }
+
+    fn write_git(&mut self, action: GitAction) {
+        if self.start_git() {
+            self.message = WORKING.to_owned();
+            self.ask_git(action);
+        }
+    }
+
+    /// Shows what Git answered, in the panel when it has more than one line.
+    fn hear_git(&mut self) {
+        let Some(message) = self.git.as_mut().and_then(Git::poll) else {
+            return;
+        };
+        if self.message == WORKING {
+            self.message.clear();
+        }
+        if message.contains('\n') {
+            self.hover = Some(Hover::new("Git", message));
+        } else {
+            self.report(&message);
+        }
     }
 
     fn ask_git(&mut self, action: GitAction) {
@@ -1773,7 +1800,7 @@ impl Workspace {
         };
         let shown = Pane {
             lines: hover.view(rows - 1, area.columns),
-            ..pane(rect, &["about this symbol".to_owned()], 0)
+            ..pane(rect, &[hover.title.to_owned()], 0)
         };
         Some((shown, 0))
     }
@@ -1938,9 +1965,7 @@ impl Workspace {
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
         self.hear_language();
-        if let Some(message) = self.git.as_mut().and_then(Git::poll) {
-            self.report(&message);
-        }
+        self.hear_git();
         let wait = self.work_when_due();
         self.protect();
         if !self.is_completing() {
