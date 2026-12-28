@@ -16,6 +16,7 @@ The Architecture parses with Tree-sitter on a background thread, applies a resul
 
 - `nvide-syntax` depends on no other NVide crate, and only `nvide-core` depends on it.
 - The Rust and Lua grammars and their published highlight queries are linked statically. Dynamic grammar loading waits for a phase that needs more languages.
+- Phase 2 adds TypeScript, JavaScript, Python, Go, JSON, TOML, and Markdown in the same way, which completes the fixed MVP set of P2-R6. Languages beyond that set need the dynamic loader. Code inside Markdown fences has one color.
 - One thread parses. Each request carries a document, a version, and the text; the worker finds the changed range itself and reuses the previous tree.
 - The core waits at most 8 ms for the current version. After that it answers without colors and sets `refreshMs`, and the UI asks again.
 - Files over 4 MiB are shown without colors.
