@@ -3,6 +3,7 @@ members = [
     "crates/nvide",
     "crates/nvide-buffer",
     "crates/nvide-core",
+    "crates/nvide-git",
     "crates/nvide-ipc",
     "crates/nvide-lang",
     "crates/nvide-platform",
@@ -26,6 +27,7 @@ alacritty_terminal = { version = "=0.25.0", default-features = false }
 capnp = "=0.26.2"
 capnpc = "=0.26.0"
 cosmic-text = "=0.14.2"
+gix = { version = "=0.83.0", default-features = false, features = ["parallel", "sha1", "status"] }
 ignore = "=0.4.23"
 libc = "=0.2.189"
 portable-pty = "=0.9.0"
