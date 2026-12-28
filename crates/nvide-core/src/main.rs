@@ -25,7 +25,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Request::Key(request) => Response::View(workspace.key(&request)),
             Request::View(request) => Response::View(workspace.view(&request)),
             Request::Open(request) => Response::View(workspace.open(&request)),
-            Request::Language(_) => {
+            Request::Language(_) | Request::Git(_) => {
                 return Err(schema::RpcError {
                     code: schema::ErrorCode::UnknownMethod,
                     message: "the core asks the language host, not the other way".to_owned(),

@@ -43,9 +43,11 @@ pub const MESSAGE_OPEN: u8 = 15;
 pub const MESSAGE_EDITOR_VIEW: u8 = 16;
 pub const MESSAGE_LANGUAGE: u8 = 17;
 pub const MESSAGE_LANGUAGE_REPLY: u8 = 18;
+pub const MESSAGE_GIT: u8 = 19;
+pub const MESSAGE_GIT_REPLY: u8 = 20;
 
-/// The newest minor of major 1 that this build speaks (ADR-0025, ADR-0031).
-const NEWEST_MINOR: u16 = 2;
+/// The newest minor of major 1 that this build speaks (ADR-0025, ADR-0031, ADR-0032).
+const NEWEST_MINOR: u16 = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
@@ -901,6 +903,20 @@ impl<S: Read + Write> Client<S> {
         Ok(schema::decode_language_reply(&body)?)
     }
 
+    /// Asks the Git host for one thing. It answers when that is done.
+    pub fn git_before(
+        &mut self,
+        request: &schema::GitRequest,
+        deadline: Instant,
+    ) -> Result<schema::GitReply, ProtocolError> {
+        if self.session.minor() < 3 {
+            return Err(ProtocolError::Lifecycle("the peer does not speak NRPC 1.3"));
+        }
+        let body = schema::encode_git_request(request);
+        let body = self.request(MESSAGE_GIT, body, MESSAGE_GIT_REPLY, deadline)?;
+        Ok(schema::decode_git_reply(&body)?)
+    }
+
     fn editor_request(
         &mut self,
         kind: u8,
@@ -985,7 +1001,7 @@ impl<S: Read + Write> Client<S> {
 }
 
 /// A request the core answers. The terminal host answers `Key` and `View`, and the language host
-/// answers `Language`.
+/// answers `Language`. The Git host answers `Git`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     Edit(schema::EditRequest),
@@ -993,6 +1009,7 @@ pub enum Request {
     View(schema::ViewRequest),
     Open(schema::OpenRequest),
     Language(Vec<schema::LanguageCommand>),
+    Git(schema::GitRequest),
 }
 
 impl Request {
@@ -1009,17 +1026,19 @@ impl Request {
             MESSAGE_LANGUAGE if minor >= 2 => {
                 Self::Language(schema::decode_language_request(body)?)
             }
+            MESSAGE_GIT if minor >= 3 => Self::Git(schema::decode_git_request(body)?),
             _ => return Ok(None),
         }))
     }
 }
 
-/// `Edit` is answered by `Viewport`, `Language` by `Language`, and every other request by `View`.
+/// `Edit` is answered by `Viewport`, `Language` by `Language`, `Git` by `Git`, and every other request by `View`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
     Viewport(schema::ViewportSnapshot),
     View(schema::EditorView),
     Language(Vec<schema::LanguageEvent>),
+    Git(schema::GitReply),
 }
 
 impl Response {
@@ -1035,6 +1054,9 @@ impl Response {
                 MESSAGE_LANGUAGE_REPLY,
                 schema::encode_language_reply(events)?,
             ),
+            Self::Git(reply) => {
+                application_message(MESSAGE_GIT_REPLY, schema::encode_git_reply(reply)?)
+            }
         })
     }
 }
@@ -1131,6 +1153,13 @@ mod tests {
             Request::decode(&payload, 2)?,
             Some(Request::Language(Vec::new()))
         );
+        let request = schema::GitRequest {
+            trusted: false,
+            action: schema::GitAction::Status,
+        };
+        let payload = application_message(MESSAGE_GIT, schema::encode_git_request(&request));
+        assert_eq!(Request::decode(&payload, 2)?, None);
+        assert_eq!(Request::decode(&payload, 3)?, Some(Request::Git(request)));
         assert_eq!(Request::decode(&[], 1)?, None);
         assert_eq!(Request::decode(&[200], 1)?, None);
         assert!(Request::decode(&[MESSAGE_KEY, 0xff], 1).is_err());
@@ -1246,7 +1275,7 @@ mod tests {
         connector.accept_hello_ack(reply)?;
         assert!(connector.is_established() && listener.is_established());
         assert_eq!(connector.maximum_payload(), 2048);
-        assert_eq!((connector.minor(), listener.minor()), (2, 2));
+        assert_eq!((connector.minor(), listener.minor()), (3, 3));
 
         let mut listener = Session::new(Side::Listener, schema::Role::Core, 2048);
         hello.supported_versions = vec![schema::Version { major: 1, minor: 0 }];

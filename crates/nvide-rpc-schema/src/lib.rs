@@ -9,8 +9,10 @@ pub mod nrpc_capnp {
 }
 
 mod editor;
+mod git;
 mod language;
 pub use editor::*;
+pub use git::*;
 pub use language::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +27,7 @@ pub enum Role {
     Core,
     Terminal,
     Language,
+    Git,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -285,6 +288,7 @@ fn role_to_schema(role: Role) -> nrpc_capnp::Role {
         Role::Core => nrpc_capnp::Role::Core,
         Role::Terminal => nrpc_capnp::Role::Terminal,
         Role::Language => nrpc_capnp::Role::Language,
+        Role::Git => nrpc_capnp::Role::Git,
     }
 }
 
@@ -294,6 +298,7 @@ fn role_from_schema(role: nrpc_capnp::Role) -> Role {
         nrpc_capnp::Role::Core => Role::Core,
         nrpc_capnp::Role::Terminal => Role::Terminal,
         nrpc_capnp::Role::Language => Role::Language,
+        nrpc_capnp::Role::Git => Role::Git,
     }
 }
 

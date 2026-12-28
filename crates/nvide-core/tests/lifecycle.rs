@@ -309,7 +309,7 @@ fn core_process_enforces_version_handshake() -> Result<(), Box<dyn Error>> {
         &reply.payload,
         nvide_ipc::MESSAGE_HELLO_ACK,
     )?)?;
-    assert_eq!(ack.selected_version, schema::Version { major: 1, minor: 2 });
+    assert_eq!(ack.selected_version, schema::Version { major: 1, minor: 3 });
     child.kill()?;
     child.wait()?;
 

@@ -21,7 +21,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let size = match &request {
             Request::Key(request) => request.size,
             Request::View(request) => request.size,
-            Request::Edit(_) | Request::Open(_) | Request::Language(_) => {
+            Request::Edit(_) | Request::Open(_) | Request::Language(_) | Request::Git(_) => {
                 return Err(schema::RpcError {
                     code: schema::ErrorCode::UnknownMethod,
                     message: "the terminal host only takes keys and view requests".to_owned(),

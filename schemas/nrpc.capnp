@@ -5,6 +5,7 @@ enum Role {
   core @1;
   terminal @2;
   language @3;
+  git @4;
 }
 
 enum Compression {
@@ -309,4 +310,70 @@ enum ServerState {
 
 struct LanguageReply {
   events @0 :List(LanguageEvent);
+}
+
+enum FileState {
+  unchanged @0;
+  added @1;
+  modified @2;
+  deleted @3;
+  untracked @4;
+  conflicted @5;
+}
+
+struct GitFile {
+  # Relative to the root, with forward slashes.
+  path @0 :Text;
+  # The index compared with the last commit.
+  staged @1 :FileState;
+  # The disk compared with the index.
+  unstaged @2 :FileState;
+}
+
+enum LineKind {
+  context @0;
+  removed @1;
+  added @2;
+}
+
+struct DiffLine {
+  kind @0 :LineKind;
+  # Without the line feed.
+  text @1 :Text;
+  # The file ends here without a line feed.
+  unended @2 :Bool;
+}
+
+# Changed lines that are close together. Lines are counted from one.
+struct Hunk {
+  oldStart @0 :UInt32;
+  newStart @1 :UInt32;
+  lines @2 :List(DiffLine);
+}
+
+struct GitRequest {
+  # The user lets programs run in the project.
+  trusted @0 :Bool;
+  union {
+    status @1 :Void;
+    diff :group {
+      path @2 :Text;
+      # The index compared with the last commit, and not the disk with the index.
+      staged @3 :Bool;
+    }
+  }
+}
+
+struct GitReply {
+  union {
+    status :group {
+      root @0 :Text;
+      # Empty when no branch is checked out.
+      branch @1 :Text;
+      files @2 :List(GitFile);
+      complete @3 :Bool;
+    }
+    diff @4 :List(Hunk);
+    failure @5 :Text;
+  }
 }
