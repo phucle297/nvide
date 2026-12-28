@@ -1,6 +1,7 @@
-//! Literal search through the files of a project on a background thread (ADR-0030).
+//! Literal search through the files of a project, and a list of the files, each on a background
+//! thread (ADR-0030).
 
-use ignore::WalkBuilder;
+use ignore::{DirEntry, Walk, WalkBuilder};
 use regex::{Regex, RegexBuilder};
 use std::{
     collections::HashMap,
@@ -16,6 +17,10 @@ use std::{
 
 /// A search stops here, because nobody reads more and each match takes memory.
 pub const MAX_MATCHES: usize = 10_000;
+/// A list of files stops here (P2.2).
+pub const MAX_FILES: usize = 50_000;
+/// How many files one message lists.
+const BATCH: usize = 256;
 /// Longer files are skipped, because a file is read whole.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// A NUL this early marks a binary file, as in Git.
@@ -93,6 +98,105 @@ impl Search {
     }
 }
 
+/// What a walk for files says while it runs. Files come sorted by path.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Listed {
+    Files(Vec<PathBuf>),
+    /// The walk ended. `complete` is false when it stopped at `MAX_FILES` or could not read
+    /// something.
+    Finished {
+        complete: bool,
+    },
+}
+
+/// A running walk that lists files and reads none. Dropping it stops the work.
+pub struct Files {
+    events: Receiver<Listed>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Files {
+    /// Lists the files under `root` that a search would look at.
+    pub fn start(root: &Path) -> io::Result<Self> {
+        let (sender, events) = mpsc::sync_channel(QUEUE);
+        let root = root.to_owned();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&canceled);
+        thread::Builder::new()
+            .name("nvide-files".to_owned())
+            .spawn(move || {
+                // An error means that the reader is gone.
+                let _ = list(&root, MAX_FILES, &sender, &stop);
+            })?;
+        Ok(Self { events, canceled })
+    }
+
+    /// The next event that is ready.
+    pub fn poll(&self) -> Option<Listed> {
+        match self.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            // The thread always finishes with an event unless it broke down.
+            Err(TryRecvError::Disconnected) => Some(Listed::Finished { complete: false }),
+        }
+    }
+}
+
+fn list(
+    root: &Path,
+    most: usize,
+    events: &SyncSender<Listed>,
+    canceled: &AtomicBool,
+) -> Result<(), mpsc::SendError<Listed>> {
+    let (mut left, mut complete) = (most, true);
+    let mut batch = Vec::new();
+    for entry in walk(root) {
+        if canceled.load(Ordering::Relaxed) {
+            break;
+        }
+        match entry {
+            Ok(entry) if is_file(&entry) => {
+                if left == 0 {
+                    complete = false;
+                    break;
+                }
+                left -= 1;
+                batch.push(entry.into_path());
+                if batch.len() == BATCH {
+                    events.send(Listed::Files(std::mem::take(&mut batch)))?;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => complete = false,
+        }
+    }
+    if !batch.is_empty() {
+        events.send(Listed::Files(batch))?;
+    }
+    events.send(Listed::Finished { complete })
+}
+
+fn walk(root: &Path) -> Walk {
+    WalkBuilder::new(root)
+        .hidden(false)
+        // Ignore files count without a repository too.
+        .require_git(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .sort_by_file_name(std::cmp::Ord::cmp)
+        .build()
+}
+
+/// Links are not followed, so a loop or a file outside the project is never read.
+fn is_file(entry: &DirEntry) -> bool {
+    entry.file_type().is_some_and(|kind| kind.is_file())
+}
+
 fn run(
     root: &Path,
     pattern: &Regex,
@@ -101,14 +205,7 @@ fn run(
     canceled: &AtomicBool,
 ) -> Result<(), mpsc::SendError<Event>> {
     let mut left = MAX_MATCHES;
-    let walk = WalkBuilder::new(root)
-        .hidden(false)
-        // Ignore files count without a repository too.
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .sort_by_file_name(std::cmp::Ord::cmp)
-        .build();
-    for entry in walk {
+    for entry in walk(root) {
         if canceled.load(Ordering::Relaxed) {
             break;
         }
@@ -119,8 +216,7 @@ fn run(
                 continue;
             }
         };
-        // Links are not followed, so a loop or a file outside the project is never read.
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+        if !is_file(&entry) {
             continue;
         }
         let path = entry.path();
@@ -321,6 +417,118 @@ mod tests {
         drop(search);
         assert!(stop.load(Ordering::Relaxed));
         assert!(run(&root, &Regex::new("a")?, &nothing, &sender, &stop).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Everything a walk lists, with paths below `root`.
+    fn listed(root: &Path, files: &Files) -> Result<(Vec<String>, bool), String> {
+        let mut found = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            match files.poll() {
+                Some(Listed::Files(paths)) => found.extend(paths.iter().map(|path| {
+                    let path = path.strip_prefix(root).unwrap_or(path);
+                    path.display().to_string().replace('\\', "/")
+                })),
+                Some(Listed::Finished { complete }) => return Ok((found, complete)),
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        Err("the walk did not end".to_owned())
+    }
+
+    #[test]
+    fn files_are_listed_in_order_without_ignored_and_linked_ones() -> TestResult {
+        let root = directory("files")?;
+        for name in [".git", "skipped", "src/deep"] {
+            fs::create_dir_all(root.join(name))?;
+        }
+        fs::write(root.join(".gitignore"), "skipped/\n*.log\n")?;
+        for name in [
+            ".git/config",
+            "skipped/a",
+            "a.log",
+            "b",
+            "src/deep/c",
+            "src/z",
+        ] {
+            fs::write(root.join(name), b"\0")?;
+        }
+        #[cfg(unix)]
+        for (to, name) in [(root.clone(), "loop"), (root.join("b"), "link")] {
+            std::os::unix::fs::symlink(to, root.join(name))?;
+        }
+        let (found, complete) = listed(&root, &Files::start(&root)?)?;
+        assert_eq!(found, [".gitignore", "b", "src/deep/c", "src/z"]);
+        assert!(complete);
+        fs::remove_dir_all(&root)?;
+        let (found, complete) = listed(&root, &Files::start(&root)?)?;
+        assert!(found.is_empty() && !complete);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_goes_on_after_an_unreadable_directory() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let root = directory("files-unreadable")?;
+        fs::create_dir_all(root.join("b"))?;
+        for name in ["a", "b/hidden", "c"] {
+            fs::write(root.join(name), "")?;
+        }
+        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o000))?;
+        // Root reads everything, so there is nothing to test then.
+        let is_root = fs::read_dir(root.join("b")).is_ok();
+        let result = listed(&root, &Files::start(&root)?);
+        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o700))?;
+        fs::remove_dir_all(&root)?;
+        let (found, complete) = result?;
+        if !is_root {
+            assert_eq!(found, ["a", "c"]);
+            assert!(!complete);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_comes_in_batches_and_stops_at_its_limit_and_when_dropped() -> TestResult {
+        let root = directory("files-limit")?;
+        for index in 0..=BATCH {
+            fs::write(root.join(format!("{index:04}")), "")?;
+        }
+        for (most, sizes, whole) in [
+            (BATCH + 1, vec![BATCH, 1], true),
+            (BATCH, vec![BATCH], false),
+        ] {
+            let (sender, events) = mpsc::sync_channel(QUEUE);
+            list(&root, most, &sender, &AtomicBool::new(false))?;
+            drop(sender);
+            let (mut found, mut end) = (Vec::new(), None);
+            for event in events {
+                match event {
+                    Listed::Files(paths) => found.push(paths.len()),
+                    Listed::Finished { complete } => end = Some(complete),
+                }
+            }
+            assert_eq!((found, end), (sizes, Some(whole)));
+        }
+
+        // The queue is full from the start, so the thread waits until its reader is dropped.
+        let (sender, events) = mpsc::sync_channel(1);
+        sender.send(Listed::Files(Vec::new()))?;
+        let canceled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&canceled);
+        let files = Files { events, canceled };
+        let from = root.clone();
+        let thread = thread::spawn(move || {
+            let stopped = list(&from, MAX_FILES, &sender, &stop).is_err();
+            stopped && stop.load(Ordering::Relaxed)
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!thread.is_finished());
+        drop(files);
+        assert!(thread.join().is_ok_and(|stopped| stopped));
         fs::remove_dir_all(root)?;
         Ok(())
     }
