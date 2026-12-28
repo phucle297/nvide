@@ -16,7 +16,7 @@ P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe ha
 
 - The core stores a session: open documents, tabs, windows, the primary cursor and scroll position of each tab, the explorer, and text that was not saved. Terminals and undo history are not stored.
 - A session belongs to the directory NVide was started for, or to the single file it was started with. A directory session is restored at every start. A single-file session exists for recovery only, so a normal exit removes it.
-- The session is stored one second after the last key, at most ten seconds after the first unstored one, and when the UI disconnects. It is a snapshot, not a log: a crash can lose the text typed since the last snapshot. Unsaved text over 16 MiB is not stored.
+- The session is stored one second after the last key, at most ten seconds after the first unstored one, and when the UI disconnects. It is a snapshot, not a log: a crash can lose the text typed since the last snapshot. Unsaved text over 16 MiB is not stored. ADR-0029 replaces this rule and adds a log, so that no answered edit is lost.
 - `:q!` and `:qa!` discard text, so the session they leave behind does not contain it.
 - Storing does not wait for the disk, because a flush can take over a second while a build runs and would block typing. A power loss can therefore cost more than a crash.
 - Saving a file waits for the disk, but the saves of one request wait at most two seconds together, because the UI restarts a core that is silent for five. After that the new content replaces the file, the message says the disk is still writing, and a power loss in that time can cost the file. If the disk then reports an error, NVide reports it and the text counts as unsaved again.

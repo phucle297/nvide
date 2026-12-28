@@ -583,8 +583,11 @@ impl ApplicationHandler for App {
                         self.version = 0;
                         self.text.clear();
                         self.open_first_view(event_loop);
-                        let status =
-                            format!("Core restarted, the last seconds may be lost: {error}");
+                        let report = self.view.as_ref().map(|view| view.message.as_str());
+                        let status = match report.filter(|report| !report.is_empty()) {
+                            Some(report) => format!("Core restarted: {report}"),
+                            None => format!("Core restarted: {error}"),
+                        };
                         self.set_status(Some(status));
                     }
                 }

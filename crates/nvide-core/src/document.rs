@@ -1,6 +1,6 @@
 //! One buffer and the local file behind it.
 
-use nvide_buffer::{Buffer, BufferError, EditBatch, EditOutcome, RopeBuffer, UndoNodeId};
+use nvide_buffer::{Buffer, BufferError, Edit, EditBatch, EditOutcome, RopeBuffer, UndoNodeId};
 use std::{
     fmt,
     fs::{self, OpenOptions},
@@ -74,6 +74,8 @@ pub struct Document {
     saved_node: Option<UndoNodeId>,
     /// The answer of a disk that was too slow to wait for when the document was saved.
     unconfirmed: Option<Unconfirmed>,
+    /// What changed the text since `take_edits`.
+    edits: Vec<Edit>,
 }
 
 impl Default for Document {
@@ -85,6 +87,7 @@ impl Default for Document {
             node: UndoNodeId::default(),
             saved_node: Some(UndoNodeId::default()),
             unconfirmed: None,
+            edits: Vec::new(),
         }
     }
 }
@@ -141,7 +144,9 @@ impl Document {
     }
 
     pub fn apply(&mut self, batch: EditBatch) -> Result<EditOutcome, BufferError> {
+        let edits = batch.edits.clone();
         let outcome = self.buffer.apply_batch(batch)?;
+        self.edits.extend(edits);
         self.node = outcome.node;
         Ok(outcome)
     }
@@ -151,13 +156,19 @@ impl Document {
         if !self.is_dirty() {
             return self.apply(batch);
         }
+        let edits = batch.edits.clone();
         let outcome = self.buffer.amend_batch(batch)?;
+        self.edits.extend(edits);
         self.node = outcome.node;
         Ok(outcome)
     }
 
     pub fn undo(&mut self) -> Result<EditOutcome, BufferError> {
+        let undone = self.node;
         let outcome = self.buffer.undo()?;
+        if let Some((_, inverse)) = self.buffer.node_edits(undone) {
+            self.edits.extend_from_slice(inverse);
+        }
         self.node = outcome.node;
         Ok(outcome)
     }
@@ -166,8 +177,16 @@ impl Document {
     pub fn redo(&mut self) -> Result<EditOutcome, BufferError> {
         let newest = self.buffer.redo_choices().last().copied();
         let outcome = self.buffer.redo(newest)?;
+        if let Some((forward, _)) = self.buffer.node_edits(outcome.node) {
+            self.edits.extend_from_slice(forward);
+        }
         self.node = outcome.node;
         Ok(outcome)
+    }
+
+    /// The edits since the last call. Applied in order, they turn the text of then into this one.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.edits)
     }
 
     /// Whether the file no longer holds what this document last read or wrote.
@@ -355,7 +374,7 @@ fn sync_directory(_directory: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvide_buffer::{CursorSnapshot, Edit};
+    use nvide_buffer::CursorSnapshot;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,

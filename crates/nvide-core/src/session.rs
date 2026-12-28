@@ -1,19 +1,26 @@
-//! What a project looked like, kept so it can be opened again (ADR-0028).
+//! What a project looked like, kept so it can be opened again (ADR-0028), and the edits made since
+//! (ADR-0029).
 
 use crate::{
     document::{write_atomically, Fingerprint},
     layout::{Layout, WindowId},
 };
+use nvide_buffer::{Buffer, CursorSnapshot, Edit, EditBatch, RopeBuffer};
 use nvide_ipc::FileLock;
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const HEADER: &str = "nvide-session 1";
+const LOG_HEADER: &str = "nvide-log 1";
+/// A record starts with its length and a hash of that, in 16 digits each.
+const PREFIX: usize = 32;
+const HASH: usize = 16;
 /// Splits can nest no deeper in a file than any screen allows.
 const MAX_DEPTH: usize = 64;
 /// How often and how long to wait for an editor that is just closing.
@@ -63,11 +70,18 @@ pub struct Store {
     _lock: FileLock,
     /// The content last written, so an unchanged session is not written again.
     written: Option<u64>,
+    /// Continues the session last written. Without it nothing can be logged.
+    log: Option<fs::File>,
+    logged: usize,
 }
 
 pub enum Found {
     Nothing,
-    Session(Session),
+    Session {
+        session: Session,
+        /// Where a log is kept that could be read only in part.
+        damaged_log: Option<PathBuf>,
+    },
     /// The file cannot be used and is kept at this path.
     Damaged(PathBuf),
 }
@@ -84,6 +98,8 @@ impl Store {
                     file: directory.join(name),
                     _lock: lock,
                     written: None,
+                    log: None,
+                    logged: 0,
                 }));
             }
             thread::sleep(LOCK_WAIT);
@@ -97,33 +113,227 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
             Err(error) => return Err(error),
         };
-        if let Some(session) = std::str::from_utf8(&bytes).ok().and_then(decode) {
-            return Ok(Found::Session(session));
+        let log = match fs::read(self.log_file()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            log => log?,
+        };
+        if let Some(mut session) = std::str::from_utf8(&bytes).ok().and_then(decode) {
+            let damaged = replay(&mut session, hash(&bytes), &log).is_err();
+            return Ok(Found::Session {
+                session,
+                damaged_log: damaged.then(|| self.keep_damaged_log()).transpose()?,
+            });
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let seconds = now.unwrap_or_default().as_secs();
-        let kept = self.file.with_extension(format!("damaged-{seconds}"));
+        if !log.is_empty() {
+            self.keep_damaged_log()?;
+        }
+        let kept = self.file.with_extension(damaged_name());
         fs::rename(&self.file, &kept)?;
         Ok(Found::Damaged(kept))
     }
 
+    fn log_file(&self) -> PathBuf {
+        self.file.with_extension("log")
+    }
+
+    fn keep_damaged_log(&self) -> io::Result<PathBuf> {
+        let kept = self.file.with_extension(format!("log.{}", damaged_name()));
+        fs::rename(self.log_file(), &kept)?;
+        Ok(kept)
+    }
+
+    /// Stores a session and starts an empty log after it.
     pub fn write(&mut self, session: &Session) -> io::Result<()> {
         let text = encode(session)?;
         let content = hash(text.as_bytes());
-        if self.written != Some(content) {
-            // Typing must not wait for a busy disk. A crash of the editor does not need it either.
-            write_atomically(&self.file, text.as_bytes(), None)?;
-            self.written = Some(content);
+        if self.written == Some(content) && self.log.is_some() && self.logged == 0 {
+            return Ok(());
         }
+        self.log = None;
+        // Typing must not wait for a busy disk. A crash of the editor does not need it either.
+        write_atomically(&self.file, text.as_bytes(), None)?;
+        self.written = Some(content);
+        // Until here the old log continues another session, so a crash in between ignores it.
+        let mut log = fs::File::create(self.log_file())?;
+        log.write_all(log_header(content).as_bytes())?;
+        self.log = Some(log);
+        self.logged = 0;
         Ok(())
     }
 
-    pub fn remove(self) -> io::Result<()> {
-        match fs::remove_file(&self.file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+    /// Hands the edits of one request to the operating system, so they outlive this process.
+    pub fn append(&mut self, edits: &[(usize, Vec<Edit>)]) -> io::Result<()> {
+        // Taken away unless all of the record is written, because nothing may follow half of one.
+        let mut log = self
+            .log
+            .take()
+            .ok_or_else(|| io::Error::other("no session"))?;
+        let record = encode_record(edits);
+        log.write_all(record.as_bytes())?;
+        self.logged += record.len();
+        self.log = Some(log);
+        Ok(())
+    }
+
+    pub fn logged(&self) -> usize {
+        self.logged
+    }
+
+    pub fn remove(mut self) -> io::Result<()> {
+        self.log = None;
+        // The log means nothing without its session, so the session goes first.
+        for file in [self.file.clone(), self.log_file()] {
+            match fs::remove_file(file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn damaged_name() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    format!("damaged-{}", now.unwrap_or_default().as_secs())
+}
+
+struct DamagedLog;
+
+/// Applies the log to the unsaved text of the session whose hash is `content`.
+fn replay(session: &mut Session, content: u64, log: &[u8]) -> Result<(), DamagedLog> {
+    let expected = log_header(content);
+    let Some((header, mut rest)) = log.split_at_checked(expected.len()) else {
+        // A crash can leave a log that was just begun.
+        return if expected.as_bytes().starts_with(log) {
+            Ok(())
+        } else {
+            Err(DamagedLog)
+        };
+    };
+    if header != expected.as_bytes() {
+        // A crash can also leave the log of the session before.
+        let other = header
+            .strip_prefix(LOG_HEADER.as_bytes())
+            .and_then(|rest| std::str::from_utf8(rest.get(1..=HASH)?).ok())
+            .and_then(|other| u64::from_str_radix(other, 16).ok());
+        let is_whole = other.is_some_and(|other| header == log_header(other).as_bytes());
+        return if is_whole { Ok(()) } else { Err(DamagedLog) };
+    }
+    let mut buffers = BTreeMap::new();
+    let mut result = Ok(());
+    // Less than a whole record is what a crash leaves of a request that was not answered.
+    while rest.len() >= PREFIX {
+        let (prefix, after) = rest.split_at(PREFIX);
+        let Some(len) = record_len(prefix) else {
+            result = Err(DamagedLog);
+            break;
+        };
+        if after.len() < len.saturating_add(HASH) {
+            break;
+        }
+        let (body, after) = after.split_at(len);
+        let (check, after) = after.split_at(HASH);
+        let edits = (check == format!("{:016x}", hash(body)).as_bytes())
+            .then(|| decode_record(body))
+            .flatten();
+        let applied = edits.and_then(|edits| apply(session, &mut buffers, edits));
+        if applied.is_none() {
+            result = Err(DamagedLog);
+            break;
+        }
+        rest = after;
+    }
+    for (id, buffer) in buffers {
+        let document = session.documents.get_mut(&id);
+        if let Some(unsaved) = document.and_then(|document| document.unsaved.as_mut()) {
+            unsaved.text = buffer.text();
         }
     }
+    result
+}
+
+/// Names the session that a log continues, with a check.
+fn log_header(content: u64) -> String {
+    let content = format!("{content:016x}");
+    format!("{LOG_HEADER} {content} {:016x}\n", hash(content.as_bytes()))
+}
+
+fn record_len(prefix: &[u8]) -> Option<usize> {
+    let (len, check) = prefix.split_at(PREFIX / 2);
+    if check != format!("{:016x}", hash(len)).as_bytes() {
+        return None;
+    }
+    usize::from_str_radix(std::str::from_utf8(len).ok()?, 16).ok()
+}
+
+fn apply(
+    session: &Session,
+    buffers: &mut BTreeMap<usize, RopeBuffer>,
+    edits: Vec<(usize, Vec<Edit>)>,
+) -> Option<()> {
+    for (id, edits) in edits {
+        let unsaved = session.documents.get(&id)?.unsaved.as_ref()?;
+        let buffer = buffers
+            .entry(id)
+            .or_insert_with(|| RopeBuffer::new(&unsaved.text));
+        buffer
+            .apply_batch(EditBatch {
+                edits,
+                before: CursorSnapshot::default(),
+                after: CursorSnapshot::default(),
+            })
+            .ok()?;
+    }
+    Some(())
+}
+
+fn encode_record(edits: &[(usize, Vec<Edit>)]) -> String {
+    let mut body = String::new();
+    put_number(&mut body, edits.len());
+    for (id, edits) in edits {
+        put_number(&mut body, *id);
+        put_number(&mut body, edits.len());
+        for edit in edits {
+            match edit {
+                Edit::Insert { at, text } => {
+                    put(&mut body, "insert");
+                    put_number(&mut body, *at);
+                    put(&mut body, text);
+                }
+                Edit::Delete { range } => {
+                    put(&mut body, "delete");
+                    put_number(&mut body, range.start);
+                    put_number(&mut body, range.end);
+                }
+            }
+        }
+    }
+    let len = format!("{:016x}", body.len());
+    let check = hash(len.as_bytes());
+    format!("{len}{check:016x}{body}{:016x}", hash(body.as_bytes()))
+}
+
+fn decode_record(body: &[u8]) -> Option<Vec<(usize, Vec<Edit>)>> {
+    let mut values = Values(std::str::from_utf8(body).ok()?);
+    let mut record = Vec::new();
+    for _ in 0..values.number()? {
+        let id = values.number()?;
+        let mut edits = Vec::new();
+        for _ in 0..values.number()? {
+            edits.push(match values.next()? {
+                "insert" => Edit::Insert {
+                    at: values.number()?,
+                    text: values.next()?.to_owned(),
+                },
+                "delete" => Edit::Delete {
+                    range: values.number()?..values.number()?,
+                },
+                _ => return None,
+            });
+        }
+        record.push((id, edits));
+    }
+    values.0.is_empty().then_some(record)
 }
 
 /// Unsaved text can be private, so only the user may look inside.
@@ -392,6 +602,67 @@ mod tests {
         Ok(())
     }
 
+    /// The text of document 4 after recovery, and whether the log was damaged.
+    fn recovered(log: &[u8]) -> Result<(String, bool), Box<dyn std::error::Error>> {
+        let mut session = session();
+        let content = hash(encode(&session)?.as_bytes());
+        let damaged = replay(&mut session, content, log).is_err();
+        let unsaved = session.documents.remove(&4).and_then(|d| d.unsaved);
+        Ok((unsaved.ok_or("no unsaved text")?.text, damaged))
+    }
+
+    #[test]
+    fn a_log_gives_back_every_whole_record_and_no_damage_goes_unnoticed() -> TestResult {
+        let insert = |at, text: &str| Edit::Insert {
+            at,
+            text: text.to_owned(),
+        };
+        let delete = Edit::Delete { range: 0..2 };
+        let requests = [
+            vec![(4, vec![insert(0, "é"), insert(1, "1:")])],
+            vec![(4, vec![delete, insert(0, "z")])],
+        ];
+        let texts = ["λ 3:x\r\n", "é1:λ 3:x\r\n", "z:λ 3:x\r\n"];
+        let content = hash(encode(&session())?.as_bytes());
+        let mut log = log_header(content).into_bytes();
+        let mut ends = vec![log.len()];
+        for request in &requests {
+            log.extend(encode_record(request).into_bytes());
+            ends.push(log.len());
+        }
+        for cut in 0..=log.len() {
+            let whole = ends.iter().filter(|end| **end <= cut).count();
+            let expected = texts[whole.saturating_sub(1)];
+            assert_eq!(
+                recovered(&log[..cut])?,
+                (expected.to_owned(), false),
+                "{cut}"
+            );
+        }
+        for at in 0..log.len() {
+            let mut changed = log.clone();
+            changed[at] ^= 1;
+            let (text, damaged) = recovered(&changed)?;
+            let whole = ends.iter().filter(|end| **end <= at).count();
+            assert_eq!(
+                (text.as_str(), damaged),
+                (texts[whole.saturating_sub(1)], true),
+                "{at}"
+            );
+        }
+
+        // The log of another session is old, and edits that do not fit are damage.
+        let old = [log_header(7).as_bytes(), &log[ends[0]..]].concat();
+        assert_eq!(recovered(&old)?, (texts[0].to_owned(), false));
+        assert!(recovered(b"something else")?.1);
+        for wrong in [(4, vec![insert(99, "a")]), (1, vec![insert(0, "a")])] {
+            let mut log = log[..ends[0]].to_vec();
+            log.extend(encode_record(&[wrong]).into_bytes());
+            assert_eq!(recovered(&log)?, (texts[0].to_owned(), true));
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_session_the_workspace_could_not_show_is_refused() -> TestResult {
         let break_it: [fn(&mut Session); 7] = [
@@ -438,7 +709,10 @@ mod tests {
 
         assert!(matches!(store.read()?, Found::Nothing));
         store.write(&session())?;
-        assert!(matches!(store.read()?, Found::Session(found) if found == session()));
+        assert!(matches!(
+            store.read()?,
+            Found::Session { session: found, damaged_log: None } if found == session()
+        ));
         fs::write(&store.file, "nvide-session 1 junk")?;
         let Found::Damaged(kept) = store.read()? else {
             return Err("a damaged session was accepted".into());

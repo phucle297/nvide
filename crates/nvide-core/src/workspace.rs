@@ -2,7 +2,7 @@
 
 use crate::{
     config::{Action, Config, Event, Lookup, Output, Raised},
-    document::{Document, DocumentError},
+    document::{Document, DocumentError, Fingerprint},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
@@ -22,6 +22,9 @@ use std::{
 };
 
 type DocumentId = usize;
+/// What a stored session must agree with before edits can be logged for it: the path, the file
+/// content, and whether there is unsaved text.
+type Basis = Vec<(DocumentId, Option<PathBuf>, Option<Fingerprint>, bool)>;
 
 /// Bounds one view message well below the NRPC payload limit.
 const MAX_ROWS: u16 = 1_000;
@@ -41,7 +44,8 @@ const STORE_AT_LATEST: Duration = Duration::from_secs(10);
 const DISK_PATIENCE: Duration = Duration::from_secs(2);
 /// How soon to ask again whether a slow disk has finished.
 const DISK_RECHECK: Duration = Duration::from_secs(1);
-/// Longer unsaved text is not copied into the session.
+/// The session of more unsaved text than this is not written again just because time passed. A log
+/// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
 /// The smallest window a split may leave, including its header.
@@ -99,6 +103,8 @@ pub struct Workspace {
     /// Where sessions are kept, until the first request tells which one is ours.
     sessions: Option<PathBuf>,
     store: Option<Store>,
+    /// The basis of the stored session. Empty when changes are not protected.
+    stored: Basis,
     /// The session of a single file is only for recovery, so a normal exit removes it.
     keep_session: bool,
     /// When the first and the last key came that the stored session does not know.
@@ -135,6 +141,7 @@ impl Default for Workspace {
             exit: false,
             sessions: None,
             store: None,
+            stored: Basis::new(),
             keep_session: false,
             unstored: None,
             unsaved_since: None,
@@ -783,7 +790,18 @@ impl Workspace {
                 self.store = Some(store);
                 match found {
                     Found::Nothing => {}
-                    Found::Session(session) => self.restore(session),
+                    Found::Session {
+                        session,
+                        damaged_log,
+                    } => {
+                        self.restore(session);
+                        if let Some(kept) = damaged_log {
+                            self.report(&format!(
+                                "the last changes could not be read and are kept in {}",
+                                kept.display()
+                            ));
+                        }
+                    }
                     Found::Damaged(kept) => self.report(&format!(
                         "the last session was damaged and is kept as {}",
                         kept.display()
@@ -865,9 +883,7 @@ impl Workspace {
     /// Describes the workspace. `discard` leaves out text that was never saved.
     fn session(&self, discard: bool) -> Session {
         let documents = self.documents.iter().map(|(id, document)| {
-            let keep = document.is_dirty()
-                && !discard
-                && document.buffer().len_bytes() <= MAX_STORED_BYTES;
+            let keep = document.is_dirty() && !discard;
             let saved = SavedDocument {
                 path: document.path().map(Path::to_owned),
                 unsaved: keep.then(|| Unsaved {
@@ -902,14 +918,63 @@ impl Workspace {
         }
     }
 
+    /// Makes the changes of this request outlive the core before it is answered (ADR-0029).
+    fn protect(&mut self) {
+        let documents = self.documents.iter_mut();
+        let edits = documents.filter_map(|(id, document)| {
+            let edits = document.take_edits();
+            (document.is_dirty() && !edits.is_empty()).then_some((*id, edits))
+        });
+        let edits: Vec<_> = edits.collect();
+        if self.store.is_none() {
+            return;
+        }
+        let same = self.basis() == self.stored;
+        let logged = self.store.as_mut().is_some_and(|store| {
+            same && (edits.is_empty() || store.append(&edits).is_ok())
+                && store.logged() <= MAX_STORED_BYTES
+        });
+        if !logged {
+            self.write_session();
+        }
+    }
+
+    fn basis(&self) -> Basis {
+        let documents = self.documents.iter();
+        documents
+            .map(|(id, document)| {
+                let path = document.path().map(Path::to_owned);
+                (*id, path, document.on_disk(), document.is_dirty())
+            })
+            .collect()
+    }
+
+    fn write_session(&mut self) {
+        let session = self.session(false);
+        self.stored = Basis::new();
+        match self.store.as_mut().map(|store| store.write(&session)) {
+            Some(Ok(())) => self.stored = self.basis(),
+            Some(Err(error)) => {
+                let problem = format!("changes are not protected: {error}");
+                if !self.message.contains(&problem) {
+                    self.report(&problem);
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Writes what the stored session does not know yet.
     pub fn store_session(&mut self) {
         if self.unstored.take().is_none() {
             return;
         }
-        let session = self.session(false);
-        if let Some(Err(error)) = self.store.as_mut().map(|store| store.write(&session)) {
-            self.report(&format!("session not stored: {error}"));
+        let documents = self.documents.values();
+        let unsaved = documents
+            .filter(|document| document.is_dirty())
+            .map(|document| document.buffer().len_bytes());
+        if unsaved.sum::<usize>() <= MAX_STORED_BYTES {
+            self.write_session();
         }
     }
 
@@ -1184,6 +1249,7 @@ impl Workspace {
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
         let wait = self.work_when_due();
+        self.protect();
         let mut panes = Vec::new();
         // First, because a terminal that ended gives its rows back.
         let terminal = self.view_terminal(trace_id);
@@ -1558,9 +1624,11 @@ mod tests {
         let real = directory.join("b.rs").display().to_string();
         for run in 1..=20_u64 {
             let mut seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let mut workspace = Workspace::default();
+            let state = directory.join("state");
+            let mut workspace = start(&state);
             open(&mut workspace, &directory);
             open(&mut workspace, &directory.join("a.rs"));
+            let mut exited = false;
             let (mut pressed, mut in_command) = (Vec::new(), false);
             for _ in 0..150 {
                 let size = ViewSize {
@@ -1596,6 +1664,7 @@ mod tests {
                     ctrl,
                 });
                 in_command = view.mode == Mode::Command;
+                exited |= view.exit;
                 for pane in &view.panes {
                     let room = usize::from(pane.rows.saturating_sub(1));
                     let width = usize::from(pane.columns);
@@ -1610,6 +1679,21 @@ mod tests {
                     assert!(fits, "run {run}: {pane:?} in {size:?} after {pressed:?}");
                 }
             }
+            let texts = |workspace: &Workspace| -> Vec<_> {
+                let documents = workspace.documents.values();
+                documents
+                    .map(|d| (d.is_dirty(), d.buffer().text()))
+                    .collect()
+            };
+            if !exited {
+                // Nothing stores the session on the way out, as when the core is killed.
+                let before = texts(&workspace);
+                workspace.store = None;
+                let mut recovered = start(&state);
+                open(&mut recovered, &directory);
+                assert_eq!(texts(&recovered), before, "run {run} after {pressed:?}");
+            }
+            let _ = fs::remove_dir_all(&state);
             for document in workspace.documents.values_mut() {
                 while document.undo().is_ok() {}
                 let undone = document.buffer().text();

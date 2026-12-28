@@ -265,6 +265,73 @@ fn a_killed_core_gives_unsaved_text_back() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn no_answered_key_is_lost_whenever_the_core_is_killed() -> Result<(), Box<dyn Error>> {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let state = directory.join(format!("state-any-time-{}", std::process::id()));
+    let size = schema::ViewSize {
+        rows: 5,
+        columns: 1_000,
+    };
+    let mut allowed = vec![String::new()];
+    for round in 0..12_u64 {
+        let endpoint = test_endpoint(&format!("any-time-{round}"))?;
+        let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+        let mut child = core_command_with_state(&endpoint, directory, &state).spawn()?;
+        let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+        let view = client.view(&schema::ViewRequest {
+            trace_id: 1,
+            size,
+            close: false,
+        })?;
+        let mut text = view.panes[0].lines[0].clone();
+        assert!(allowed.contains(&text), "{text:?} is not in {allowed:?}");
+        let killer = std::thread::spawn(move || {
+            // From during the first key to after the last one.
+            std::thread::sleep(Duration::from_millis(round * 4));
+            child.kill().and_then(|()| child.wait())
+        });
+        for index in 0..40_u8 {
+            // One key in five undoes, which is logged like any other edit.
+            let undo = index % 5 == 4;
+            let letter = char::from(b'a' + index % 26);
+            let next = if undo {
+                text[..text.len() - 1].to_owned()
+            } else {
+                format!("{text}{letter}")
+            };
+            allowed = vec![text.clone(), next.clone()];
+            let mut key = |code, text: String| {
+                client.key(&schema::KeyRequest {
+                    trace_id: 1,
+                    size,
+                    code,
+                    text,
+                    ctrl: false,
+                })
+            };
+            let typed = if undo {
+                "u".to_owned()
+            } else {
+                format!("A{letter}")
+            };
+            if key(schema::KeyCode::Text, typed).is_err() {
+                break;
+            }
+            // Answered, so from here on only this text may come back.
+            text = next;
+            allowed = vec![text.clone()];
+            if key(schema::KeyCode::Escape, String::new()).is_err() {
+                break;
+            }
+        }
+        killer.join().map_err(|_| "the killer failed")??;
+    }
+    assert!(!allowed[0].is_empty(), "nothing was typed in time");
+    std::fs::remove_dir_all(state)?;
+    Ok(())
+}
+
+#[test]
 fn a_terminal_that_cannot_start_is_reported() -> Result<(), Box<dyn Error>> {
     let endpoint = test_endpoint("no-terminal")?;
     let listener = nvide_ipc::LocalListener::bind(&endpoint)?;

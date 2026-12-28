@@ -188,6 +188,12 @@ impl RopeBuffer {
         self.nodes.get(node).map(|node| node.timestamp)
     }
 
+    /// The edits that redo and undo a node, in the order they apply.
+    pub fn node_edits(&self, node: UndoNodeId) -> Option<(&[Edit], &[Edit])> {
+        let node = self.nodes.get(node)?;
+        Some((&node.forward, &node.inverse))
+    }
+
     pub fn char_at(&self, offset: usize) -> Option<char> {
         self.rope.get_char(offset)
     }
