@@ -21,7 +21,7 @@ use nvide_ipc::schema::{
     ColoredSpan, EditorView, FileEdit, GitAction, KeyCode, KeyRequest, Mode, OpenRequest, Pane,
     Place, Question, Severity, Span, Style, ViewRequest, ViewSize,
 };
-use nvide_search::Match;
+use nvide_search::{Files, Match};
 use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
     collections::BTreeMap,
@@ -350,7 +350,7 @@ impl Workspace {
         match key {
             // The keys of an entry must not complete an operator.
             Key::Ctrl('P') if normal && !self.tab().editor.is_mid_command() => {
-                self.palette = Some(Palette::default());
+                self.open_palette();
             }
             Key::Ctrl('w') if normal => self.choosing_window = true,
             Key::Ctrl('e') if normal => self.toggle_explorer(),
@@ -383,6 +383,18 @@ impl Workspace {
         }
     }
 
+    fn open_palette(&mut self) {
+        let root = std::path::absolute(&self.project).unwrap_or_else(|_| self.project.clone());
+        let walk = match Files::start(&root) {
+            Ok(walk) => Some(walk),
+            Err(error) => {
+                self.message = format!("no files: {error}");
+                None
+            }
+        };
+        self.palette = Some(Palette::new(root, walk));
+    }
+
     fn follow_palette(&mut self, choice: palette::Choice) {
         match choice {
             palette::Choice::None => {}
@@ -397,6 +409,11 @@ impl Workspace {
                 for key in keys {
                     self.press_unmapped(key);
                 }
+            }
+            palette::Choice::Open(path) => {
+                self.palette = None;
+                self.hover = None;
+                self.open_path(&path);
             }
             palette::Choice::Close => self.palette = None,
         }
@@ -2117,6 +2134,8 @@ impl Workspace {
             panes.push(shown);
         }
         panes.extend(bottom.map(|(pane, _)| pane));
+        // Also without room for the palette, because the walk goes on.
+        let walking = self.palette.as_mut().is_some_and(Palette::poll);
         if let Some(palette) = self.view_palette() {
             for pane in &mut panes {
                 pane.cursors.clear();
@@ -2130,7 +2149,8 @@ impl Workspace {
         });
         let language = self.language.as_ref().map_or(0, Servers::refresh_ms);
         let git = self.git.as_ref().map_or(0, Git::refresh_ms);
-        for wait in [wait, language, git] {
+        let palette = if walking { REFRESH_MS } else { 0 };
+        for wait in [wait, language, git, palette] {
             refresh_ms = match (refresh_ms, wait) {
                 (0, wait) => wait,
                 (refresh_ms, 0) => refresh_ms,
@@ -2868,7 +2888,8 @@ mod tests {
         let before = open(&mut workspace, &directory);
         let toggle = |workspace: &mut Workspace| send(workspace, KeyCode::Text, "P", true);
 
-        let view = toggle(&mut workspace);
+        toggle(&mut workspace);
+        let view = walked(&mut workspace, SIZE)?;
         let (palette, below) = view.panes.split_last().ok_or("no panes")?;
         assert_eq!(palette.header, " commands (34) ");
         let place = (palette.row, palette.column, palette.rows, palette.columns);
@@ -2899,6 +2920,48 @@ mod tests {
         press(&mut workspace, KeyCode::Text, "d");
         assert_eq!(toggle(&mut workspace).panes.len(), 1);
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// Asks as often as the answers want, until the walk of the palette ended.
+    fn walked(workspace: &mut Workspace, size: ViewSize) -> Result<EditorView, String> {
+        for _ in 0..2_000 {
+            let view = workspace.view(&ViewRequest {
+                trace_id: 3,
+                size,
+                close: false,
+            });
+            if view.refresh_ms == 0 {
+                return Ok(view);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("the walk did not end".to_owned())
+    }
+
+    #[test]
+    fn the_palette_opens_files_of_the_project() -> TestResult {
+        let (state, project) = project("workspace-palette-files")?;
+        let mut workspace = Workspace::default();
+        open(&mut workspace, &project);
+        send(&mut workspace, KeyCode::Text, "P", true);
+        press(&mut workspace, KeyCode::Text, "b.tx");
+        // The walk is followed to its end without room for the palette.
+        let size = ViewSize {
+            rows: 1,
+            columns: 81,
+        };
+        walked(&mut workspace, size)?;
+        assert!(workspace.palette.as_mut().is_some_and(|p| !p.poll()));
+        let view = poll(&mut workspace);
+        let palette = view.panes.last().ok_or("no panes")?;
+        assert_eq!(palette.header, " commands and files: b.tx (1) ");
+        assert_eq!(palette.lines, ["b.txt"]);
+
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert_eq!((view.title.as_str(), view.panes.len()), ("b.txt", 2));
+        assert!(workspace.palette.is_none() && workspace.focus == Focus::Text);
+        fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
 
