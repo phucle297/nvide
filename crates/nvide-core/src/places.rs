@@ -105,6 +105,17 @@ impl Places {
         self.search.is_some()
     }
 
+    /// Shows other places under the same title.
+    pub fn replace(&mut self, found: Vec<Match>) {
+        self.found = found;
+        self.selected = self.selected.min(self.found.len().saturating_sub(1));
+    }
+
+    /// Whether this is the list that was made with `title`.
+    pub fn is_list(&self, title: &str) -> bool {
+        self.query.is_empty() && self.title == title
+    }
+
     pub fn title(&self) -> String {
         let more = match (self.is_searching(), self.complete) {
             (true, _) => ", searching",

@@ -6,8 +6,8 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    Diagnostic, FileEdit, LanguageAction, LanguageCommand, LanguageEvent, Place, Question,
-    ServerState, Severity, TextEdit,
+    Completion, Diagnostic, FileEdit, LanguageAction, LanguageCommand, LanguageEvent, Place,
+    Question, ServerState, Severity, TextEdit,
 };
 use nvide_syntax::Language;
 use std::{
@@ -22,6 +22,7 @@ use std::{
 
 /// A host that takes longer than this is lost. Only the background thread waits for it.
 const PATIENCE: Duration = Duration::from_secs(5);
+const MAX_PROBLEMS: usize = 10_000;
 /// How often the host is asked for news: soon after some, and seldom when nothing happens.
 const SHORTEST_WAIT: Duration = Duration::from_millis(20);
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
@@ -52,6 +53,12 @@ pub enum News {
     Places(Question, Vec<Place>),
     Text(String),
     Edits(Question, Vec<FileEdit>),
+    Completions {
+        incomplete: bool,
+        items: Vec<Completion>,
+    },
+    /// `problems` or the marks changed.
+    Problems,
     NoAnswer(String),
 }
 
@@ -79,6 +86,8 @@ pub struct Servers {
     commands: Sender<LanguageCommand>,
     updates: Receiver<Update>,
     sent: BTreeMap<usize, Sent>,
+    /// The last diagnostics of every file, also of those that are not open.
+    problems: BTreeMap<PathBuf, Vec<Diagnostic>>,
     /// Counts over all documents, so an old answer never fits a document that was opened again.
     version: u64,
     busy_until: Instant,
@@ -109,6 +118,7 @@ impl Servers {
             commands,
             updates,
             sent: BTreeMap::new(),
+            problems: BTreeMap::new(),
             version: 0,
             busy_until: Instant::now() + BUSY,
             asked: None,
@@ -217,10 +227,19 @@ impl Servers {
     }
 
     /// Stops waiting for an answer.
-    pub fn cancel(&mut self) {
-        if let Some((id, _)) = self.asked.take() {
-            self.send(0, 0, LanguageAction::Cancel(id));
-        }
+    pub fn cancel(&mut self) -> Option<Question> {
+        let (id, question) = self.asked.take()?;
+        self.send(0, 0, LanguageAction::Cancel(id));
+        Some(question)
+    }
+
+    /// The diagnostics of files that are not open. Those of open ones are in `marks`.
+    pub fn problems(&self) -> impl Iterator<Item = (&Path, &[Diagnostic])> {
+        let open = |path: &Path| self.sent.values().any(|sent| sent.path == path);
+        let files = self.problems.iter();
+        files
+            .map(|(path, list)| (path.as_path(), list.as_slice()))
+            .filter(move |(path, _)| !open(path))
     }
 
     /// Whether this answers the question that waits, which it then no longer does.
@@ -244,6 +263,16 @@ impl Servers {
                     list,
                 }) => {
                     let path = Path::new(&path);
+                    self.problems.remove(path);
+                    let known: usize = self.problems.values().map(Vec::len).sum();
+                    let room = MAX_PROBLEMS.saturating_sub(known);
+                    if !list.is_empty() && room > 0 {
+                        let list = list.iter().take(room).cloned().collect();
+                        self.problems.insert(path.to_owned(), list);
+                    }
+                    if !matches!(news.last(), Some(News::Problems)) {
+                        news.push(News::Problems);
+                    }
                     if let Some(sent) = self.sent.values_mut().find(|sent| sent.path == path) {
                         sent.mark(version, list);
                     }
@@ -252,11 +281,18 @@ impl Servers {
                     name,
                     state,
                     reason,
-                }) => news.push(News::Message(match state {
-                    ServerState::Ready => format!("{name} is ready"),
-                    ServerState::Restarting => format!("{name} starts again: {reason}"),
-                    ServerState::Off => format!("{name} is off: {reason}"),
-                })),
+                }) => {
+                    if state != ServerState::Ready {
+                        // A new server says nothing about a file that became fine meanwhile.
+                        self.problems.clear();
+                        news.push(News::Problems);
+                    }
+                    news.push(News::Message(match state {
+                        ServerState::Ready => format!("{name} is ready"),
+                        ServerState::Restarting => format!("{name} starts again: {reason}"),
+                        ServerState::Off => format!("{name} is off: {reason}"),
+                    }));
+                }
                 Update::Event(LanguageEvent::Places { id, places }) => {
                     let question = self.answered(id);
                     news.extend(question.map(|question| News::Places(question, places)));
@@ -268,11 +304,21 @@ impl Servers {
                     let question = self.answered(id);
                     news.extend(question.map(|question| News::Edits(question, files)));
                 }
+                Update::Event(LanguageEvent::Completions {
+                    id,
+                    incomplete,
+                    items,
+                }) => {
+                    let answered = self.answered(id);
+                    news.extend(answered.map(|_| News::Completions { incomplete, items }));
+                }
                 Update::Event(LanguageEvent::Failure { id, reason }) => {
                     news.extend(self.answered(id).map(|_| News::NoAnswer(reason)));
                 }
                 Update::Restarted(reason) => {
                     self.sent.clear();
+                    self.problems.clear();
+                    news.push(News::Problems);
                     let reason = format!("language servers start again: {reason}");
                     news.push(match self.asked.take() {
                         Some(_) => News::NoAnswer(reason),
@@ -281,6 +327,8 @@ impl Servers {
                 }
                 Update::Off(reason) => {
                     self.sent.clear();
+                    self.problems.clear();
+                    news.push(News::Problems);
                     let reason = format!("language servers are off: {reason}");
                     news.push(match self.asked.take() {
                         Some(_) => News::NoAnswer(reason),

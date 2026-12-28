@@ -212,6 +212,7 @@ enum Question {
   hover @2;
   rename @3;
   format @4;
+  complete @5;
 }
 
 struct LanguageRequest {
@@ -251,6 +252,17 @@ struct FileEdit {
   edits @3 :List(TextEdit);
 }
 
+struct Completion {
+  label @0 :Text;
+  detail @1 :Text;
+  # What the typed text is compared with.
+  filter @2 :Text;
+  # Replaces the typed text.
+  edit @3 :TextEdit;
+  # Changes elsewhere, the last place first.
+  others @4 :List(TextEdit);
+}
+
 struct LanguageEvent {
   union {
     diagnostics :group {
@@ -279,6 +291,12 @@ struct LanguageEvent {
     edits :group {
       id @12 :UInt64;
       files @13 :List(FileEdit);
+    }
+    completions :group {
+      id @14 :UInt64;
+      # More typing can bring items that are not here.
+      incomplete @15 :Bool;
+      items @16 :List(Completion);
     }
   }
 }

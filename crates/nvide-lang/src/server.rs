@@ -1,6 +1,7 @@
 use crate::{message, text};
 use nvide_ipc::schema::{
-    Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+    Completion, Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity,
+    TextEdit,
 };
 use ropey::Rope;
 use serde_json::{json, Value};
@@ -38,6 +39,8 @@ const FIRST_QUESTION: u64 = 2;
 const MAX_PLACES: usize = 5_000;
 const MAX_PLACE_CHARS: usize = 300;
 const MAX_HOVER_CHARS: usize = 20_000;
+const MAX_COMPLETIONS: usize = 1_000;
+const MAX_LABEL_CHARS: usize = 300;
 /// Bounds the changes of one answer well below the NRPC payload limit.
 const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -49,6 +52,8 @@ pub struct Program {
     pub languages: &'static [(&'static str, &'static str)],
     pub path: Result<PathBuf, String>,
     pub arguments: Vec<OsString>,
+    /// The `initializationOptions` of the protocol.
+    pub options: Value,
 }
 
 impl Program {
@@ -60,6 +65,7 @@ impl Program {
                 languages: &[("rs", "rust")],
                 path: find("rust-analyzer"),
                 arguments: Vec::new(),
+                options: Value::Null,
             },
             Self {
                 name: "typescript-language-server",
@@ -75,6 +81,8 @@ impl Program {
                 ],
                 path: find("typescript-language-server"),
                 arguments: vec!["--stdio".into()],
+                // NVide does not ask for the import that such a suggestion needs.
+                options: json!({"preferences": {"includeCompletionsForModuleExports": false}}),
             },
         ]
     }
@@ -128,6 +136,8 @@ struct Document {
 struct Asked {
     server: usize,
     question: Question,
+    document: u64,
+    offset: u64,
     uri: String,
     changes: u64,
 }
@@ -249,6 +259,7 @@ impl Host {
         offset: u64,
         name: &str,
     ) -> Result<(), String> {
+        let id_of_document = document;
         let document = self.documents.get(&document);
         let document = document.ok_or("no language server takes this file")?;
         let server = &mut self.servers[document.server];
@@ -269,6 +280,7 @@ impl Host {
                 "textDocument/references"
             }
             Question::Hover => "textDocument/hover",
+            Question::Complete => "textDocument/completion",
             Question::Rename => {
                 parameters["newName"] = json!(name);
                 "textDocument/rename"
@@ -291,6 +303,8 @@ impl Host {
         let asked = Asked {
             server: document.server,
             question,
+            document: id_of_document,
+            offset,
             uri: document.uri.clone(),
             changes: self.changes,
         };
@@ -426,6 +440,20 @@ impl Host {
             Question::Rename | Question::Format => match self.edits(asked, result) {
                 Ok(files) => LanguageEvent::Edits { id, files },
                 Err(reason) => LanguageEvent::Failure { id, reason },
+            },
+            Question::Complete => match self.documents.get(&asked.document) {
+                Some(document) if asked.changes == self.changes => {
+                    let (incomplete, items) = completions(&document.text, asked.offset, result);
+                    LanguageEvent::Completions {
+                        id,
+                        incomplete,
+                        items,
+                    }
+                }
+                _ => LanguageEvent::Failure {
+                    id,
+                    reason: "the text changed meanwhile".to_owned(),
+                },
             },
         }
     }
@@ -622,6 +650,96 @@ impl Host {
 }
 
 /// Hover text comes as a string, an object with a value, or a list of those.
+/// The suggestions that fit the text before `offset`, in the order of the server, and whether
+/// there can be more.
+fn completions(content: &Rope, offset: u64, result: &Value) -> (bool, Vec<Completion>) {
+    let mut incomplete = result["isIncomplete"] == true;
+    let list = result.as_array().or_else(|| result["items"].as_array());
+    let mut list: Vec<&Value> = list.into_iter().flatten().collect();
+    let order = |item: &Value| {
+        let key = item["sortText"].as_str().or_else(|| item["label"].as_str());
+        key.unwrap_or_default().to_owned()
+    };
+    list.sort_by_cached_key(|item| order(item));
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for item in list {
+        // An item that does not make sense is left out; the others are still useful.
+        let Some(item) = completion(content, offset, item) else {
+            continue;
+        };
+        bytes += completion_size(&item);
+        if items.len() == MAX_COMPLETIONS || bytes > MAX_EDIT_BYTES {
+            incomplete = true;
+            break;
+        }
+        items.push(item);
+    }
+    (incomplete, items)
+}
+
+/// About how many bytes an item takes in a message.
+pub fn completion_size(item: &Completion) -> usize {
+    let texts = [&item.label, &item.detail, &item.filter, &item.edit.text];
+    let others = item.others.iter().map(|edit| edit.text.len() + 64);
+    texts.iter().map(|text| text.len()).sum::<usize>() + others.sum::<usize>() + 128
+}
+
+fn completion(content: &Rope, offset: u64, item: &Value) -> Option<Completion> {
+    // The second format has placeholders. NVide told the server that it does not know them.
+    if item["insertTextFormat"] == 2 {
+        return None;
+    }
+    let label = item["label"].as_str()?;
+    let place = |at: &Value| {
+        let at = text::from_lsp(content, at)?;
+        Some((content.line_to_char(at.line) + at.column) as u64)
+    };
+    let read = |edit: &Value| {
+        Some(TextEdit {
+            start: place(&edit["range"]["start"])?,
+            end: place(&edit["range"]["end"])?,
+            text: edit["newText"].as_str()?.to_owned(),
+        })
+    };
+    let edit = if item["textEdit"].is_object() {
+        read(&item["textEdit"])?
+    } else {
+        let mut start = usize::try_from(offset).ok()?;
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        while start > 0 && content.get_char(start - 1).is_some_and(is_word) {
+            start -= 1;
+        }
+        TextEdit {
+            start: start as u64,
+            end: offset,
+            text: item["insertText"].as_str().unwrap_or(label).to_owned(),
+        }
+    };
+    let others = item["additionalTextEdits"].as_array();
+    let others = others.into_iter().flatten().map(read);
+    let mut others = others.collect::<Option<Vec<_>>>()?;
+    others.sort_by_key(|edit| (edit.start, edit.end));
+    let mut around: Vec<_> = others.iter().chain([&edit]).collect();
+    around.sort_by_key(|edit| (edit.start, edit.end));
+    let apart = around.windows(2).all(|pair| pair[0].end < pair[1].start);
+    let ordered = around.iter().all(|edit| edit.start <= edit.end);
+    if !(apart && ordered && (edit.start..=edit.end).contains(&offset)) {
+        return None;
+    }
+    others.reverse();
+    let short = |text: &str| text.chars().take(MAX_LABEL_CHARS).collect::<String>();
+    let typed = content.get_slice(edit.start as usize..offset as usize)?;
+    let item = Completion {
+        label: short(label),
+        detail: short(item["detail"].as_str().unwrap_or_default()),
+        filter: short(item["filterText"].as_str().unwrap_or(label)),
+        edit,
+        others,
+    };
+    item.rank(&typed.to_string()).map(|_| item)
+}
+
 fn hover_text(contents: &Value) -> String {
     match contents {
         Value::String(text) => text.clone(),
@@ -708,7 +826,7 @@ impl Server {
         };
         match started {
             Ok((mut process, uri)) => {
-                process.send(initialize(&uri));
+                process.send(initialize(&uri, &self.program.options));
                 self.state = State::Starting(process, Instant::now());
             }
             // Trying again would not help.
@@ -755,18 +873,20 @@ impl Server {
     }
 }
 
-fn initialize(root: &str) -> Value {
+fn initialize(root: &str, options: &Value) -> Value {
     let name = root.rsplit('/').next();
     json!({"jsonrpc": "2.0", "id": INITIALIZE, "method": "initialize", "params": {
         "processId": std::process::id(),
         "clientInfo": {"name": "NVide"},
         "rootUri": root,
+        "initializationOptions": options,
         "workspaceFolders": [{"uri": root, "name": name}],
         "capabilities": {
             "general": {"positionEncodings": ["utf-16"]},
             "textDocument": {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {"versionSupport": true},
+                "completion": {"completionItem": {"snippetSupport": false}},
                 "definition": {},
                 "references": {},
                 "hover": {"contentFormat": ["plaintext"]},

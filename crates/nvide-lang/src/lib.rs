@@ -4,4 +4,4 @@ mod message;
 mod server;
 mod text;
 
-pub use server::{Host, Program};
+pub use server::{completion_size, Host, Program};

@@ -3,9 +3,11 @@
 mod fake_server;
 
 use nvide_ipc::schema::{
-    Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+    Completion, Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity,
+    TextEdit,
 };
 use nvide_lang::{Host, Program};
+use serde_json::Value;
 use std::{
     env, io,
     path::PathBuf,
@@ -22,6 +24,7 @@ fn main() -> TestResult {
     a_server_follows_every_edit()?;
     questions_get_one_answer_or_a_reason()?;
     edits_fit_together_or_are_refused()?;
+    suggestions_that_make_sense_are_kept()?;
     a_restarted_server_knows_the_current_text()?;
     a_server_that_keeps_ending_stays_off()?;
     a_missing_server_is_named_once_and_a_hung_one_never_blocks()
@@ -37,6 +40,7 @@ fn host(arguments: &[&str]) -> io::Result<Host> {
             .chain(arguments)
             .map(Into::into)
             .collect(),
+        options: Value::Null,
     };
     Ok(Host::new(env::temp_dir(), vec![program]))
 }
@@ -227,6 +231,35 @@ fn edits_fit_together_or_are_refused() -> TestResult {
     Ok(())
 }
 
+fn suggestions_that_make_sense_are_kept() -> TestResult {
+    let mut host = host(&[])?;
+    host.open(1, &file("a.txt"), 1, "é\nxy");
+    events(&mut host, 2)?;
+    host.ask(1, 1, Question::Complete, 4, "");
+    let edit = |start, end, text: &str| TextEdit {
+        start,
+        end,
+        text: text.to_owned(),
+    };
+    let item = |label: &str, detail: &str, name: &str, others| Completion {
+        label: label.to_owned(),
+        detail: detail.to_owned(),
+        filter: name.to_owned(),
+        edit: edit(2, 4, name),
+        others,
+    };
+    let expected = LanguageEvent::Completions {
+        id: 1,
+        incomplete: true,
+        items: vec![
+            item("xylophone()", "", "xylophone", vec![edit(0, 0, "use ")]),
+            item("xy_plain", "fn", "xy_plain", Vec::new()),
+        ],
+    };
+    assert_eq!(events(&mut host, 1)?, [expected]);
+    Ok(())
+}
+
 fn a_restarted_server_knows_the_current_text() -> TestResult {
     let mut host = host(&[])?;
     host.open(1, &file("a.txt"), 1, "ab");
@@ -277,6 +310,7 @@ fn a_missing_server_is_named_once_and_a_hung_one_never_blocks() -> TestResult {
         languages: &[("txt", "text")],
         path: Err("missing is not installed".to_owned()),
         arguments: Vec::new(),
+        options: Value::Null,
     };
     let mut missing = Host::new(env::temp_dir(), vec![program]);
     missing.open(1, &file("a.txt"), 1, "");

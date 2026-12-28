@@ -43,6 +43,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 
 - Rename and format return edits for exact versions. The core applies all of them or none, and each document gets one undo node. Files that are not open get a tab first, so nothing is written without `:w`.
 - The host puts the last place first and names the length of the text, so the core can check that every edit fits before it applies the first.
+- A suggestion is a part of the insert session and its undo step. Suggestions with placeholders, or that need an import that the server only names later, are left out.
 - Edits that overlap, leave the workspace, or create, rename, or delete files are refused.
 
 ### Use
@@ -52,10 +53,10 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 | `gd` | go to the definition; several are listed |
 | `gr` | list the references |
 | `K` | show what is known about the symbol until the next key; page keys scroll it |
-| `Ctrl-Space` in insert mode | complete |
+| `Ctrl-Space` in insert mode | list suggestions below the editor; typing narrows them, the arrows or `Ctrl-N` and `Ctrl-P` choose, `Enter` or `Tab` accepts |
 | `:rename name` | rename the symbol under the cursor |
 | `:format` | format the file |
-| `:problems` | show or hide the diagnostics of the project |
+| `:problems` | show or hide the diagnostics of the project, the worst first; the list follows the servers |
 
 ## Alternatives
 

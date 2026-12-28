@@ -82,6 +82,41 @@ pub struct FileEdit {
     pub edits: Vec<TextEdit>,
 }
 
+/// One suggestion for the text before the cursor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Completion {
+    pub label: String,
+    pub detail: String,
+    /// What the typed text is compared with.
+    pub filter: String,
+    /// Replaces the typed text.
+    pub edit: TextEdit,
+    /// Changes elsewhere, the last place first.
+    pub others: Vec<TextEdit>,
+}
+
+impl Completion {
+    /// How well the item fits the typed text; less is better. `None` when its letters do not
+    /// appear in order after the same first one.
+    pub fn rank(&self, typed: &str) -> Option<u8> {
+        if self.filter.starts_with(typed) {
+            return Some(0);
+        }
+        let lower = |text: &str| {
+            text.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let (filter, typed) = (lower(&self.filter), lower(typed));
+        if filter.starts_with(&typed) {
+            return Some(1);
+        }
+        let mut rest = filter.iter();
+        let fits = filter.first() == typed.first() && typed.iter().all(|c| rest.any(|f| f == c));
+        fits.then_some(2)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LanguageEvent {
     /// Replaces every earlier diagnostic of the file.
@@ -109,6 +144,12 @@ pub enum LanguageEvent {
         id: u64,
         files: Vec<FileEdit>,
     },
+    Completions {
+        id: u64,
+        /// More typing can bring items that are not here.
+        incomplete: bool,
+        items: Vec<Completion>,
+    },
     /// There is no answer to the question.
     Failure {
         id: u64,
@@ -130,14 +171,15 @@ fn set_edits(mut list: capnp::struct_list::Builder<'_, EditList>, edits: &[TextE
 fn text_edits(
     list: capnp::struct_list::Reader<'_, EditList>,
 ) -> Result<Vec<TextEdit>, SchemaError> {
-    let edits = list.iter().map(|edit| {
-        Ok(TextEdit {
-            start: edit.get_start(),
-            end: edit.get_end(),
-            text: text(edit.get_text())?,
-        })
-    });
-    edits.collect()
+    list.iter().map(text_edit).collect()
+}
+
+fn text_edit(edit: nrpc_capnp::text_edit::Reader<'_>) -> Result<TextEdit, SchemaError> {
+    Ok(TextEdit {
+        start: edit.get_start(),
+        end: edit.get_end(),
+        text: text(edit.get_text())?,
+    })
 }
 
 pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, SchemaError> {
@@ -270,6 +312,28 @@ pub fn encode_language_reply(events: &[LanguageEvent]) -> Result<Vec<u8>, Schema
                     set_edits(item.init_edits(length(file.edits.len())?), &file.edits);
                 }
             }
+            LanguageEvent::Completions {
+                id,
+                incomplete,
+                items,
+            } => {
+                let mut item = item.init_completions();
+                item.set_id(*id);
+                item.set_incomplete(*incomplete);
+                let mut list = item.init_items(length(items.len())?);
+                for (index, completion) in (0..).zip(items) {
+                    let mut item = list.reborrow().get(index);
+                    item.set_label(completion.label.as_str());
+                    item.set_detail(completion.detail.as_str());
+                    item.set_filter(completion.filter.as_str());
+                    let mut edit = item.reborrow().init_edit();
+                    edit.set_start(completion.edit.start);
+                    edit.set_end(completion.edit.end);
+                    edit.set_text(completion.edit.text.as_str());
+                    let others = &completion.others;
+                    set_edits(item.init_others(length(others.len())?), others);
+                }
+            }
             LanguageEvent::Failure { id, reason } => {
                 let mut item = item.init_failure();
                 item.set_id(*id);
@@ -337,6 +401,22 @@ pub fn decode_language_reply(bytes: &[u8]) -> Result<Vec<LanguageEvent>, SchemaE
                 LanguageEvent::Edits {
                     id: item.get_id(),
                     files: files.collect::<Result<_, SchemaError>>()?,
+                }
+            }
+            language_event::Completions(item) => {
+                let items = item.get_items()?.iter().map(|item| {
+                    Ok(Completion {
+                        label: text(item.get_label())?,
+                        detail: text(item.get_detail())?,
+                        filter: text(item.get_filter())?,
+                        edit: text_edit(item.get_edit()?)?,
+                        others: text_edits(item.get_others()?)?,
+                    })
+                });
+                LanguageEvent::Completions {
+                    id: item.get_id(),
+                    incomplete: item.get_incomplete(),
+                    items: items.collect::<Result<_, SchemaError>>()?,
                 }
             }
             language_event::Failure(item) => LanguageEvent::Failure {
@@ -423,6 +503,25 @@ mod tests {
                         start: 0,
                         end: 1,
                         text: "x".to_owned(),
+                    }],
+                }],
+            },
+            LanguageEvent::Completions {
+                id: 4,
+                incomplete: true,
+                items: vec![Completion {
+                    label: "é()".to_owned(),
+                    detail: "fn".to_owned(),
+                    filter: "é".to_owned(),
+                    edit: TextEdit {
+                        start: 1,
+                        end: 2,
+                        text: "é".to_owned(),
+                    },
+                    others: vec![TextEdit {
+                        start: 0,
+                        end: 0,
+                        text: "use".to_owned(),
                     }],
                 }],
             },

@@ -1,6 +1,7 @@
 //! The open documents, the windows showing them, and the answers to NRPC 1.1 requests.
 
 use crate::{
+    completion::{self, Completions},
     config::{Action, Config, Event, Lookup, Output, Raised},
     document::{Document, DocumentError, Fingerprint},
     editor::{Editor, Effect, Key, Register, Visible},
@@ -54,6 +55,7 @@ const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
+const PROBLEMS: &str = "problems";
 const ASKING: &str = "asking the language server";
 /// Behind text with a problem, as 0xFFRRGGBB.
 const ERROR_COLOR: u32 = 0xff6b_2b36;
@@ -112,6 +114,9 @@ pub struct Workspace {
     question: Option<(Question, String)>,
     /// Takes the lower part of the screen until the next key.
     hover: Option<Hover>,
+    completions: Option<Completions>,
+    /// The key that is handled gave up on a question for suggestions.
+    completing: bool,
     /// Whether programs may run in the project. `None` until something needs to know.
     trusted: Option<bool>,
     /// The user was told how to trust the project.
@@ -165,6 +170,8 @@ impl Default for Workspace {
             language: None,
             question: None,
             hover: None,
+            completions: None,
+            completing: false,
             trusted: None,
             trust_explained: false,
             choosing_window: false,
@@ -213,7 +220,7 @@ impl Workspace {
         self.start_session(None);
         if let Some(language) = &mut self.language {
             // The user went on, so a late answer must not move the cursor.
-            language.cancel();
+            self.completing = language.cancel() == Some(Question::Complete);
         }
         if let (Some(hover), KeyCode::PageDown | KeyCode::PageUp) = (&mut self.hover, request.code)
         {
@@ -252,6 +259,10 @@ impl Workspace {
 
     pub fn open(&mut self, request: &OpenRequest) -> EditorView {
         self.begin(request.size);
+        let asked = self.language.as_mut().and_then(Servers::cancel);
+        if asked.is_some() && self.message == ASKING {
+            self.message.clear();
+        }
         let path = Path::new(&request.path);
         self.start_session(Some(path));
         if path.is_dir() {
@@ -317,10 +328,50 @@ impl Workspace {
             _ if self.focus == Focus::Explorer => self.explorer_key(key),
             _ if self.focus == Focus::Places => self.places_key(key),
             _ => {
+                let mut completions = self.completions.take();
+                match completions.as_mut().map(|list| list.handle(key)) {
+                    Some(completion::Choice::Moved) => {
+                        self.completions = completions;
+                        return;
+                    }
+                    Some(completion::Choice::Accept(accepted)) => {
+                        self.edit(|editor, _| editor.accept(accepted));
+                        return;
+                    }
+                    Some(completion::Choice::Pass) | None => {}
+                }
                 let effect = self.edit(|editor, register| editor.handle(key, register));
                 self.finish(mode, effect);
+                self.complete_further(key, completions);
             }
         }
+    }
+
+    /// Fits the suggestions to what was typed, and asks for more when there can be.
+    fn complete_further(&mut self, key: Key, completions: Option<Completions>) {
+        let typed = match key {
+            Key::Char(c) => c.is_alphanumeric() || c == '_',
+            key => key == Key::Backspace,
+        };
+        if !typed || self.tab().editor.mode() != Mode::Insert {
+            return;
+        }
+        let more = self.completing || completions.as_ref().is_some_and(|list| list.incomplete);
+        let head = self.tab().editor.place().0;
+        self.completions = completions
+            .and_then(|list| self.edit(|editor, _| list.typed(head, |range| editor.slice(range))));
+        if more {
+            self.question = Some((Question::Complete, String::new()));
+        }
+    }
+
+    /// Whether the suggestions still belong to the cursor.
+    fn is_completing(&self) -> bool {
+        let editor = &self.tab().editor;
+        let place = self.completions.as_ref().map(Completions::head);
+        self.focus == Focus::Text
+            && editor.mode() == Mode::Insert
+            && place == Some(editor.place().0)
     }
 
     /// Does what an editor asked for and reports a mode change.
@@ -376,6 +427,7 @@ impl Workspace {
                 self.terminal_shown = false;
             }
             Effect::Terminal => self.enter_terminal(),
+            Effect::Problems => self.toggle_problems(),
             Effect::Trust(trust) => self.trust(trust),
             Effect::Ask(question, text) => self.question = Some((question, text)),
             Effect::SearchProject(text) => self.search_project(text.as_deref()),
@@ -1245,6 +1297,13 @@ impl Workspace {
             return;
         };
         let (document, offset) = (self.tab().document, self.tab().editor.place().0);
+        if question == Question::Complete && self.completions.is_some() {
+            // The user reads the list, which gets better when the answer comes.
+            if let Some(language) = &mut self.language {
+                language.ask(document, question, offset, text);
+            }
+            return;
+        }
         let language = self.language.as_mut();
         self.message = if language.is_some_and(|l| l.ask(document, question, offset, text)) {
             ASKING
@@ -1260,11 +1319,24 @@ impl Workspace {
     fn hear_language(&mut self) {
         let news = self.language.as_mut().map(Servers::poll);
         for news in news.unwrap_or_default() {
-            if !matches!(news, News::Message(_)) && self.message == ASKING {
+            if !matches!(news, News::Message(_) | News::Problems) && self.message == ASKING {
                 self.message.clear();
             }
             match news {
+                // A list that is shown stays useful without a better one.
+                News::NoAnswer(_) if self.completions.is_some() => {}
                 News::Message(message) | News::NoAnswer(message) => self.report(&message),
+                News::Problems => self.renew_problems(),
+                News::Completions { incomplete, items } => {
+                    let head = self.tab().editor.place().0;
+                    let shown = self.completions.take().is_some();
+                    self.completions = self.edit(|editor, _| {
+                        Completions::new(items, incomplete, head, |range| editor.slice(range))
+                    });
+                    if self.completions.is_none() && !shown {
+                        self.report("no suggestions");
+                    }
+                }
                 News::Text(text) if text.is_empty() => self.report("nothing is known here"),
                 News::Text(text) => self.hover = Some(Hover::new(text)),
                 News::Places(question, places) => self.show_answer(question, places),
@@ -1376,6 +1448,67 @@ impl Workspace {
         }
     }
 
+    fn toggle_problems(&mut self) {
+        let is_list = |places: &Places| places.is_list(PROBLEMS);
+        if self.places_shown && self.places.as_ref().is_some_and(is_list) {
+            self.places_shown = false;
+            return;
+        }
+        let found = self.problems();
+        if self.language.is_none() {
+            self.message = "no language server runs in this project".to_owned();
+        } else if found.is_empty() {
+            self.message = "no problems".to_owned();
+        } else {
+            let root = std::path::absolute(&self.project);
+            let root = root.unwrap_or_else(|_| self.project.clone());
+            self.places = Some(Places::list(&root, PROBLEMS, found));
+            self.show_places();
+        }
+    }
+
+    /// Follows the servers while the list is shown.
+    fn renew_problems(&mut self) {
+        let is_list = |places: &Places| places.is_list(PROBLEMS);
+        if self.places_shown && self.places.as_ref().is_some_and(is_list) {
+            let found = self.problems();
+            if let Some(places) = &mut self.places {
+                places.replace(found);
+            }
+        }
+    }
+
+    /// Everything the servers complain about, the worst first.
+    fn problems(&self) -> Vec<Match> {
+        let Some(language) = &self.language else {
+            return Vec::new();
+        };
+        let place = |value| usize::try_from(value).unwrap_or(usize::MAX);
+        let mut found = Vec::new();
+        for (path, list) in language.problems() {
+            found.extend(list.iter().map(|item| {
+                let (line, column) = (place(item.line), place(item.column));
+                problem(path, line, column, item.severity, &item.message)
+            }));
+        }
+        for (id, document) in &self.documents {
+            let (Some(path), buffer) = (document.path(), document.buffer()) else {
+                continue;
+            };
+            found.extend(language.marks(*id).iter().filter_map(|mark| {
+                let start = mark.range.start.min(buffer.len_chars());
+                let line = buffer.char_to_line(start).ok()?;
+                let column = start - buffer.line_to_char(line).ok()?;
+                let severity = mark.severity;
+                Some(problem(path, line, column, severity, &mark.message))
+            }));
+        }
+        found.sort_by(|(a, x), (b, y)| {
+            (a, &x.path, x.line, x.column).cmp(&(b, &y.path, y.line, y.column))
+        });
+        found.into_iter().map(|(_, found)| found).collect()
+    }
+
     /// Goes to the only definition, and lists everything else.
     fn show_answer(&mut self, question: Question, places: Vec<Place>) {
         let title = match question {
@@ -1479,11 +1612,12 @@ impl Workspace {
     fn view_places(&mut self) -> Option<(Pane, u16)> {
         let (rows, area) = (self.bottom_rows(), self.work_area());
         let focused = self.focus == Focus::Places;
+        let explaining = self.is_explaining();
         let places = self.places.as_mut()?;
         // A hidden search goes on, because its queue would fill up otherwise.
         let report = places.poll();
         let refresh_ms = if places.is_searching() { REFRESH_MS } else { 0 };
-        let shown = self.places_shown && self.hover.is_none() && rows > 0;
+        let shown = self.places_shown && !explaining && rows > 0;
         let shown = shown.then(|| {
             let visible = places.view(rows - 1, area.columns, focused);
             let rect = Rect {
@@ -1502,6 +1636,28 @@ impl Workspace {
             self.report(&report);
         }
         shown
+    }
+
+    /// Whether something about the text at the cursor takes the place of the list and the terminal.
+    fn is_explaining(&self) -> bool {
+        self.hover.is_some() || self.completions.is_some()
+    }
+
+    fn view_completions(&mut self) -> Option<(Pane, u16)> {
+        let (rows, area) = (self.bottom_rows(), self.work_area());
+        let completions = self.completions.as_mut().filter(|_| rows > 0)?;
+        let rect = Rect {
+            row: area.rows - rows,
+            rows,
+            ..area
+        };
+        let visible = completions.view(rows - 1, area.columns);
+        let shown = Pane {
+            lines: visible.lines,
+            selections: visible.selections,
+            ..pane(rect, &[completions.title()], 0)
+        };
+        Some((shown, 0))
     }
 
     fn view_hover(&mut self) -> Option<(Pane, u16)> {
@@ -1558,7 +1714,7 @@ impl Workspace {
     /// is too small.
     fn bottom_rows(&self) -> usize {
         let rows = (self.area.rows / 3).max(4).min(self.area.rows / 2);
-        let shown = self.terminal_shown || self.places_shown || self.hover.is_some();
+        let shown = self.terminal_shown || self.places_shown || self.is_explaining();
         if shown && rows > 1 {
             rows
         } else {
@@ -1584,7 +1740,7 @@ impl Workspace {
     /// Draws the terminal and returns how soon it is worth asking again.
     fn view_terminal(&mut self, trace_id: u64) -> Option<(Pane, u16)> {
         let (rows, size, area) = (self.bottom_rows(), self.terminal_size(), self.work_area());
-        let shown = rows > 0 && !self.places_shown && self.hover.is_none();
+        let shown = rows > 0 && !self.places_shown && !self.is_explaining();
         let terminal = self.terminal.as_mut().filter(|_| shown)?;
         let rect = Rect {
             row: area.rows - rows,
@@ -1681,13 +1837,17 @@ impl Workspace {
         self.hear_language();
         let wait = self.work_when_due();
         self.protect();
+        if !self.is_completing() {
+            self.completions = None;
+        }
         let mut panes = Vec::new();
         // First, because a terminal that ended gives its rows back.
         let terminal = self.view_terminal(trace_id);
         let bottom = self
             .view_places()
             .or(terminal)
-            .or_else(|| self.view_hover());
+            .or_else(|| self.view_hover())
+            .or_else(|| self.view_completions());
         let mut refresh_ms = bottom.as_ref().map_or(0, |(_, refresh_ms)| *refresh_ms);
         let explorer_columns = self.explorer_columns();
         if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {
@@ -1826,6 +1986,29 @@ fn cells(value: usize) -> u16 {
 }
 
 /// A pane with its header. The header scrolls so the active title is visible.
+/// A line of the problems list, and how it sorts.
+fn problem(
+    path: &Path,
+    line: usize,
+    column: usize,
+    severity: Severity,
+    message: &str,
+) -> (usize, Match) {
+    let (order, name) = match severity {
+        Severity::Error => (0, "error"),
+        Severity::Warning => (1, "warning"),
+        Severity::Information => (2, "information"),
+        Severity::Hint => (3, "hint"),
+    };
+    let found = Match {
+        path: path.to_owned(),
+        line,
+        column,
+        text: format!("{name}: {}", message.replace('\n', " ")),
+    };
+    (order, found)
+}
+
 fn pane(rect: Rect, titles: &[String], active: usize) -> Pane {
     let mut header = String::new();
     let mut range = 0..0;

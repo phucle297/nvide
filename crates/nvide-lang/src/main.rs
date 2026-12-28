@@ -2,7 +2,7 @@ use nvide_ipc::{
     schema::{self, LanguageAction, LanguageEvent},
     Request, Response,
 };
-use nvide_lang::{Host, Program};
+use nvide_lang::{completion_size, Host, Program};
 use std::{collections::VecDeque, env, error::Error, path::Path};
 
 /// About how much one reply carries. The rest waits for the next one.
@@ -83,6 +83,7 @@ fn size(event: &LanguageEvent) -> usize {
             .flat_map(|file| &file.edits)
             .map(|edit| edit.text.len() + 64)
             .sum(),
+        LanguageEvent::Completions { items, .. } => items.iter().map(completion_size).sum(),
         LanguageEvent::Server { .. } | LanguageEvent::Failure { .. } => 0,
     }
 }

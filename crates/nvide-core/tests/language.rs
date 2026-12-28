@@ -136,10 +136,59 @@ fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
     assert_eq!(view.panes[1].lines[0], "true4 😀one");
     press(&mut client, schema::KeyCode::Text, "ugg0", false)?;
     press(&mut client, schema::KeyCode::Text, "j", false)?;
+    // Suggestions follow the typing, and the whole insert session is one undo step.
+    press(&mut client, schema::KeyCode::Text, "ox", false)?;
+    press(&mut client, schema::KeyCode::Text, " ", true)?;
+    let view = view_until(&mut client, |view| view.message != ASKING)?;
+    let list = view.panes.last().ok_or("no list")?;
+    assert_eq!(list.header, " suggestions (2) ");
+    assert_eq!(list.lines, ["xylophone()", "xy_plain  fn"]);
+    let view = press(&mut client, schema::KeyCode::Text, "y_", false)?;
+    let list = view.panes.last().ok_or("no list")?;
+    assert_eq!(list.lines, ["xy_plain  fn"]);
+    press(&mut client, schema::KeyCode::Backspace, "", false)?;
+    let view = view_until(&mut client, |view| {
+        view.panes.last().is_some_and(|list| list.lines.len() == 2)
+    })?;
+    assert_eq!(view.panes[1].lines, ["😀one", "xyz", "xy", ""]);
+    let view = press(&mut client, schema::KeyCode::Enter, "", false)?;
+    let list = view.panes.last().ok_or("no panes")?;
+    assert!(!list.header.contains("suggestions"), "{}", list.header);
+    assert_eq!(view.panes[1].lines, ["use 😀one", "xyz", "xylophone", ""]);
+    assert_eq!((view.line, view.column), (3, 10));
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
+    let view = press(&mut client, schema::KeyCode::Text, "u", false)?;
+    assert_eq!(view.panes[1].lines, ["😀one", "xyz", ""]);
+
+    // The list of problems follows the server while it is shown.
+    let view = command(&mut client, ":problems")?;
+    let view = if view.panes.len() == 3 {
+        view
+    } else {
+        return Err(view.message.into());
+    };
+    assert!(
+        view.panes[2].header.starts_with(" problems ("),
+        "{:?}",
+        view.panes[2]
+    );
+    assert!(view.panes[2].lines[0].starts_with("a.rs:1: warning: "));
+    let view = press(&mut client, schema::KeyCode::Enter, "", false)?;
+    assert_eq!((view.line, view.column), (1, 1));
+    press(&mut client, schema::KeyCode::Text, "ix", false)?;
+    view_until(&mut client, |view| {
+        view.panes[2].lines[0].contains("warning: x😀one xyz")
+    })?;
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
+    press(&mut client, schema::KeyCode::Text, "u", false)?;
+    let view = command(&mut client, ":problems")?;
+    assert_eq!(view.panes.len(), 2);
+    press(&mut client, schema::KeyCode::Text, "gg0", false)?;
+    press(&mut client, schema::KeyCode::Text, "j", false)?;
     press(&mut client, schema::KeyCode::Text, "ddgg0", false)?;
     let view = press(&mut client, schema::KeyCode::Text, ":grep", false)?;
     assert_eq!(view.mode, schema::Mode::Command);
-    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
 
     #[cfg(unix)]
     {

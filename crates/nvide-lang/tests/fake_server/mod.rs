@@ -108,6 +108,25 @@ pub fn run() -> io::Result<()> {
                 }
                 send(&json!({"id": message["id"], "result": result}))?;
             }
+            // The items around the place of the question; most of them make no sense.
+            Some("textDocument/completion") => {
+                let (line, at) = (&parameters["position"]["line"], &parameters["position"]);
+                let start = json!({"line": line, "character": 0});
+                let zero = json!({"line": 0, "character": 0});
+                let first = json!({"range": {"start": zero, "end": zero}, "newText": "use "});
+                let whole = json!({"range": {"start": start, "end": at}, "newText": "xylophone"});
+                let items = json!([
+                    {"label": "xy_plain", "detail": "fn", "sortText": "b"},
+                    {"label": "x snippet", "insertTextFormat": 2},
+                    {"label": "other"},
+                    {"label": "xylophone()", "filterText": "xylophone", "sortText": "a",
+                     "textEdit": whole, "additionalTextEdits": if *line == 0 { json!([]) } else { json!([first]) }},
+                    {"label": "xy_twice", "textEdit": whole, "additionalTextEdits": [whole]},
+                    {"label": "xy_far", "textEdit": first},
+                ]);
+                let result = json!({"isIncomplete": true, "items": items});
+                send(&json!({"id": message["id"], "result": result}))?;
+            }
             Some("textDocument/formatting") => {
                 let spaces = parameters["options"]["insertSpaces"] == true;
                 let size = parameters["options"]["tabSize"].as_u64().unwrap_or(0);

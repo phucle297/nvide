@@ -1,6 +1,7 @@
 //! The P1.1 modal action and key matrix over one document.
 
 use crate::{
+    completion::Accepted,
     config::Options,
     document::{Document, DocumentError},
     language::moved,
@@ -63,6 +64,8 @@ pub enum Effect {
     Terminal,
     /// Search the project, or show the last search again.
     SearchProject(Option<String>),
+    /// Show or hide what the language servers complain about.
+    Problems,
     /// Let programs run in the project, or stop that.
     Trust(bool),
     /// Ask the language server about the symbol under the cursor.
@@ -278,6 +281,32 @@ impl Editor {
         Ok(())
     }
 
+    /// Inserts a suggestion as a part of the insert session.
+    pub fn accept(&mut self, accepted: Accepted) {
+        let Accepted {
+            edit,
+            others,
+            typed,
+        } = accepted;
+        let (start, end) = (edit.start as usize, edit.end as usize);
+        // The cursor goes to the first change.
+        let mut changes = vec![Change {
+            range: start..end + typed,
+            caret: edit.text.chars().count(),
+            text: edit.text,
+        }];
+        changes.extend(others.into_iter().map(|other| {
+            let moved = if other.start >= edit.end { typed } else { 0 };
+            Change {
+                range: other.start as usize + moved..other.end as usize + moved,
+                text: other.text,
+                caret: 0,
+            }
+        }));
+        self.change(changes);
+        self.cursors.truncate(1);
+    }
+
     /// The primary cursor's offset and the first visible line.
     pub fn place(&self) -> (usize, usize) {
         (self.cursors[0].head, self.top)
@@ -321,6 +350,12 @@ impl Editor {
     pub fn handle(&mut self, key: Key, register: &mut Register) -> Effect {
         self.message.clear();
         match self.mode {
+            Mode::Insert if key == Key::Ctrl(' ') => {
+                if self.cursors.len() == 1 {
+                    return Effect::Ask(Question::Complete, String::new());
+                }
+                self.message = "suggestions need a single cursor".to_owned();
+            }
             Mode::Insert => self.insert_key(key),
             Mode::Command => return self.command_key(key),
             // Only a workspace is ever in the terminal mode.
@@ -585,7 +620,7 @@ impl Editor {
         }
     }
 
-    fn slice(&self, range: Range<usize>) -> String {
+    pub(crate) fn slice(&self, range: Range<usize>) -> String {
         self.document.buffer().slice(range).unwrap_or_default()
     }
 
@@ -1579,6 +1614,7 @@ impl Editor {
             }
             ("rename", _) => self.message = "use :rename name".to_owned(),
             ("format", "") => return Effect::Ask(Question::Format, String::new()),
+            ("problems", "") => return Effect::Problems,
             ("trust", "") => return Effect::Trust(true),
             ("trust", "off") => return Effect::Trust(false),
             ("grep", text) => {
