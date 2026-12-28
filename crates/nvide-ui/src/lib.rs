@@ -136,7 +136,11 @@ fn core_key(key: &Key, modifiers: ModifiersState) -> Option<(KeyCode, String, bo
     // AltGr is reported as Ctrl+Alt on Windows and still types text.
     let ctrl = modifiers.control_key() && !modifiers.alt_key();
     if modifiers.super_key() {
-        return None;
+        // The usual key for the palette there.
+        let palette = cfg!(target_os = "macos")
+            && modifiers == ModifiersState::SUPER | ModifiersState::SHIFT
+            && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("p"));
+        return palette.then(|| (KeyCode::Text, "P".to_owned(), true));
     }
     let code = match key {
         Key::Character(text) if !text.chars().any(char::is_control) => {
@@ -2268,6 +2272,12 @@ mod tests {
         );
         assert_eq!(core_key(&Key::Named(NamedKey::F1), none), None);
         assert_eq!(core_key(&letter, ModifiersState::SUPER), None);
+        let palette = core_key(
+            &Key::Character("p".into()),
+            ModifiersState::SUPER | ModifiersState::SHIFT,
+        );
+        let expected = text("P", true).filter(|_| cfg!(target_os = "macos"));
+        assert_eq!(palette, expected);
         assert_eq!(
             core_key(&letter, ModifiersState::CONTROL | ModifiersState::ALT),
             text("c", false)
