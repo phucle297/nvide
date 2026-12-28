@@ -1,6 +1,6 @@
 //! Reads repositories that the Git command line made.
 
-use nvide_ipc::schema::{FileState, GitFile, GitReply, LineKind};
+use nvide_ipc::schema::{FileState, GitFile, GitReply, Hunk, LineKind};
 use std::{
     env,
     error::Error,
@@ -33,6 +33,15 @@ impl Directory {
         } else {
             Err(String::from_utf8_lossy(&output.stderr).into())
         }
+    }
+
+    /// The file as the index has it.
+    fn index(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let output = Command::new("git")
+            .args(["show", &format!(":{name}")])
+            .current_dir(&self.0)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     fn write(&self, name: &str, text: &str) -> TestResult {
@@ -164,6 +173,69 @@ fn a_diff_compares_the_disk_the_index_and_the_last_commit() -> TestResult {
         std::os::unix::fs::symlink("/etc/passwd", root.join("link"))?;
         assert_eq!(changes(root, "link", false)?, ["+/etc/passwd"]);
     }
+    Ok(())
+}
+
+fn hunks(directory: &Path, path: &str, staged: bool) -> Result<Vec<Hunk>, Box<dyn Error>> {
+    match nvide_git::diff(directory, true, path, staged)? {
+        GitReply::Diff(hunks) => Ok(hunks),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+#[test]
+fn hunks_and_files_go_into_the_index_and_out_of_it() -> TestResult {
+    let directory = Directory::new("stage")?;
+    let root = &directory.0;
+    // Windows has no quotes in names.
+    let name = if cfg!(windows) { "é b" } else { "é \"b" };
+    directory.git(&["init", "-q"])?;
+    directory.git(&["config", "apply.whitespace", "fix"])?;
+    // The same few lines again and again, so Git would not notice a wrong place.
+    let same = |lines: std::ops::Range<usize>| -> String {
+        lines.map(|line| format!("{}\n", line % 5)).collect()
+    };
+    let old = same(0..30);
+    directory.write(name, &old)?;
+    nvide_git::stage(root, name, false, None)?;
+    assert_eq!(directory.index(name)?, old);
+    nvide_git::stage(root, name, true, None)?;
+    assert_eq!(
+        files(root, true)?.1,
+        [file(name, FileState::Unchanged, FileState::Untracked)]
+    );
+    directory.git(&["add", "."])?;
+    directory.git(&["commit", "-qm", "one"])?;
+
+    let new = format!("a\nb \n{}c\n{}é", same(0..10), same(10..30));
+    directory.write(name, &new)?;
+    let found = hunks(root, name, false)?;
+    assert_eq!(found.len(), 3);
+    // The last one first, and the middle one alone.
+    nvide_git::stage(root, name, false, Some(&found[2]))?;
+    assert_eq!(directory.index(name)?, format!("{}é", same(0..30)));
+    nvide_git::stage(root, name, false, Some(&hunks(root, name, false)?[1]))?;
+    assert_eq!(directory.index(name)?.find('c'), Some(20));
+    nvide_git::stage(root, name, false, Some(&hunks(root, name, false)?[0]))?;
+    assert_eq!(directory.index(name)?, new);
+    // What is there already does not fit again, and changes nothing.
+    assert!(nvide_git::stage(root, name, false, Some(&found[0])).is_err());
+    assert_eq!(directory.index(name)?, new);
+
+    let staged = hunks(root, name, true)?;
+    assert_eq!(staged.len(), 3);
+    nvide_git::stage(root, name, true, Some(&staged[1]))?;
+    assert_eq!(directory.index(name)?, format!("a\nb \n{}é", same(0..30)));
+    nvide_git::stage(root, name, true, None)?;
+    assert_eq!(directory.index(name)?, old);
+
+    fs::remove_file(root.join(name))?;
+    nvide_git::stage(root, name, false, None)?;
+    assert_eq!(
+        files(root, true)?.1,
+        [file(name, FileState::Deleted, FileState::Unchanged)]
+    );
+    assert!(nvide_git::stage(root, "../a", false, None).is_err());
     Ok(())
 }
 

@@ -25,7 +25,7 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Opens the repository around `directory`.
-fn open(directory: &Path, trusted: bool) -> Result<Repository, Box<dyn Error>> {
+pub fn open(directory: &Path, trusted: bool) -> Result<Repository, Box<dyn Error>> {
     let mut repository = gix::discover(directory)?;
     if !trusted {
         // These programs would run on every file that looks changed.
@@ -47,11 +47,7 @@ pub fn diff(
     path: &str,
     staged: bool,
 ) -> Result<GitReply, Box<dyn Error>> {
-    let relative = Path::new(path);
-    let mut parts = relative.components();
-    if path.is_empty() || !parts.all(|part| matches!(part, Component::Normal(_))) {
-        return Err("the path leaves the repository".into());
-    }
+    let relative = inside(path)?;
     let repository = open(directory, trusted)?;
     let index = repository.index_or_empty()?;
     let name = path.as_bytes().as_bstr();
@@ -85,6 +81,16 @@ pub fn diff(
         return Err("the changes are too large to show".into());
     }
     Ok(GitReply::Diff(hunks))
+}
+
+/// Checks that a path stays below the root.
+pub fn inside(path: &str) -> Result<&Path, &'static str> {
+    let relative = Path::new(path);
+    let mut parts = relative.components();
+    if path.is_empty() || !parts.all(|part| matches!(part, Component::Normal(_))) {
+        return Err("the path leaves the repository");
+    }
+    Ok(relative)
 }
 
 fn text(bytes: &[u8]) -> Result<&str, &'static str> {

@@ -37,6 +37,8 @@ pub enum Choice {
 
 pub struct Git {
     requests: Sender<GitRequest>,
+    /// What the last request said.
+    trusted: bool,
     replies: Receiver<GitReply>,
     /// The requests without a reply, which come in the same order.
     waiting: VecDeque<GitAction>,
@@ -65,6 +67,7 @@ impl Git {
             .spawn(move || work(&directory, &received, &sender))?;
         Ok(Self {
             requests,
+            trusted: false,
             replies,
             waiting: VecDeque::new(),
             diff: None,
@@ -80,6 +83,7 @@ impl Git {
     }
 
     pub fn ask(&mut self, trusted: bool, action: GitAction) {
+        self.trusted = trusted;
         let request = GitRequest {
             trusted,
             action: action.clone(),
@@ -140,10 +144,17 @@ impl Git {
                     self.failure = Some(reason);
                 }
                 GitReply::Failure(reason) => {
-                    if self.asked_by(action.as_ref()).is_some() {
+                    if matches!(action, Some(GitAction::Diff { .. })) {
+                        if self.asked_by(action.as_ref()).is_none() {
+                            continue;
+                        }
                         self.diff = None;
-                        message = Some(reason);
                     }
+                    message = Some(reason);
+                }
+                GitReply::Done(said) => {
+                    message = Some(said);
+                    self.reread(self.trusted);
                 }
             }
         }

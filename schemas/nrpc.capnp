@@ -362,6 +362,13 @@ struct GitRequest {
       # The index compared with the last commit, and not the disk with the index.
       staged @3 :Bool;
     }
+    # Changes the index. Only a trusted project may ask for this and what follows.
+    stage :group {
+      path @4 :Text;
+      unstage @5 :Bool;
+      # The changes to take from the diff, or null for the whole file.
+      hunk @6 :Hunk;
+    }
   }
 }
 
@@ -376,5 +383,7 @@ struct GitReply {
     }
     diff @4 :List(Hunk);
     failure @5 :Text;
+    # What the command said.
+    done @6 :Text;
   }
 }

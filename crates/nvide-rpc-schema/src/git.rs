@@ -25,6 +25,13 @@ pub enum GitAction {
         /// The index compared with the last commit, and not the disk with the index.
         staged: bool,
     },
+    /// Changes the index. Only a trusted project may ask for this and what follows.
+    Stage {
+        path: String,
+        unstage: bool,
+        /// The changes to take from the diff, or `None` for the whole file.
+        hunk: Option<Hunk>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,9 +73,11 @@ pub enum GitReply {
     },
     Diff(Vec<Hunk>),
     Failure(String),
+    /// What the command said.
+    Done(String),
 }
 
-pub fn encode_git_request(request: &GitRequest) -> Vec<u8> {
+pub fn encode_git_request(request: &GitRequest) -> Result<Vec<u8>, SchemaError> {
     let mut message = capnp::message::Builder::new_default();
     let mut root = message.init_root::<git_request::Builder<'_>>();
     root.set_trusted(request.trusted);
@@ -79,8 +88,48 @@ pub fn encode_git_request(request: &GitRequest) -> Vec<u8> {
             diff.set_path(path.as_str());
             diff.set_staged(*staged);
         }
+        GitAction::Stage {
+            path,
+            unstage,
+            hunk,
+        } => {
+            let mut stage = root.init_stage();
+            stage.set_path(path.as_str());
+            stage.set_unstage(*unstage);
+            if let Some(hunk) = hunk {
+                set_hunk(stage.init_hunk(), hunk)?;
+            }
+        }
     }
-    serialize::write_message_to_words(&message)
+    Ok(serialize::write_message_to_words(&message))
+}
+
+fn set_hunk(mut item: nrpc_capnp::hunk::Builder<'_>, hunk: &Hunk) -> Result<(), SchemaError> {
+    item.set_old_start(hunk.old_start);
+    item.set_new_start(hunk.new_start);
+    let mut lines = item.init_lines(length(hunk.lines.len())?);
+    for (index, line) in (0..).zip(&hunk.lines) {
+        let mut item = lines.reborrow().get(index);
+        item.set_kind(line.kind);
+        item.set_text(line.text.as_str());
+        item.set_unended(line.unended);
+    }
+    Ok(())
+}
+
+fn read_hunk(hunk: nrpc_capnp::hunk::Reader<'_>) -> Result<Hunk, SchemaError> {
+    let lines = hunk.get_lines()?.iter().map(|line| {
+        Ok(DiffLine {
+            kind: line.get_kind().map_err(|_| SchemaError::UnknownEnum)?,
+            text: text(line.get_text())?,
+            unended: line.get_unended(),
+        })
+    });
+    Ok(Hunk {
+        old_start: hunk.get_old_start(),
+        new_start: hunk.get_new_start(),
+        lines: lines.collect::<Result<_, SchemaError>>()?,
+    })
 }
 
 pub fn decode_git_request(bytes: &[u8]) -> Result<GitRequest, SchemaError> {
@@ -93,6 +142,15 @@ pub fn decode_git_request(bytes: &[u8]) -> Result<GitRequest, SchemaError> {
             git_request::Diff(diff) => GitAction::Diff {
                 path: text(diff.get_path())?,
                 staged: diff.get_staged(),
+            },
+            git_request::Stage(stage) => GitAction::Stage {
+                path: text(stage.get_path())?,
+                unstage: stage.get_unstage(),
+                hunk: if stage.has_hunk() {
+                    Some(read_hunk(stage.get_hunk()?)?)
+                } else {
+                    None
+                },
             },
         },
     })
@@ -123,19 +181,11 @@ pub fn encode_git_reply(reply: &GitReply) -> Result<Vec<u8>, SchemaError> {
         GitReply::Diff(hunks) => {
             let mut list = root.init_diff(length(hunks.len())?);
             for (index, hunk) in (0..).zip(hunks) {
-                let mut item = list.reborrow().get(index);
-                item.set_old_start(hunk.old_start);
-                item.set_new_start(hunk.new_start);
-                let mut lines = item.init_lines(length(hunk.lines.len())?);
-                for (index, line) in (0..).zip(&hunk.lines) {
-                    let mut item = lines.reborrow().get(index);
-                    item.set_kind(line.kind);
-                    item.set_text(line.text.as_str());
-                    item.set_unended(line.unended);
-                }
+                set_hunk(list.reborrow().get(index), hunk)?;
             }
         }
         GitReply::Failure(reason) => root.set_failure(reason.as_str()),
+        GitReply::Done(message) => root.set_done(message.as_str()),
     }
     Ok(serialize::write_message_to_words(&message))
 }
@@ -160,23 +210,11 @@ pub fn decode_git_reply(bytes: &[u8]) -> Result<GitReply, SchemaError> {
             }
         }
         git_reply::Diff(hunks) => {
-            let hunks = hunks?.iter().map(|hunk| {
-                let lines = hunk.get_lines()?.iter().map(|line| {
-                    Ok(DiffLine {
-                        kind: line.get_kind().map_err(|_| SchemaError::UnknownEnum)?,
-                        text: text(line.get_text())?,
-                        unended: line.get_unended(),
-                    })
-                });
-                Ok(Hunk {
-                    old_start: hunk.get_old_start(),
-                    new_start: hunk.get_new_start(),
-                    lines: lines.collect::<Result<_, SchemaError>>()?,
-                })
-            });
+            let hunks = hunks?.iter().map(read_hunk);
             GitReply::Diff(hunks.collect::<Result<_, SchemaError>>()?)
         }
         git_reply::Failure(reason) => GitReply::Failure(text(reason)?),
+        git_reply::Done(message) => GitReply::Done(text(message)?),
     })
 }
 
@@ -186,18 +224,37 @@ mod tests {
 
     #[test]
     fn git_messages_roundtrip() -> Result<(), SchemaError> {
+        let hunk = Hunk {
+            old_start: 1,
+            new_start: 2,
+            lines: vec![DiffLine {
+                kind: LineKind::Removed,
+                text: "é\r".to_owned(),
+                unended: true,
+            }],
+        };
         for action in [
             GitAction::Status,
             GitAction::Diff {
                 path: "é".to_owned(),
                 staged: true,
             },
+            GitAction::Stage {
+                path: "é".to_owned(),
+                unstage: true,
+                hunk: None,
+            },
+            GitAction::Stage {
+                path: "a".to_owned(),
+                unstage: false,
+                hunk: Some(hunk.clone()),
+            },
         ] {
             let request = GitRequest {
                 trusted: true,
                 action,
             };
-            assert_eq!(decode_git_request(&encode_git_request(&request))?, request);
+            assert_eq!(decode_git_request(&encode_git_request(&request)?)?, request);
         }
         for reply in [
             GitReply::Status {
@@ -210,16 +267,9 @@ mod tests {
                 }],
                 complete: true,
             },
-            GitReply::Diff(vec![Hunk {
-                old_start: 1,
-                new_start: 2,
-                lines: vec![DiffLine {
-                    kind: LineKind::Removed,
-                    text: "é\r".to_owned(),
-                    unended: true,
-                }],
-            }]),
+            GitReply::Diff(vec![hunk]),
             GitReply::Failure("no".to_owned()),
+            GitReply::Done("yes".to_owned()),
         ] {
             assert_eq!(decode_git_reply(&encode_git_reply(&reply)?)?, reply);
         }

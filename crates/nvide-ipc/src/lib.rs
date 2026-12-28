@@ -912,7 +912,7 @@ impl<S: Read + Write> Client<S> {
         if self.session.minor() < 3 {
             return Err(ProtocolError::Lifecycle("the peer does not speak NRPC 1.3"));
         }
-        let body = schema::encode_git_request(request);
+        let body = schema::encode_git_request(request)?;
         let body = self.request(MESSAGE_GIT, body, MESSAGE_GIT_REPLY, deadline)?;
         Ok(schema::decode_git_reply(&body)?)
     }
@@ -1157,7 +1157,7 @@ mod tests {
             trusted: false,
             action: schema::GitAction::Status,
         };
-        let payload = application_message(MESSAGE_GIT, schema::encode_git_request(&request));
+        let payload = application_message(MESSAGE_GIT, schema::encode_git_request(&request)?);
         assert_eq!(Request::decode(&payload, 2)?, None);
         assert_eq!(Request::decode(&payload, 3)?, Some(Request::Git(request)));
         assert_eq!(Request::decode(&[], 1)?, None);

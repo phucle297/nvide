@@ -2,5 +2,7 @@
 
 mod diff;
 mod read;
+mod write;
 
 pub use read::{diff, status};
+pub use write::stage;

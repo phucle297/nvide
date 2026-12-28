@@ -26,11 +26,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 message: "the Git host only takes Git requests".to_owned(),
             });
         };
+        let trusted = request.trusted;
         let reply = match request.action {
-            GitAction::Status => nvide_git::status(&directory, request.trusted),
-            GitAction::Diff { path, staged } => {
-                nvide_git::diff(&directory, request.trusted, &path, staged)
-            }
+            GitAction::Status => nvide_git::status(&directory, trusted),
+            GitAction::Diff { path, staged } => nvide_git::diff(&directory, trusted, &path, staged),
+            _ if !trusted => Err("git only changes trusted projects; :trust allows it".into()),
+            GitAction::Stage {
+                path,
+                unstage,
+                hunk,
+            } => nvide_git::stage(&directory, &path, unstage, hunk.as_ref()),
         };
         Ok(Response::Git(reply.unwrap_or_else(|error| {
             GitReply::Failure(error.to_string())
