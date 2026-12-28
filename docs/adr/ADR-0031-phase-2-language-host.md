@@ -25,7 +25,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - `nvide-lang` is a process that depends on `nvide-ipc` only. The core starts it on a background thread and is its NRPC client, as with the terminal host. It exits when the core disconnects.
 - The host owns the servers: `rust-analyzer` for Rust, and `typescript-language-server --stdio` for TypeScript and JavaScript. The user installs them. Only absolute directories in `PATH` are searched, so a project cannot supply a server.
 - One server runs for each language and starts with the first document of that language.
-- A server that ends is started again with the backoff and budget of ADR-0017. After five ends in 60 seconds it stays off and the status line says so. The core treats a lost host the same way.
+- A server that ends is started again after a backoff that doubles from 200 ms. After five ends in 60 seconds it stays off and the status line says so. The core treats a lost host the same way.
 - After a restart of a server the host opens every document again with its current text and version. After a restart of the host the core does.
 
 ### Messages

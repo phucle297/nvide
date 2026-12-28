@@ -1199,6 +1199,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvide-lang"
+version = "0.1.0"
+dependencies = [
+ "ropey",
+ "serde_json",
+]
+
+[[package]]
 name = "nvide-platform"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,541 @@
+use crate::{message, text, Diagnostic, Edit, Event, Severity};
+use ropey::Rope;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    env,
+    ffi::OsString,
+    fs, io,
+    io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Messages that wait for a slow server. A server that lets this many pile up is restarted.
+const QUEUE: usize = 4_096;
+const START_PATIENCE: Duration = Duration::from_secs(60);
+/// How long a server may take to end after it was asked to.
+const END_PATIENCE: Duration = Duration::from_millis(500);
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_ENDS: usize = 5;
+const MAX_DIAGNOSTICS: usize = 10_000;
+/// Longer files are not read to place the diagnostics in them.
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const INITIALIZE: u64 = 0;
+
+/// How to run the server of some languages.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub name: &'static str,
+    /// File extensions and the names that the protocol gives their languages.
+    pub languages: &'static [(&'static str, &'static str)],
+    pub path: Result<PathBuf, String>,
+    pub arguments: Vec<OsString>,
+}
+
+impl Program {
+    /// The servers that NVide knows, found in the absolute directories of `PATH`.
+    pub fn known() -> Vec<Self> {
+        vec![
+            Self {
+                name: "rust-analyzer",
+                languages: &[("rs", "rust")],
+                path: find("rust-analyzer"),
+                arguments: Vec::new(),
+            },
+            Self {
+                name: "typescript-language-server",
+                languages: &[
+                    ("ts", "typescript"),
+                    ("mts", "typescript"),
+                    ("cts", "typescript"),
+                    ("tsx", "typescriptreact"),
+                    ("js", "javascript"),
+                    ("mjs", "javascript"),
+                    ("cjs", "javascript"),
+                    ("jsx", "javascriptreact"),
+                ],
+                path: find("typescript-language-server"),
+                arguments: vec!["--stdio".into()],
+            },
+        ]
+    }
+
+    fn language(&self, path: &Path) -> Option<&'static str> {
+        let extension = path.extension()?.to_str()?;
+        let mut languages = self.languages.iter();
+        Some(languages.find(|(known, _)| *known == extension)?.1)
+    }
+}
+
+/// A relative directory in `PATH` would let the project choose the program.
+fn find(name: &str) -> Result<PathBuf, String> {
+    let endings: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd"]
+    } else {
+        &[""]
+    };
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            endings
+                .iter()
+                .map(move |end| directory.join(format!("{name}{end}")))
+        })
+        .find(|path| is_program(path))
+        .ok_or_else(|| format!("{name} is not installed"))
+}
+
+fn is_program(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 == 0 {
+        return false;
+    }
+    metadata.is_file()
+}
+
+struct Document {
+    path: PathBuf,
+    uri: String,
+    language: &'static str,
+    server: usize,
+    version: u64,
+    text: Rope,
+}
+
+/// The servers of one project and the documents they know.
+pub struct Host {
+    root: PathBuf,
+    servers: Vec<Server>,
+    documents: BTreeMap<u64, Document>,
+}
+
+impl Host {
+    pub fn new(root: PathBuf, programs: Vec<Program>) -> Self {
+        let servers = programs.into_iter().map(|program| Server {
+            program,
+            state: State::Idle,
+            ends: VecDeque::new(),
+        });
+        Self {
+            root,
+            servers: servers.collect(),
+            documents: BTreeMap::new(),
+        }
+    }
+
+    /// Opens a document, and starts its server when it is the first one. Returns false when no
+    /// server takes it.
+    pub fn open(&mut self, id: u64, path: &Path, version: u64, content: &str) -> bool {
+        self.close(id);
+        let mut servers = self.servers.iter().enumerate();
+        let known = servers.find_map(|(at, server)| Some((at, server.program.language(path)?)));
+        let (Some((server, language)), Some(uri)) = (known, text::to_uri(path)) else {
+            return false;
+        };
+        // Servers end a line at a lone CR and NVide does not, so no position would agree.
+        if content.replace("\r\n", "\n").contains('\r') {
+            return false;
+        }
+        let document = Document {
+            path: path.to_owned(),
+            uri,
+            language,
+            server,
+            version,
+            text: Rope::from_str(content),
+        };
+        self.servers[server].tell("textDocument/didOpen", opened(&document));
+        self.documents.insert(id, document);
+        if matches!(self.servers[server].state, State::Idle) {
+            self.servers[server].state = State::Waiting(Instant::now());
+        }
+        true
+    }
+
+    /// Returns false when the edits do not fit, after which the document must be opened again.
+    pub fn change(&mut self, id: u64, version: u64, edits: &[Edit]) -> bool {
+        let Some(document) = self.documents.get_mut(&id) else {
+            return false;
+        };
+        let Some(changes) = text::apply(&mut document.text, edits) else {
+            return false;
+        };
+        document.version = version;
+        let parameters = json!({
+            "textDocument": {"uri": document.uri, "version": version},
+            "contentChanges": changes,
+        });
+        self.servers[document.server].tell("textDocument/didChange", parameters);
+        true
+    }
+
+    pub fn close(&mut self, id: u64) {
+        if let Some(document) = self.documents.remove(&id) {
+            let parameters = json!({"textDocument": {"uri": document.uri}});
+            self.servers[document.server].tell("textDocument/didClose", parameters);
+        }
+    }
+
+    /// Does what is due and returns what the servers said since the last call. Never waits.
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        for at in 0..self.servers.len() {
+            self.poll_server(at, &mut events);
+        }
+        events
+    }
+
+    fn poll_server(&mut self, at: usize, events: &mut Vec<Event>) {
+        let server = &mut self.servers[at];
+        if matches!(server.state, State::Waiting(due) if Instant::now() >= due) {
+            server.start(&self.root, events);
+        }
+        // One round is bounded, so a flood cannot hold back the other servers.
+        for _ in 0..QUEUE {
+            let received = match &self.servers[at].state {
+                State::Starting(process, since) if since.elapsed() <= START_PATIENCE => {
+                    process.received.try_recv()
+                }
+                State::Starting(..) => {
+                    self.servers[at].ended("it did not start in time", events);
+                    return;
+                }
+                State::Running(process) if process.overrun => {
+                    self.servers[at].ended("it does not read its messages", events);
+                    return;
+                }
+                State::Running(process) => process.received.try_recv(),
+                State::Idle | State::Waiting(_) | State::Off => return,
+            };
+            match received {
+                Ok(Ok(message)) => self.receive(at, &message, events),
+                Ok(Err(reason)) => {
+                    self.servers[at].ended(&reason, events);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.servers[at].ended("it ended", events);
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    fn receive(&mut self, at: usize, message: &Value, events: &mut Vec<Event>) {
+        let server = &mut self.servers[at];
+        match (message["method"].as_str(), message.get("id")) {
+            (Some(method), Some(id)) => server.send(answer(method, id, &message["params"])),
+            (Some("textDocument/publishDiagnostics"), None) => {
+                events.extend(self.diagnostics(&message["params"]));
+            }
+            (None, Some(id)) if id.as_u64() == Some(INITIALIZE) => {
+                if message.get("result").is_none() {
+                    let reason = message["error"]["message"].as_str();
+                    let reason = reason.unwrap_or("it refused to start").to_owned();
+                    server.ended(&reason, events);
+                    return;
+                }
+                server.state = match std::mem::replace(&mut server.state, State::Off) {
+                    State::Starting(process, _) => State::Running(process),
+                    state => state,
+                };
+                server.tell("initialized", json!({}));
+                // The same path brings a restarted server up to date.
+                for document in self.documents.values().filter(|d| d.server == at) {
+                    server.tell("textDocument/didOpen", opened(document));
+                }
+                events.push(Event::Ready(server.program.name));
+            }
+            _ => {}
+        }
+    }
+
+    /// `None` when the message is stale or broken.
+    fn diagnostics(&self, parameters: &Value) -> Option<Event> {
+        let path = text::from_uri(parameters["uri"].as_str()?)?;
+        let list = parameters["diagnostics"].as_array()?;
+        let open = self.documents.values().find(|d| same_file(&d.path, &path));
+        let from_disk;
+        let (path, version, content) = match open {
+            Some(document) => {
+                let made_for = parameters["version"].as_u64();
+                if made_for.is_some_and(|version| version != document.version) {
+                    return None;
+                }
+                let path = document.path.clone();
+                (path, Some(document.version), &document.text)
+            }
+            None if list.is_empty() => {
+                let list = Vec::new();
+                let version = None;
+                return Some(Event::Diagnostics {
+                    path,
+                    version,
+                    list,
+                });
+            }
+            None => {
+                if fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+                    return None;
+                }
+                from_disk = Rope::from(fs::read_to_string(&path).ok()?);
+                (path, None, &from_disk)
+            }
+        };
+        let list = list.iter().take(MAX_DIAGNOSTICS).map(|item| {
+            Some(Diagnostic {
+                start: text::from_lsp(content, &item["range"]["start"])?,
+                end: text::from_lsp(content, &item["range"]["end"])?,
+                severity: match item["severity"].as_u64() {
+                    Some(2) => Severity::Warning,
+                    Some(3) => Severity::Information,
+                    Some(4) => Severity::Hint,
+                    _ => Severity::Error,
+                },
+                message: item["message"].as_str()?.to_owned(),
+            })
+        });
+        Some(Event::Diagnostics {
+            path,
+            version,
+            list: list.collect::<Option<_>>()?,
+        })
+    }
+}
+
+fn same_file(ours: &Path, theirs: &Path) -> bool {
+    ours == theirs
+        || (cfg!(windows)
+            && text::to_uri(ours)
+                .and_then(|uri| text::from_uri(&uri))
+                .is_some_and(|ours| ours == theirs))
+}
+
+fn opened(document: &Document) -> Value {
+    json!({"textDocument": {
+        "uri": document.uri,
+        "languageId": document.language,
+        "version": document.version,
+        "text": document.text.to_string(),
+    }})
+}
+
+/// Servers ask for settings and permissions while they run. NVide has none to give.
+fn answer(method: &str, id: &Value, parameters: &Value) -> Value {
+    let result = match method {
+        "workspace/configuration" => {
+            let count = parameters["items"].as_array().map_or(0, Vec::len);
+            json!(vec![Value::Null; count])
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create"
+        | "window/showMessageRequest" => Value::Null,
+        "workspace/applyEdit" => json!({"applied": false}),
+        _ => {
+            let error = json!({"code": -32601, "message": "not supported"});
+            return json!({"jsonrpc": "2.0", "id": id, "error": error});
+        }
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+enum State {
+    /// No document needed the server yet.
+    Idle,
+    /// Starts at this time.
+    Waiting(Instant),
+    /// The process runs and has not answered `initialize`.
+    Starting(Process, Instant),
+    Running(Process),
+    Off,
+}
+
+struct Server {
+    program: Program,
+    state: State,
+    /// When the server ended lately.
+    ends: VecDeque<Instant>,
+}
+
+impl Server {
+    fn start(&mut self, root: &Path, events: &mut Vec<Event>) {
+        let name = self.program.name;
+        let started = match (&self.program.path, text::to_uri(root)) {
+            (Ok(path), Some(uri)) => Process::start(path, &self.program.arguments, root)
+                .map(|process| (process, uri))
+                .map_err(|error| error.to_string()),
+            (Err(reason), _) => Err(reason.clone()),
+            (_, None) => Err("the project path is not UTF-8".to_owned()),
+        };
+        match started {
+            Ok((mut process, uri)) => {
+                process.send(initialize(&uri));
+                self.state = State::Starting(process, Instant::now());
+            }
+            // Trying again would not help.
+            Err(reason) => {
+                self.state = State::Off;
+                events.push(Event::Off(name, reason));
+            }
+        }
+    }
+
+    /// Plans the next start, or gives up when the server ended too often.
+    fn ended(&mut self, reason: &str, events: &mut Vec<Event>) {
+        let now = Instant::now();
+        self.ends.push_back(now);
+        while self
+            .ends
+            .front()
+            .is_some_and(|end| now.duration_since(*end) > RESTART_WINDOW)
+        {
+            self.ends.pop_front();
+        }
+        let name = self.program.name;
+        if self.ends.len() >= MAX_ENDS {
+            self.state = State::Off;
+            events.push(Event::Off(name, reason.to_owned()));
+        } else {
+            let backoff = Duration::from_millis(100 << self.ends.len());
+            self.state = State::Waiting(now + backoff);
+            events.push(Event::Restarting(name, reason.to_owned()));
+        }
+    }
+
+    /// Notifies a running server. Any other one learns the same when it is ready.
+    fn tell(&mut self, method: &str, parameters: Value) {
+        if matches!(self.state, State::Running(_)) {
+            self.send(json!({"jsonrpc": "2.0", "method": method, "params": parameters}));
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        if let State::Starting(process, _) | State::Running(process) = &mut self.state {
+            process.send(message);
+        }
+    }
+}
+
+fn initialize(root: &str) -> Value {
+    let name = root.rsplit('/').next();
+    json!({"jsonrpc": "2.0", "id": INITIALIZE, "method": "initialize", "params": {
+        "processId": std::process::id(),
+        "clientInfo": {"name": "NVide"},
+        "rootUri": root,
+        "workspaceFolders": [{"uri": root, "name": name}],
+        "capabilities": {
+            "general": {"positionEncodings": ["utf-16"]},
+            "textDocument": {
+                "synchronization": {},
+                "publishDiagnostics": {"versionSupport": true},
+            },
+            "workspace": {"configuration": true, "workspaceFolders": true},
+        },
+    }})
+}
+
+/// A running server. Dropping it ends the process.
+struct Process {
+    child: Child,
+    /// `None` once the server was asked to end.
+    sender: Option<SyncSender<Value>>,
+    received: Receiver<Result<Value, String>>,
+    overrun: bool,
+}
+
+impl Process {
+    fn start(path: &Path, arguments: &[OsString], root: &Path) -> io::Result<Self> {
+        let mut child = Command::new(path)
+            .args(arguments)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let (sender, outbox) = mpsc::sync_channel::<Value>(QUEUE);
+        let (inbox, received) = mpsc::sync_channel(QUEUE);
+        let (input, output) = (child.stdin.take(), child.stdout.take());
+        // From here on, dropping the process ends the child.
+        let process = Self {
+            child,
+            sender: Some(sender),
+            received,
+            overrun: false,
+        };
+        let (Some(input), Some(output)) = (input, output) else {
+            return Err(io::Error::other("the server has no pipes"));
+        };
+        thread::Builder::new()
+            .name("nvide-lang-write".to_owned())
+            .spawn(move || {
+                let mut input = BufWriter::new(input);
+                for message in outbox {
+                    if message::write(&mut input, &message).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        thread::Builder::new()
+            .name("nvide-lang-read".to_owned())
+            .spawn(move || {
+                let mut output = BufReader::new(output);
+                loop {
+                    let message = match message::read(&mut output) {
+                        Ok(Some(Ok(message))) => Ok(message),
+                        // A body that is not JSON costs only itself.
+                        Ok(Some(Err(_))) => continue,
+                        Ok(None) => break,
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let broken = message.is_err();
+                    if inbox.send(message).is_err() || broken {
+                        break;
+                    }
+                }
+            })?;
+        Ok(process)
+    }
+
+    fn send(&mut self, message: Value) {
+        // A closed queue means that the server ended, which its reader reports.
+        if let Some(Err(mpsc::TrySendError::Full(_))) =
+            self.sender.as_ref().map(|sender| sender.try_send(message))
+        {
+            self.overrun = true;
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.send(json!({"jsonrpc": "2.0", "id": 1, "method": "shutdown"}));
+        self.send(json!({"jsonrpc": "2.0", "method": "exit"}));
+        self.sender = None;
+        // A server that does not read would never see the request to end.
+        let patience = if self.overrun {
+            Duration::ZERO
+        } else {
+            END_PATIENCE
+        };
+        let deadline = Instant::now() + patience;
+        while Instant::now() < deadline {
+            // Its last messages must not keep the server from ending.
+            while self.received.try_recv().is_ok() {}
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
