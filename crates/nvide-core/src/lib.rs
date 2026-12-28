@@ -8,4 +8,5 @@ pub mod layout;
 pub mod places;
 pub mod session;
 pub mod terminal;
+pub mod trust;
 pub mod workspace;

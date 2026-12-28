@@ -9,6 +9,7 @@ use crate::{
     places::{self, Places},
     session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
+    trust,
 };
 use nvide_buffer::Buffer;
 use nvide_ipc::schema::{
@@ -116,6 +117,8 @@ pub struct Workspace {
     exit: bool,
     /// Where sessions are kept, until the first request tells which one is ours.
     sessions: Option<PathBuf>,
+    /// Where the list of trusted directories is kept.
+    state: Option<PathBuf>,
     store: Option<Store>,
     /// The basis of the stored session. Empty when changes are not protected.
     stored: Basis,
@@ -156,6 +159,7 @@ impl Default for Workspace {
             next_id: 1,
             exit: false,
             sessions: None,
+            state: None,
             store: None,
             stored: Basis::new(),
             keep_session: false,
@@ -177,6 +181,7 @@ impl Workspace {
 
     /// Restores and stores sessions in `directory`.
     pub fn with_sessions(mut self, directory: Option<PathBuf>) -> Self {
+        self.state = directory.clone();
         self.sessions = directory;
         self
     }
@@ -337,6 +342,7 @@ impl Workspace {
                 self.terminal_shown = false;
             }
             Effect::Terminal => self.enter_terminal(),
+            Effect::Trust(trust) => self.trust(trust),
             Effect::SearchProject(text) => self.search_project(text.as_deref()),
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
@@ -1131,6 +1137,20 @@ impl Workspace {
         self.terminal_shown = true;
         self.places_shown = false;
         self.focus = Focus::Terminal;
+    }
+
+    // Trust
+
+    fn trust(&mut self, trust: bool) {
+        let result = match &self.state {
+            Some(state) => trust::set(state, &self.project, trust),
+            None => Err(std::io::Error::other("there is no place to remember it")),
+        };
+        self.message = match result {
+            Ok(path) if trust => format!("programs may run in {}", path.display()),
+            Ok(path) => format!("no programs run in {}", path.display()),
+            Err(error) => format!("trust is unchanged: {error}"),
+        };
     }
 
     // Project search

@@ -62,6 +62,8 @@ pub enum Effect {
     Terminal,
     /// Search the project, or show the last search again.
     SearchProject(Option<String>),
+    /// Let programs run in the project, or stop that.
+    Trust(bool),
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -1489,6 +1491,8 @@ impl Editor {
             ("wa", "") => return Effect::SaveAll,
             ("reload", "") => return Effect::ReloadConfig,
             ("term", "") => return Effect::Terminal,
+            ("trust", "") => return Effect::Trust(true),
+            ("trust", "off") => return Effect::Trust(false),
             ("grep", text) => {
                 return Effect::SearchProject((!text.is_empty()).then(|| text.to_owned()));
             }

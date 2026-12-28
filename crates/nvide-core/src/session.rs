@@ -337,7 +337,7 @@ fn decode_record(body: &[u8]) -> Option<Vec<(usize, Vec<Edit>)>> {
 }
 
 /// Unsaved text can be private, so only the user may look inside.
-fn create_private(directory: &Path) -> io::Result<()> {
+pub(crate) fn create_private(directory: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -388,7 +388,7 @@ fn encode(session: &Session) -> io::Result<String> {
     Ok(format!("{HEADER} {:016x}\n{body}", hash(body.as_bytes())))
 }
 
-fn put(body: &mut String, value: &str) {
+pub(crate) fn put(body: &mut String, value: &str) {
     body.push_str(&value.len().to_string());
     body.push(':');
     body.push_str(value);
@@ -488,10 +488,10 @@ fn is_consistent(session: &Session) -> bool {
         && tabs.all(|tab| session.documents.contains_key(&tab.document))
 }
 
-struct Values<'a>(&'a str);
+pub(crate) struct Values<'a>(pub &'a str);
 
 impl<'a> Values<'a> {
-    fn next(&mut self) -> Option<&'a str> {
+    pub fn next(&mut self) -> Option<&'a str> {
         let (len, rest) = self.0.split_once(':')?;
         let len = len.parse().ok()?;
         let value = rest.get(..len)?;
