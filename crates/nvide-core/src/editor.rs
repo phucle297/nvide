@@ -5,7 +5,7 @@ use crate::{
     document::{Document, DocumentError},
 };
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
-use nvide_ipc::schema::{Span, Style};
+use nvide_ipc::schema::{ColoredSpan, Span, Style};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -307,10 +307,8 @@ impl Editor {
     ) -> Visible {
         let (rows, columns) = (rows.max(1), columns.max(1));
         self.rows = rows;
-        let digits = (self.last_line() + 1).to_string().len();
-        // Line numbers give way when they would leave no room for text.
-        let numbered = self.options.number && digits + 1 < columns;
-        let gutter = if numbered { digits + 1 } else { 0 };
+        let gutter = self.gutter(columns);
+        let (numbered, digits) = (gutter > 0, gutter.saturating_sub(1));
         let columns = columns - gutter;
         let head = self.cursors[0].head;
         let line = self.line_of(head);
@@ -406,6 +404,44 @@ impl Editor {
             cursors,
             selections,
             styles: colored,
+        }
+    }
+
+    /// Colors the background of ranges in the window that `view` just described. A range over
+    /// several lines colors its first one.
+    pub fn backgrounds(
+        &self,
+        rows: usize,
+        columns: usize,
+        ranges: impl Iterator<Item = (Range<usize>, u32)>,
+    ) -> Vec<ColoredSpan> {
+        let gutter = self.gutter(columns);
+        let ranges = ranges.filter_map(|(range, background)| {
+            let start = range.start.min(self.len());
+            let line = self.line_of(start);
+            let last = self.line_end(line).max(start);
+            let from = self.display_column(line, start);
+            // An empty range still shows, for example a missing character at the end of a line.
+            let to = self.display_column(line, range.end.clamp(start, last));
+            let mut span = self.span(line, from..to.max(from + 1), rows, columns - gutter)?;
+            span.start += gutter as u16;
+            span.end += gutter as u16;
+            Some(ColoredSpan {
+                span,
+                foreground: 0,
+                background,
+            })
+        });
+        ranges.collect()
+    }
+
+    /// Line numbers give way when they would leave no room for text.
+    fn gutter(&self, columns: usize) -> usize {
+        let digits = (self.last_line() + 1).to_string().len();
+        if self.options.number && digits + 1 < columns {
+            digits + 1
+        } else {
+            0
         }
     }
 

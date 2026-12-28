@@ -90,14 +90,14 @@ pub struct EditorView {
     pub refresh_ms: u16,
 }
 
-fn text(value: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, SchemaError> {
+pub(crate) fn text(value: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, SchemaError> {
     value?
         .to_str()
         .map(str::to_owned)
         .map_err(|_| SchemaError::InvalidUtf8)
 }
 
-fn length(count: usize) -> Result<u32, SchemaError> {
+pub(crate) fn length(count: usize) -> Result<u32, SchemaError> {
     u32::try_from(count).map_err(|_| capnp::Error::failed("list is too long".to_owned()).into())
 }
 

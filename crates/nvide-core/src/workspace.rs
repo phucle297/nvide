@@ -5,15 +5,17 @@ use crate::{
     document::{Document, DocumentError, Fingerprint},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
+    language::{self, Servers},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
     places::{self, Places},
     session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
     trust,
 };
-use nvide_buffer::Buffer;
+use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Span, Style, ViewRequest, ViewSize,
+    ColoredSpan, EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Severity, Span, Style,
+    ViewRequest, ViewSize,
 };
 use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
@@ -50,6 +52,9 @@ const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
+/// Behind text with a problem, as 0xFFRRGGBB.
+const ERROR_COLOR: u32 = 0xff6b_2b36;
+const WARNING_COLOR: u32 = 0xff5a_4a1e;
 /// The smallest window a split may leave, including its header.
 const MIN_ROWS: usize = 3;
 const MIN_COLUMNS: usize = 10;
@@ -99,6 +104,11 @@ pub struct Workspace {
     terminal: Option<Terminal>,
     /// A hidden terminal keeps running.
     terminal_shown: bool,
+    language: Option<Servers>,
+    /// Whether programs may run in the project. `None` until something needs to know.
+    trusted: Option<bool>,
+    /// The user was told how to trust the project.
+    trust_explained: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
     choosing_window: bool,
     register: Register,
@@ -145,6 +155,9 @@ impl Default for Workspace {
             project: PathBuf::from("."),
             terminal: None,
             terminal_shown: false,
+            language: None,
+            trusted: None,
+            trust_explained: false,
             choosing_window: false,
             register: Register::default(),
             config: Config::default(),
@@ -224,6 +237,8 @@ impl Workspace {
         self.start_session(Some(path));
         if path.is_dir() {
             self.project = path.to_owned();
+            self.trusted = None;
+            self.language = None;
         }
         if !path.is_dir() {
             self.open_path(path);
@@ -957,11 +972,15 @@ impl Workspace {
     /// Makes the changes of this request outlive the core before it is answered (ADR-0029).
     fn protect(&mut self) {
         let documents = self.documents.iter_mut();
-        let edits = documents.filter_map(|(id, document)| {
-            let edits = document.take_edits();
-            (document.is_dirty() && !edits.is_empty()).then_some((*id, edits))
+        let mut edits: BTreeMap<_, _> = documents
+            .map(|(id, document)| (*id, document.take_edits()))
+            .collect();
+        self.sync_language(&edits);
+        edits.retain(|id, edits| {
+            let dirty = self.documents.get(id).is_some_and(Document::is_dirty);
+            dirty && !edits.is_empty()
         });
-        let edits: Vec<_> = edits.collect();
+        let edits: Vec<_> = edits.into_iter().collect();
         if self.store.is_none() {
             return;
         }
@@ -1146,11 +1165,75 @@ impl Workspace {
             Some(state) => trust::set(state, &self.project, trust),
             None => Err(std::io::Error::other("there is no place to remember it")),
         };
+        if result.is_ok() {
+            self.trusted = None;
+            self.trust_explained = true;
+            self.language = self.language.take().filter(|_| trust);
+        }
         self.message = match result {
             Ok(path) if trust => format!("programs may run in {}", path.display()),
             Ok(path) => format!("no programs run in {}", path.display()),
             Err(error) => format!("trust is unchanged: {error}"),
         };
+    }
+
+    // Language servers
+
+    /// Tells the servers what changed, and starts them when the first file needs one.
+    fn sync_language(&mut self, edits: &BTreeMap<DocumentId, Vec<Edit>>) {
+        if self.exit {
+            self.language = None;
+            return;
+        }
+        if self.language.is_none() {
+            let Ok(root) = std::path::absolute(&self.project) else {
+                return;
+            };
+            let mut paths = self.documents.values().filter_map(Document::path);
+            let Some(state) = self.state.as_ref() else {
+                return;
+            };
+            if !paths.any(|path| language::serves(path, &root)) {
+                return;
+            }
+            let trusted = self.trusted;
+            let trusted = trusted.unwrap_or_else(|| trust::is_trusted(state, &root));
+            self.trusted = Some(trusted);
+            if !trusted {
+                if !std::mem::replace(&mut self.trust_explained, true) {
+                    self.report("language servers are off; :trust lets them run in this project");
+                }
+                return;
+            }
+            match Servers::start(root) {
+                Ok(language) => self.language = Some(language),
+                Err(error) => {
+                    self.trusted = Some(false);
+                    self.report(&format!("no language servers: {error}"));
+                }
+            }
+        }
+        if let Some(language) = &mut self.language {
+            let news = language.poll();
+            language.sync(&self.documents, edits);
+            for news in news {
+                self.report(&news);
+            }
+        }
+    }
+
+    /// The most important problem on the line of the cursor.
+    fn problem_here(&self) -> Option<&str> {
+        let tab = self.tab();
+        let marks = self.language.as_ref()?.marks(tab.document);
+        let buffer = self.documents.get(&tab.document)?.buffer();
+        let cursor = tab.editor.place().0;
+        let line = buffer.char_to_line(cursor).ok()?;
+        let here = marks
+            .iter()
+            .filter(|mark| buffer.char_to_line(mark.range.start).ok() == Some(line));
+        let first = here.min_by_key(|mark| (!mark.range.contains(&cursor), mark.severity as u16));
+        first.map(|mark| mark.message.as_str())
     }
 
     // Project search
@@ -1361,7 +1444,7 @@ impl Workspace {
         }
     }
 
-    fn view_window(&mut self, id: WindowId, rect: Rect) -> Visible {
+    fn view_window(&mut self, id: WindowId, rect: Rect) -> (Visible, Vec<ColoredSpan>) {
         let options = self.config.options();
         let window = self.windows.entry(id).or_default();
         let tab = &mut window.tabs[window.active];
@@ -1369,15 +1452,24 @@ impl Workspace {
         let syntax = self.highlighter.wait(tab.document, Duration::ZERO);
         let styler = &mut self.styler;
         tab.editor.options = options;
+        let marks = self.language.as_ref().map(|l| l.marks(tab.document));
+        let marks = marks.unwrap_or_default().iter();
+        let problems = marks.filter_map(|mark| match mark.severity {
+            Severity::Error => Some((mark.range.clone(), ERROR_COLOR)),
+            Severity::Warning => Some((mark.range.clone(), WARNING_COLOR)),
+            Severity::Information | Severity::Hint => None,
+        });
         tab.editor.with_document(document, |editor| {
-            editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
+            let visible = editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
                 Some(syntax) => styler
                     .styles(syntax, bytes)
                     .into_iter()
                     .map(|(range, style)| (range, wire_style(style)))
                     .collect(),
                 None => Vec::new(),
-            })
+            });
+            let backgrounds = editor.backgrounds(rect.rows - 1, rect.columns, problems);
+            (visible, backgrounds)
         })
     }
 
@@ -1412,7 +1504,7 @@ impl Workspace {
             if self.highlight(id) {
                 refresh_ms = REFRESH_MS;
             }
-            let visible = self.view_window(id, rect);
+            let (visible, backgrounds) = self.view_window(id, rect);
             let Some(window) = self.windows.get(&id) else {
                 continue;
             };
@@ -1430,6 +1522,7 @@ impl Workspace {
                 shown.lines = visible.lines;
                 shown.selections = visible.selections;
                 shown.styles = visible.styles;
+                shown.colors = backgrounds;
                 if focused {
                     shown.cursors = visible.cursors;
                 }
@@ -1437,22 +1530,24 @@ impl Workspace {
             panes.push(shown);
         }
         panes.extend(bottom.map(|(pane, _)| pane));
-        if let Some(wait) = wait {
-            // Rounded up, so the next request does not come just too early.
-            let wait = u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1));
-            refresh_ms = if refresh_ms == 0 {
-                wait
-            } else {
-                refresh_ms.min(wait)
+        // Rounded up, so the next request does not come just too early.
+        let wait = wait.map_or(0, |wait| {
+            u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1))
+        });
+        let language = self.language.as_ref().map_or(0, Servers::refresh_ms);
+        for wait in [wait, language] {
+            refresh_ms = match (refresh_ms, wait) {
+                (0, wait) => wait,
+                (refresh_ms, 0) => refresh_ms,
+                (refresh_ms, wait) => refresh_ms.min(wait),
             };
         }
         let (line, column) = self.edit(|editor, _| editor.position());
         let tab = self.tab();
         let document = self.documents.get(&tab.document);
-        let message = if self.message.is_empty() {
-            tab.editor.message()
-        } else {
-            &self.message
+        let message = match (self.message.as_str(), tab.editor.message()) {
+            ("", "") => self.problem_here().unwrap_or_default(),
+            ("", message) | (message, _) => message,
         };
         EditorView {
             trace_id,

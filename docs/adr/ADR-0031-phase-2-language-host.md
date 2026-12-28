@@ -22,7 +22,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 
 ### Processes
 
-- `nvide-lang` is a process that depends on `nvide-ipc` only. The core starts it on a background thread and is its NRPC client, as with the terminal host. It exits when the core disconnects.
+- `nvide-lang` is a process that depends on `nvide-ipc` only. A background thread of the core starts it in the project directory and exchanges messages with it, so the core never waits for it. It exits when the core disconnects.
 - The host owns the servers: `rust-analyzer` for Rust, and `typescript-language-server --stdio` for TypeScript and JavaScript. The user installs them. Only absolute directories in `PATH` are searched, so a project cannot supply a server.
 - One server runs for each language and starts with the first document of that language.
 - A server that ends is started again after a backoff that doubles from 200 ms. After five ends in 60 seconds it stays off and the status line says so. The core treats a lost host the same way.
@@ -33,7 +33,9 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - NRPC 1.2 adds one request and one reply between the core and the host. A peer with NRPC 1.1 keeps working without them.
 - The request carries commands: open, change, and close a document; ask; and cancel. The reply carries events: answers, diagnostics, and server states. The host never waits for a server before it replies.
 - Documents have a number and a version. Changes are the edits that the buffer reports, in characters. The host keeps the text and converts between characters and the UTF-16 positions of the protocol.
-- An answer and a list of diagnostics name the version they were made for. The core drops them when the document has another version. Diagnostics stay on screen until newer ones come and move with the text.
+- An answer and a list of diagnostics name the version they were made for. The core drops answers when the document has another version. Diagnostics for one of the last 256 versions move with the edits since then, because `rust-analyzer` does not send a list again that did not change. They stay on screen until newer ones come.
+- `refreshMs` is 50 while something happens and 500 otherwise, so no message is pushed to the UI. Errors and warnings use the background colors that panes already have, and the status line shows the problem of the cursor line.
+- Files over 4 MiB, files outside the project, and files with a lone carriage return get no server.
 - A server message that cannot be read, or a position outside the text, drops that message and not the server.
 
 ### Edits

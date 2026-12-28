@@ -1188,6 +1188,7 @@ dependencies = [
  "nvide-ipc",
  "nvide-search",
  "nvide-syntax",
+ "serde_json",
 ]
 
 [[package]]
@@ -1202,6 +1203,7 @@ dependencies = [
 name = "nvide-lang"
 version = "0.1.0"
 dependencies = [
+ "nvide-ipc",
  "ropey",
  "serde_json",
 ]

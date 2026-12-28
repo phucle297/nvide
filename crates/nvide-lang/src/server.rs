@@ -1,4 +1,5 @@
-use crate::{message, text, Diagnostic, Edit, Event, Severity};
+use crate::{message, text};
+use nvide_ipc::schema::{Diagnostic, LanguageEvent, ServerState, Severity, TextEdit};
 use ropey::Rope;
 use serde_json::{json, Value};
 use std::{
@@ -21,7 +22,10 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 const END_PATIENCE: Duration = Duration::from_millis(500);
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAX_ENDS: usize = 5;
-const MAX_DIAGNOSTICS: usize = 10_000;
+const MAX_DIAGNOSTICS: usize = 2_000;
+const MAX_DIAGNOSTIC_CHARS: usize = 1_000;
+/// Earlier texts of a document, for diagnostics that come late.
+const MAX_PAST: usize = 256;
 /// Longer files are not read to place the diagnostics in them.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const INITIALIZE: u64 = 0;
@@ -107,6 +111,7 @@ struct Document {
     server: usize,
     version: u64,
     text: Rope,
+    past: VecDeque<(u64, Rope)>,
 }
 
 /// The servers of one project and the documents they know.
@@ -150,6 +155,7 @@ impl Host {
             server,
             version,
             text: Rope::from_str(content),
+            past: VecDeque::new(),
         };
         self.servers[server].tell("textDocument/didOpen", opened(&document));
         self.documents.insert(id, document);
@@ -160,13 +166,18 @@ impl Host {
     }
 
     /// Returns false when the edits do not fit, after which the document must be opened again.
-    pub fn change(&mut self, id: u64, version: u64, edits: &[Edit]) -> bool {
+    pub fn change(&mut self, id: u64, version: u64, edits: &[TextEdit]) -> bool {
         let Some(document) = self.documents.get_mut(&id) else {
             return false;
         };
+        let before = document.text.clone();
         let Some(changes) = text::apply(&mut document.text, edits) else {
             return false;
         };
+        document.past.push_back((document.version, before));
+        if document.past.len() > MAX_PAST {
+            document.past.pop_front();
+        }
         document.version = version;
         let parameters = json!({
             "textDocument": {"uri": document.uri, "version": version},
@@ -174,6 +185,14 @@ impl Host {
         });
         self.servers[document.server].tell("textDocument/didChange", parameters);
         true
+    }
+
+    /// Some servers check the whole project only when a file is saved.
+    pub fn save(&mut self, id: u64) {
+        if let Some(document) = self.documents.get(&id) {
+            let parameters = json!({"textDocument": {"uri": document.uri}});
+            self.servers[document.server].tell("textDocument/didSave", parameters);
+        }
     }
 
     pub fn close(&mut self, id: u64) {
@@ -184,7 +203,7 @@ impl Host {
     }
 
     /// Does what is due and returns what the servers said since the last call. Never waits.
-    pub fn poll(&mut self) -> Vec<Event> {
+    pub fn poll(&mut self) -> Vec<LanguageEvent> {
         let mut events = Vec::new();
         for at in 0..self.servers.len() {
             self.poll_server(at, &mut events);
@@ -192,7 +211,7 @@ impl Host {
         events
     }
 
-    fn poll_server(&mut self, at: usize, events: &mut Vec<Event>) {
+    fn poll_server(&mut self, at: usize, events: &mut Vec<LanguageEvent>) {
         let server = &mut self.servers[at];
         if matches!(server.state, State::Waiting(due) if Instant::now() >= due) {
             server.start(&self.root, events);
@@ -229,7 +248,7 @@ impl Host {
         }
     }
 
-    fn receive(&mut self, at: usize, message: &Value, events: &mut Vec<Event>) {
+    fn receive(&mut self, at: usize, message: &Value, events: &mut Vec<LanguageEvent>) {
         let server = &mut self.servers[at];
         match (message["method"].as_str(), message.get("id")) {
             (Some(method), Some(id)) => server.send(answer(method, id, &message["params"])),
@@ -252,62 +271,82 @@ impl Host {
                 for document in self.documents.values().filter(|d| d.server == at) {
                     server.tell("textDocument/didOpen", opened(document));
                 }
-                events.push(Event::Ready(server.program.name));
+                events.push(happened(server.program.name, ServerState::Ready, ""));
             }
             _ => {}
         }
     }
 
-    /// `None` when the message is stale or broken.
-    fn diagnostics(&self, parameters: &Value) -> Option<Event> {
+    /// `None` when the message is broken or for a text that nobody knows any more.
+    fn diagnostics(&mut self, parameters: &Value) -> Option<LanguageEvent> {
         let path = text::from_uri(parameters["uri"].as_str()?)?;
         let list = parameters["diagnostics"].as_array()?;
-        let open = self.documents.values().find(|d| same_file(&d.path, &path));
+        let mut documents = self.documents.values_mut();
         let from_disk;
-        let (path, version, content) = match open {
+        let (path, version, content) = match documents.find(|d| same_file(&d.path, &path)) {
             Some(document) => {
-                let made_for = parameters["version"].as_u64();
-                if made_for.is_some_and(|version| version != document.version) {
-                    return None;
+                let version = match &parameters["version"] {
+                    // A server that names no version means the last one it was told.
+                    Value::Null => document.version,
+                    version => version.as_u64()?,
+                };
+                // Servers answer in order, so nothing asks for the older texts again.
+                while document.past.front().is_some_and(|(old, _)| *old < version) {
+                    document.past.pop_front();
                 }
-                let path = document.path.clone();
-                (path, Some(document.version), &document.text)
-            }
-            None if list.is_empty() => {
-                let list = Vec::new();
-                let version = None;
-                return Some(Event::Diagnostics {
-                    path,
-                    version,
-                    list,
-                });
+                let content = match document.past.front() {
+                    Some((old, content)) if *old == version => content,
+                    _ if document.version == version => &document.text,
+                    _ => return None,
+                };
+                (document.path.clone(), version, content)
             }
             None => {
-                if fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+                from_disk = if list.is_empty() {
+                    Rope::new()
+                } else if fs::metadata(&path).ok()?.len() <= MAX_FILE_BYTES {
+                    Rope::from(fs::read_to_string(&path).ok()?)
+                } else {
                     return None;
-                }
-                from_disk = Rope::from(fs::read_to_string(&path).ok()?);
-                (path, None, &from_disk)
+                };
+                (path, 0, &from_disk)
             }
         };
         let list = list.iter().take(MAX_DIAGNOSTICS).map(|item| {
+            let (start, end) = (&item["range"]["start"], &item["range"]["end"]);
+            let (start, end) = (
+                text::from_lsp(content, start)?,
+                text::from_lsp(content, end)?,
+            );
+            let offset = |at: text::Position| (content.line_to_char(at.line) + at.column) as u64;
+            let message = item["message"].as_str()?;
             Some(Diagnostic {
-                start: text::from_lsp(content, &item["range"]["start"])?,
-                end: text::from_lsp(content, &item["range"]["end"])?,
+                start: offset(start),
+                end: offset(end).max(offset(start)),
+                line: start.line as u64,
+                column: start.column as u64,
                 severity: match item["severity"].as_u64() {
                     Some(2) => Severity::Warning,
                     Some(3) => Severity::Information,
                     Some(4) => Severity::Hint,
                     _ => Severity::Error,
                 },
-                message: item["message"].as_str()?.to_owned(),
+                message: message.chars().take(MAX_DIAGNOSTIC_CHARS).collect(),
             })
         });
-        Some(Event::Diagnostics {
-            path,
+        Some(LanguageEvent::Diagnostics {
+            path: path.to_str()?.to_owned(),
             version,
             list: list.collect::<Option<_>>()?,
         })
+    }
+}
+
+fn happened(name: &str, state: ServerState, reason: &str) -> LanguageEvent {
+    LanguageEvent::Server {
+        name: name.to_owned(),
+        state,
+        reason: reason.to_owned(),
     }
 }
 
@@ -367,7 +406,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(&mut self, root: &Path, events: &mut Vec<Event>) {
+    fn start(&mut self, root: &Path, events: &mut Vec<LanguageEvent>) {
         let name = self.program.name;
         let started = match (&self.program.path, text::to_uri(root)) {
             (Ok(path), Some(uri)) => Process::start(path, &self.program.arguments, root)
@@ -384,13 +423,13 @@ impl Server {
             // Trying again would not help.
             Err(reason) => {
                 self.state = State::Off;
-                events.push(Event::Off(name, reason));
+                events.push(happened(name, ServerState::Off, &reason));
             }
         }
     }
 
     /// Plans the next start, or gives up when the server ended too often.
-    fn ended(&mut self, reason: &str, events: &mut Vec<Event>) {
+    fn ended(&mut self, reason: &str, events: &mut Vec<LanguageEvent>) {
         let now = Instant::now();
         self.ends.push_back(now);
         while self
@@ -403,11 +442,11 @@ impl Server {
         let name = self.program.name;
         if self.ends.len() >= MAX_ENDS {
             self.state = State::Off;
-            events.push(Event::Off(name, reason.to_owned()));
+            events.push(happened(name, ServerState::Off, reason));
         } else {
             let backoff = Duration::from_millis(100 << self.ends.len());
             self.state = State::Waiting(now + backoff);
-            events.push(Event::Restarting(name, reason.to_owned()));
+            events.push(happened(name, ServerState::Restarting, reason));
         }
     }
 
@@ -435,7 +474,7 @@ fn initialize(root: &str) -> Value {
         "capabilities": {
             "general": {"positionEncodings": ["utf-16"]},
             "textDocument": {
-                "synchronization": {},
+                "synchronization": {"didSave": true},
                 "publishDiagnostics": {"versionSupport": true},
             },
             "workspace": {"configuration": true, "workspaceFolders": true},

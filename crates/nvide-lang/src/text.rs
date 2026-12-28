@@ -1,6 +1,6 @@
 //! Positions and file names as language servers write them.
 
-use crate::Edit;
+use nvide_ipc::schema::TextEdit;
 use ropey::Rope;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -42,17 +42,16 @@ pub fn to_lsp(text: &Rope, offset: usize) -> Option<Value> {
 
 /// Applies edits in order and returns them as LSP content changes. `None`, with the text
 /// unchanged, when an edit is outside the text.
-pub fn apply(text: &mut Rope, edits: &[Edit]) -> Option<Vec<Value>> {
+pub fn apply(text: &mut Rope, edits: &[TextEdit]) -> Option<Vec<Value>> {
     let mut changed = text.clone();
     let mut changes = Vec::new();
     for edit in edits {
-        if edit.start > edit.end {
-            return None;
-        }
-        let (start, end) = (to_lsp(&changed, edit.start)?, to_lsp(&changed, edit.end)?);
+        let from = usize::try_from(edit.start).ok()?;
+        let to = usize::try_from(edit.end).ok().filter(|to| from <= *to)?;
+        let (start, end) = (to_lsp(&changed, from)?, to_lsp(&changed, to)?);
         changes.push(json!({"range": {"start": start, "end": end}, "text": edit.text}));
-        changed.remove(edit.start..edit.end);
-        changed.insert(edit.start, &edit.text);
+        changed.remove(from..to);
+        changed.insert(from, &edit.text);
     }
     *text = changed;
     Some(changes)
@@ -130,7 +129,7 @@ mod tests {
 
     #[test]
     fn edits_apply_in_order_or_not_at_all() {
-        let edit = |start, end, text: &str| Edit {
+        let edit = |start, end, text: &str| TextEdit {
             start,
             end,
             text: text.to_owned(),

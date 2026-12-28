@@ -4,6 +4,7 @@ enum Role {
   ui @0;
   core @1;
   terminal @2;
+  language @3;
 }
 
 enum Compression {
@@ -172,4 +173,72 @@ struct EditorView {
   column @9 :UInt64;
   exit @10 :Bool;
   refreshMs @11 :UInt16;
+}
+
+# NRPC 1.2 (ADR-0031). Offsets count characters.
+
+struct TextEdit {
+  start @0 :UInt64;
+  end @1 :UInt64;
+  text @2 :Text;
+}
+
+struct LanguageCommand {
+  document @0 :UInt64;
+  version @1 :UInt64;
+  union {
+    open :group {
+      path @2 :Text;
+      text @3 :Text;
+    }
+    change @4 :List(TextEdit);
+    save @5 :Void;
+    close @6 :Void;
+  }
+}
+
+struct LanguageRequest {
+  commands @0 :List(LanguageCommand);
+}
+
+enum Severity {
+  error @0;
+  warning @1;
+  information @2;
+  hint @3;
+}
+
+struct Diagnostic {
+  start @0 :UInt64;
+  end @1 :UInt64;
+  line @2 :UInt64;
+  column @3 :UInt64;
+  severity @4 :Severity;
+  message @5 :Text;
+}
+
+struct LanguageEvent {
+  union {
+    diagnostics :group {
+      path @0 :Text;
+      # The version of the open document, or 0 for the file on the disk.
+      version @1 :UInt64;
+      list @2 :List(Diagnostic);
+    }
+    server :group {
+      name @3 :Text;
+      state @4 :ServerState;
+      reason @5 :Text;
+    }
+  }
+}
+
+enum ServerState {
+  ready @0;
+  restarting @1;
+  off @2;
+}
+
+struct LanguageReply {
+  events @0 :List(LanguageEvent);
 }

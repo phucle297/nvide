@@ -4,6 +4,8 @@ pub mod config;
 pub mod document;
 pub mod editor;
 pub mod explorer;
+mod host;
+pub mod language;
 pub mod layout;
 pub mod places;
 pub mod session;

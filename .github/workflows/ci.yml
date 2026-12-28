@@ -63,7 +63,7 @@ jobs:
               "nvide-platform": set(),
               "nvide-ipc": {"nvide-platform", "nvide-rpc-schema"},
               "nvide-rpc-schema": set(),
-              "nvide-lang": set(),
+              "nvide-lang": {"nvide-ipc"},
               "nvide-search": set(),
               "nvide-syntax": set(),
               "nvide-term": {"nvide-ipc"},

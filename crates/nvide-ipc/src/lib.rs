@@ -41,9 +41,11 @@ pub const MESSAGE_KEY: u8 = 13;
 pub const MESSAGE_VIEW_REQUEST: u8 = 14;
 pub const MESSAGE_OPEN: u8 = 15;
 pub const MESSAGE_EDITOR_VIEW: u8 = 16;
+pub const MESSAGE_LANGUAGE: u8 = 17;
+pub const MESSAGE_LANGUAGE_REPLY: u8 = 18;
 
-/// The newest minor of major 1 that this build speaks (ADR-0025).
-const NEWEST_MINOR: u16 = 1;
+/// The newest minor of major 1 that this build speaks (ADR-0025, ADR-0031).
+const NEWEST_MINOR: u16 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
@@ -885,6 +887,20 @@ impl<S: Read + Write> Client<S> {
         self.editor_request(MESSAGE_OPEN, schema::encode_open(request), deadline)
     }
 
+    /// Tells the language host what changed and returns what it has to say.
+    pub fn language_before(
+        &mut self,
+        commands: &[schema::LanguageCommand],
+        deadline: Instant,
+    ) -> Result<Vec<schema::LanguageEvent>, ProtocolError> {
+        if self.session.minor() < 2 {
+            return Err(ProtocolError::Lifecycle("the peer does not speak NRPC 1.2"));
+        }
+        let body = schema::encode_language_request(commands)?;
+        let body = self.request(MESSAGE_LANGUAGE, body, MESSAGE_LANGUAGE_REPLY, deadline)?;
+        Ok(schema::decode_language_reply(&body)?)
+    }
+
     fn editor_request(
         &mut self,
         kind: u8,
@@ -968,13 +984,15 @@ impl<S: Read + Write> Client<S> {
     }
 }
 
-/// A request the core answers. The terminal host answers `Key` and `View`.
+/// A request the core answers. The terminal host answers `Key` and `View`, and the language host
+/// answers `Language`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     Edit(schema::EditRequest),
     Key(schema::KeyRequest),
     View(schema::ViewRequest),
     Open(schema::OpenRequest),
+    Language(Vec<schema::LanguageCommand>),
 }
 
 impl Request {
@@ -988,16 +1006,20 @@ impl Request {
             MESSAGE_KEY if minor >= 1 => Self::Key(schema::decode_key(body)?),
             MESSAGE_VIEW_REQUEST if minor >= 1 => Self::View(schema::decode_view_request(body)?),
             MESSAGE_OPEN if minor >= 1 => Self::Open(schema::decode_open(body)?),
+            MESSAGE_LANGUAGE if minor >= 2 => {
+                Self::Language(schema::decode_language_request(body)?)
+            }
             _ => return Ok(None),
         }))
     }
 }
 
-/// `Edit` is answered by `Viewport` and every other request by `View`.
+/// `Edit` is answered by `Viewport`, `Language` by `Language`, and every other request by `View`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
     Viewport(schema::ViewportSnapshot),
     View(schema::EditorView),
+    Language(Vec<schema::LanguageEvent>),
 }
 
 impl Response {
@@ -1009,6 +1031,10 @@ impl Response {
             Self::View(view) => {
                 application_message(MESSAGE_EDITOR_VIEW, schema::encode_editor_view(view)?)
             }
+            Self::Language(events) => application_message(
+                MESSAGE_LANGUAGE_REPLY,
+                schema::encode_language_reply(events)?,
+            ),
         })
     }
 }
@@ -1099,6 +1125,12 @@ mod tests {
             application_message(MESSAGE_VIEW_REQUEST, schema::encode_view_request(&request));
         assert_eq!(Request::decode(&payload, 0)?, None);
         assert_eq!(Request::decode(&payload, 1)?, Some(Request::View(request)));
+        let payload = application_message(MESSAGE_LANGUAGE, schema::encode_language_request(&[])?);
+        assert_eq!(Request::decode(&payload, 1)?, None);
+        assert_eq!(
+            Request::decode(&payload, 2)?,
+            Some(Request::Language(Vec::new()))
+        );
         assert_eq!(Request::decode(&[], 1)?, None);
         assert_eq!(Request::decode(&[200], 1)?, None);
         assert!(Request::decode(&[MESSAGE_KEY, 0xff], 1).is_err());
@@ -1214,7 +1246,7 @@ mod tests {
         connector.accept_hello_ack(reply)?;
         assert!(connector.is_established() && listener.is_established());
         assert_eq!(connector.maximum_payload(), 2048);
-        assert_eq!((connector.minor(), listener.minor()), (1, 1));
+        assert_eq!((connector.minor(), listener.minor()), (2, 2));
 
         let mut listener = Session::new(Side::Listener, schema::Role::Core, 2048);
         hello.supported_versions = vec![schema::Version { major: 1, minor: 0 }];

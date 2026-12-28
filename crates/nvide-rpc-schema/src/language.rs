@@ -1,0 +1,253 @@
+//! NRPC 1.2 messages between the core and the language host.
+
+use crate::{
+    editor::{length, text},
+    nrpc_capnp::{self, language_command, language_event},
+    SchemaError,
+};
+use capnp::{message::ReaderOptions, serialize};
+use std::io::Cursor;
+
+pub use nrpc_capnp::{ServerState, Severity};
+
+/// One replacement, in characters of the text that the edits before it left.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextEdit {
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+}
+
+/// What the host must know about document `document`, whose text is then `version`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LanguageCommand {
+    pub document: u64,
+    pub version: u64,
+    pub action: LanguageAction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LanguageAction {
+    Open {
+        path: String,
+        text: String,
+    },
+    Change(Vec<TextEdit>),
+    /// The text was written to the disk.
+    Save,
+    Close,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Diagnostic {
+    /// Characters of the text that the list was made for.
+    pub start: u64,
+    pub end: u64,
+    /// Where `start` is, counted from zero.
+    pub line: u64,
+    pub column: u64,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LanguageEvent {
+    /// Replaces every earlier diagnostic of the file.
+    Diagnostics {
+        path: String,
+        /// The version of the open document, or 0 for the file on the disk.
+        version: u64,
+        list: Vec<Diagnostic>,
+    },
+    Server {
+        name: String,
+        state: ServerState,
+        reason: String,
+    },
+}
+
+pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, SchemaError> {
+    let mut message = capnp::message::Builder::new_default();
+    let root = message.init_root::<nrpc_capnp::language_request::Builder<'_>>();
+    let mut list = root.init_commands(length(commands.len())?);
+    for (index, command) in (0..).zip(commands) {
+        let mut item = list.reborrow().get(index);
+        item.set_document(command.document);
+        item.set_version(command.version);
+        match &command.action {
+            LanguageAction::Open { path, text } => {
+                let mut open = item.init_open();
+                open.set_path(path.as_str());
+                open.set_text(text.as_str());
+            }
+            LanguageAction::Change(edits) => {
+                let mut list = item.init_change(length(edits.len())?);
+                for (index, edit) in (0..).zip(edits) {
+                    let mut item = list.reborrow().get(index);
+                    item.set_start(edit.start);
+                    item.set_end(edit.end);
+                    item.set_text(edit.text.as_str());
+                }
+            }
+            LanguageAction::Save => item.set_save(()),
+            LanguageAction::Close => item.set_close(()),
+        }
+    }
+    Ok(serialize::write_message_to_words(&message))
+}
+
+pub fn decode_language_request(bytes: &[u8]) -> Result<Vec<LanguageCommand>, SchemaError> {
+    let message = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())?;
+    let root = message.get_root::<nrpc_capnp::language_request::Reader<'_>>()?;
+    let commands = root.get_commands()?.iter().map(|item| {
+        Ok(LanguageCommand {
+            document: item.get_document(),
+            version: item.get_version(),
+            action: match item.which().map_err(|_| SchemaError::UnknownEnum)? {
+                language_command::Open(open) => LanguageAction::Open {
+                    path: text(open.get_path())?,
+                    text: text(open.get_text())?,
+                },
+                language_command::Change(edits) => {
+                    let edits = edits?.iter().map(|edit| {
+                        Ok(TextEdit {
+                            start: edit.get_start(),
+                            end: edit.get_end(),
+                            text: text(edit.get_text())?,
+                        })
+                    });
+                    LanguageAction::Change(edits.collect::<Result<_, SchemaError>>()?)
+                }
+                language_command::Save(()) => LanguageAction::Save,
+                language_command::Close(()) => LanguageAction::Close,
+            },
+        })
+    });
+    commands.collect()
+}
+
+pub fn encode_language_reply(events: &[LanguageEvent]) -> Result<Vec<u8>, SchemaError> {
+    let mut message = capnp::message::Builder::new_default();
+    let root = message.init_root::<nrpc_capnp::language_reply::Builder<'_>>();
+    let mut items = root.init_events(length(events.len())?);
+    for (index, event) in (0..).zip(events) {
+        let item = items.reborrow().get(index);
+        match event {
+            LanguageEvent::Diagnostics {
+                path,
+                version,
+                list,
+            } => {
+                let mut item = item.init_diagnostics();
+                item.set_path(path.as_str());
+                item.set_version(*version);
+                let mut items = item.init_list(length(list.len())?);
+                for (index, diagnostic) in (0..).zip(list) {
+                    let mut item = items.reborrow().get(index);
+                    item.set_start(diagnostic.start);
+                    item.set_end(diagnostic.end);
+                    item.set_line(diagnostic.line);
+                    item.set_column(diagnostic.column);
+                    item.set_severity(diagnostic.severity);
+                    item.set_message(diagnostic.message.as_str());
+                }
+            }
+            LanguageEvent::Server {
+                name,
+                state,
+                reason,
+            } => {
+                let mut item = item.init_server();
+                item.set_name(name.as_str());
+                item.set_state(*state);
+                item.set_reason(reason.as_str());
+            }
+        }
+    }
+    Ok(serialize::write_message_to_words(&message))
+}
+
+pub fn decode_language_reply(bytes: &[u8]) -> Result<Vec<LanguageEvent>, SchemaError> {
+    let message = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())?;
+    let root = message.get_root::<nrpc_capnp::language_reply::Reader<'_>>()?;
+    let events = root.get_events()?.iter().map(|item| {
+        Ok(match item.which().map_err(|_| SchemaError::UnknownEnum)? {
+            language_event::Diagnostics(item) => {
+                let list = item.get_list()?.iter().map(|item| {
+                    Ok(Diagnostic {
+                        start: item.get_start(),
+                        end: item.get_end(),
+                        line: item.get_line(),
+                        column: item.get_column(),
+                        severity: item.get_severity().map_err(|_| SchemaError::UnknownEnum)?,
+                        message: text(item.get_message())?,
+                    })
+                });
+                LanguageEvent::Diagnostics {
+                    path: text(item.get_path())?,
+                    version: item.get_version(),
+                    list: list.collect::<Result<_, SchemaError>>()?,
+                }
+            }
+            language_event::Server(item) => LanguageEvent::Server {
+                name: text(item.get_name())?,
+                state: item.get_state().map_err(|_| SchemaError::UnknownEnum)?,
+                reason: text(item.get_reason())?,
+            },
+        })
+    });
+    events.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_messages_roundtrip() -> Result<(), SchemaError> {
+        let command = |action| LanguageCommand {
+            document: 3,
+            version: 8,
+            action,
+        };
+        let commands = [
+            command(LanguageAction::Open {
+                path: "/é".to_owned(),
+                text: "λ".to_owned(),
+            }),
+            command(LanguageAction::Change(vec![TextEdit {
+                start: 1,
+                end: 2,
+                text: "x".to_owned(),
+            }])),
+            command(LanguageAction::Save),
+            command(LanguageAction::Close),
+        ];
+        let bytes = encode_language_request(&commands)?;
+        assert_eq!(decode_language_request(&bytes)?, commands);
+
+        let events = [
+            LanguageEvent::Diagnostics {
+                path: "/é".to_owned(),
+                version: 8,
+                list: vec![Diagnostic {
+                    start: 1,
+                    end: 2,
+                    line: 3,
+                    column: 4,
+                    severity: Severity::Hint,
+                    message: "m".to_owned(),
+                }],
+            },
+            LanguageEvent::Server {
+                name: "s".to_owned(),
+                state: ServerState::Off,
+                reason: "r".to_owned(),
+            },
+        ];
+        let bytes = encode_language_reply(&events)?;
+        assert_eq!(decode_language_reply(&bytes)?, events);
+        assert!(decode_language_reply(&bytes[..bytes.len() / 2]).is_err());
+        Ok(())
+    }
+}

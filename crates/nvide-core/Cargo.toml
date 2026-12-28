@@ -12,5 +12,13 @@ nvide-ipc = { path = "../nvide-ipc" }
 nvide-search = { path = "../nvide-search" }
 nvide-syntax = { path = "../nvide-syntax" }
 
+[dev-dependencies]
+serde_json.workspace = true
+
+[[test]]
+name = "language"
+# The test program is also the fake server.
+harness = false
+
 [lints]
 workspace = true

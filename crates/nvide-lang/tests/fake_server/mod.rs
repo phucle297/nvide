@@ -1,4 +1,5 @@
-//! A language server for tests. It reports the text it knows as a diagnostic, and a document
+//! A language server for tests. The test program runs again as the server, because Cargo promises
+//! no place for other helper programs. It reports the text it knows as a diagnostic, and a document
 //! that contains `crash`, `garbage`, or `hang` makes it do that.
 
 use serde_json::{json, Value};
@@ -7,7 +8,7 @@ use std::{
     io::{self, BufRead, Read, Write},
 };
 
-fn main() -> io::Result<()> {
+pub fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut texts: HashMap<String, Vec<u16>> = HashMap::new();
     if std::env::args().any(|argument| argument == "--never-start") {

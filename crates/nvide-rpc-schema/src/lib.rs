@@ -9,7 +9,9 @@ pub mod nrpc_capnp {
 }
 
 mod editor;
+mod language;
 pub use editor::*;
+pub use language::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Version {
@@ -22,6 +24,7 @@ pub enum Role {
     Ui,
     Core,
     Terminal,
+    Language,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -281,6 +284,7 @@ fn role_to_schema(role: Role) -> nrpc_capnp::Role {
         Role::Ui => nrpc_capnp::Role::Ui,
         Role::Core => nrpc_capnp::Role::Core,
         Role::Terminal => nrpc_capnp::Role::Terminal,
+        Role::Language => nrpc_capnp::Role::Language,
     }
 }
 
@@ -289,6 +293,7 @@ fn role_from_schema(role: nrpc_capnp::Role) -> Role {
         nrpc_capnp::Role::Ui => Role::Ui,
         nrpc_capnp::Role::Core => Role::Core,
         nrpc_capnp::Role::Terminal => Role::Terminal,
+        nrpc_capnp::Role::Language => Role::Language,
     }
 }
 

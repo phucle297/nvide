@@ -1,14 +1,11 @@
 //! The core's side of the terminal host process (ADR-0027).
 
+use crate::host::Host;
 use nvide_ipc::{
-    schema::{EditorView, KeyRequest, Role, ViewRequest, ViewSize},
-    Client, LocalListener, LocalStream, ProtocolError,
+    schema::{EditorView, KeyRequest, ViewRequest, ViewSize},
+    Client, LocalStream, ProtocolError,
 };
 use std::{
-    env,
-    error::Error,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -18,23 +15,6 @@ use std::{
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Keys typed before the host is ready.
 const MAX_WAITING_KEYS: usize = 1_024;
-
-/// A running host. Dropping it ends the process and with it the shell.
-struct Host {
-    child: Child,
-    client: Client<LocalStream>,
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        stop(&mut self.child);
-    }
-}
-
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
 
 enum State {
     Starting(Receiver<Result<Host, String>>),
@@ -64,7 +44,8 @@ impl Terminal {
         let started = thread::Builder::new()
             .name("nvide-terminal-start".to_owned())
             .spawn(move || {
-                let host = start_host().map_err(|error| error.to_string());
+                let host = Host::start("nvide-term", "NVIDE_TERM_BIN", None)
+                    .map_err(|error| error.to_string());
                 // If the terminal was dropped meanwhile, dropping the host stops it.
                 let _ = sender.send(host);
             });
@@ -134,33 +115,6 @@ impl Terminal {
                 self.latest = None;
                 self.state = State::Ended(format!("terminal lost: {error}"));
             }
-        }
-    }
-}
-
-fn start_host() -> Result<Host, Box<dyn Error>> {
-    let program = match env::var_os("NVIDE_TERM_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => nvide_ipc::sibling_executable("nvide-term")?,
-    };
-    let endpoint = nvide_ipc::local_endpoint()?;
-    let listener = LocalListener::bind(&endpoint)?;
-    let mut child = Command::new(program)
-        .arg("--endpoint")
-        .arg(&endpoint)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let client = listener
-        .accept()
-        .map_err(ProtocolError::from)
-        .and_then(|stream| Client::connect(stream, Role::Core));
-    match client {
-        Ok(client) => Ok(Host { child, client }),
-        Err(error) => {
-            stop(&mut child);
-            Err(error.into())
         }
     }
 }
