@@ -1,0 +1,112 @@
+# What NVide has to show in this project. docs/phase-2/P2.1-navigation-fixtures.md explains the format.
+program rust-analyzer 0.3.3162
+program rustc 1.82.0
+
+definition: a function through its import
+at src/main.rs: let first = ^unit
+to src/shapes.rs: pub fn ^unit() -> Square {
+
+definition: a type through a public import
+at src/main.rs: second = ^Square
+to src/shapes/square.rs: pub struct ^Square {
+
+definition: an associated function
+at src/main.rs: Square::^new(3)
+to src/shapes/square.rs: pub fn ^new(side: u32) -> Self {
+
+definition: a field
+at src/main.rs: second.^side
+to src/shapes/square.rs: pub ^side: u32,
+
+definition: a trait under another name
+at src/main.rs: T: ^Measure
+to src/area.rs: pub trait ^Area {
+
+definition: a method of a trait in a closure
+at src/main.rs: item.^area()
+to src/area.rs: fn ^area(&self) -> u32;
+
+definition: a function in the same file
+at src/main.rs: = ^total(
+to src/main.rs: fn ^total<T: Measure>
+
+definition: a macro
+at src/main.rs: = ^twice!(sum)
+to src/main.rs: macro_rules! ^twice {
+
+definition: a variable in the argument of a macro
+at src/main.rs: twice!(^sum)
+to src/main.rs: let ^sum = total
+
+definition: a module
+at src/main.rs: mod ^shapes;
+to src/shapes.rs: ^mod square;
+
+definition: a type where it is exported again
+at src/shapes.rs: pub use square::^Square;
+to src/shapes/square.rs: pub struct ^Square {
+
+definition: a trait where it is implemented
+at src/shapes/square.rs: impl ^Area for
+to src/area.rs: pub trait ^Area {
+
+definition: a short field is a field and a parameter
+at src/shapes/square.rs: Self { ^side }
+to src/shapes/square.rs: pub fn new(^side: u32) -> Self {
+to src/shapes/square.rs: pub ^side: u32,
+
+definition: the standard library
+at src/main.rs: items.^iter()
+to mod.rs: pub fn ^iter(&self) -> Iter<'_, T> {
+
+references: a method of a trait
+at src/area.rs: fn ^area
+to src/main.rs: item.^area()
+to src/shapes/square.rs: fn ^area(&self)
+to src/area.rs: fn ^area(&self)
+
+references: a field
+at src/shapes/square.rs: pub ^side
+to src/main.rs: second.^side
+to src/shapes/square.rs: Self { ^side }
+to src/shapes/square.rs: self.^side * self.side
+to src/shapes/square.rs: self.side * self.^side
+to src/shapes/square.rs: pub ^side: u32,
+
+references: an associated function
+at src/shapes/square.rs: pub fn ^new
+to src/main.rs: Square::^new(3)
+to src/shapes.rs: Square::^new(1)
+to src/shapes/square.rs: pub fn ^new
+
+hover: a function
+at src/main.rs: let first = ^unit
+shows pub fn unit() -> Square
+
+hover: a type with its description
+at src/main.rs: second = ^Square
+shows pub struct Square {
+shows A square with whole sides.
+
+completion: a field
+edit src/main.rs: second.side;=>second.;
+at src/main.rs: let side = second.^;
+type si
+shows side
+line src/main.rs: let side = second.side;
+
+rename renamed: a field in every file
+at src/shapes/square.rs: pub ^side
+line src/main.rs: let side = second.renamed;
+line src/shapes/square.rs: pub renamed: u32,
+line src/shapes/square.rs: self.renamed * self.renamed
+
+format: a file
+edit src/main.rs: let first = unit();=>let first   =   unit( );
+at src/main.rs: ^mod area;
+line src/main.rs: let first = unit();
+
+problems: an argument of the wrong type
+edit src/main.rs: Square::new(3)=>Square::new("3")
+at src/main.rs: ^mod area;
+shows src/main.rs:19: error: expected u32, found &'static str

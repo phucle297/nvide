@@ -157,7 +157,7 @@ The gates are ordered. Workspace implementation is blocked until P0.1 and the P0
 | P2.2 | Complete MVP command-palette command/provider inventory | UI owner | Phase lead + independent reviewer | Palette completeness claim |
 | P2.3 | WAL acknowledgement/durability contract and crash matrix for UI, core, and hosts at before/after acknowledgement points | Core owner | ADR acceptance if architecture changes; otherwise phase lead + independent reviewer | Recovery implementation and no-data-loss claim |
 
-**Gate status (2026-12-28):** The project owner directed Phase 2 implementation to start before Phase 1 exits. This is an owner exception to the phase order, not a Phase 1 exit or an approval. P2.3 is proposed in ADR-0029. P2.2 is proposed in `docs/phase-2/P2.2-command-palette.md`. P2.1 is not written. Progress is in `docs/evidence/phase-2.md`.
+**Gate status (2026-12-28):** The project owner directed Phase 2 implementation to start before Phase 1 exits. This is an owner exception to the phase order, not a Phase 1 exit or an approval. P2.3 is proposed in ADR-0029. P2.2 is proposed in `docs/phase-2/P2.2-command-palette.md`. P2.1 is proposed in `docs/phase-2/P2.1-navigation-fixtures.md`. Progress is in `docs/evidence/phase-2.md`.
 
 ADR-0016 fixes the trust rule: gitoxide status/diff read-only operations may run in an untrusted workspace; every Git CLI write and hook-capable operation is blocked until the workspace is trusted. This is not left to implementation choice.
 

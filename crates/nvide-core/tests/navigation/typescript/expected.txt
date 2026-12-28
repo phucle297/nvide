@@ -1,0 +1,105 @@
+# What NVide has to show in this project. docs/phase-2/P2.1-navigation-fixtures.md explains the format.
+program typescript-language-server 6.1.0
+program tsc 6.0.3
+
+definition: a default export through an import and an export
+at src/main.ts: const first = ^unit
+to src/square.ts: export default function ^unit(): Square {
+
+definition: a class that is made has its class and its constructor
+at src/main.ts: new ^Square(3)
+to src/square.ts: export class ^Square implements Area {
+to src/square.ts: ^constructor(side: number) {
+
+definition: a field
+at src/main.ts: second.^side
+to src/square.ts: ^side: number;
+
+definition: an interface under another name
+at src/main.ts: extends ^Measure
+to src/area.ts: export interface ^Area {
+
+definition: a method of an interface in a closure
+at src/main.ts: item.^area()
+to src/area.ts: ^area(): number;
+
+definition: a JavaScript function
+at src/main.ts: [^double(sum)
+to src/double.js: export function ^double(value) {
+
+definition: a variable
+at src/main.ts: double(^sum)
+to src/main.ts: const ^sum = total
+
+definition: a function in the same file
+at src/main.ts: = ^total(
+to src/main.ts: function ^total<T extends Measure>
+
+definition: a module
+at src/main.ts: from "^./shapes"
+to src/shapes.ts: ^export { default as unit, Square } from "./square";
+
+definition: a class where it is exported again
+at src/shapes.ts: unit, ^Square
+to src/square.ts: export class ^Square implements Area {
+
+definition: a parameter
+at src/square.ts: this.side = ^side
+to src/square.ts: constructor(^side: number) {
+
+definition: an interface where it is implemented
+at src/square.ts: implements ^Area
+to src/area.ts: export interface ^Area {
+
+references: a method of an interface
+at src/area.ts: ^area()
+to src/area.ts: ^area(): number;
+to src/main.ts: item.^area()
+to src/square.ts: ^area(): number {
+
+references: a class
+at src/square.ts: class ^Square
+to src/square.ts: class ^Square
+to src/square.ts: function unit(): ^Square {
+to src/square.ts: new ^Square(1)
+to src/shapes.ts: unit, ^Square
+to src/main.ts: Measure, ^Square
+to src/main.ts: new ^Square(3)
+
+references: a JavaScript function
+at src/double.js: function ^double
+to src/double.js: function ^double
+to src/main.ts: import { ^double }
+to src/main.ts: [^double(sum)
+
+hover: a function
+at src/main.ts: const first = ^unit
+shows (alias) unit(): Square
+
+hover: a class with its description
+at src/main.ts: new ^Square(3)
+shows (alias) new Square(side: number): Square
+shows A square with whole sides.
+
+completion: a field
+edit src/main.ts: second.side;=>second.;
+at src/main.ts: const side = second.^;
+type si
+shows side
+line src/main.ts: const side = second.side;
+
+rename renamed: a field in every file
+at src/square.ts: ^side: number;
+line src/main.ts: const side = second.renamed;
+line src/square.ts: renamed: number;
+line src/square.ts: return this.renamed * this.renamed;
+
+format: a file
+edit src/main.ts: const first = unit();=>const first   =   unit( );
+at src/main.ts: ^import { double }
+line src/main.ts: const first = unit();
+
+problems: an argument of the wrong type
+edit src/main.ts: new Square(3)=>new Square("3")
+at src/main.ts: ^import { double }
+shows src/main.ts:9: error: Argument of type 'string' is not assignable to parameter of type 'number'.
