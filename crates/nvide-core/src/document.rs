@@ -7,6 +7,9 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    thread,
+    time::Instant,
 };
 
 #[derive(Debug)]
@@ -58,6 +61,8 @@ impl Fingerprint {
     }
 }
 
+type Unconfirmed = Receiver<io::Result<()>>;
+
 #[derive(Debug)]
 pub struct Document {
     buffer: RopeBuffer,
@@ -67,6 +72,8 @@ pub struct Document {
     node: UndoNodeId,
     /// `None` when no undo step leads to the saved text.
     saved_node: Option<UndoNodeId>,
+    /// The answer of a disk that was too slow to wait for when the document was saved.
+    unconfirmed: Option<Unconfirmed>,
 }
 
 impl Default for Document {
@@ -77,6 +84,7 @@ impl Default for Document {
             on_disk: None,
             node: UndoNodeId::default(),
             saved_node: Some(UndoNodeId::default()),
+            unconfirmed: None,
         }
     }
 }
@@ -170,30 +178,56 @@ impl Document {
         }
     }
 
-    /// Saves to the document's own path. `force` overwrites an external change.
-    pub fn save(&mut self, force: bool) -> Result<(), DocumentError> {
+    /// Whether the disk has not yet said that the last save would survive a power loss.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
+    /// Why the disk refused a save after nobody waited for it any more. The text counts as
+    /// changed again.
+    pub fn late_failure(&mut self) -> Option<io::Error> {
+        let answer = match self.unconfirmed.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("the disk did not answer")),
+            Ok(answer) => answer,
+        };
+        self.unconfirmed = None;
+        let error = answer.err()?;
+        self.saved_node = None;
+        Some(error)
+    }
+
+    /// Saves to the document's own path. `force` overwrites an external change. The disk is waited
+    /// for no longer than `until`.
+    pub fn save(&mut self, force: bool, until: Instant) -> Result<(), DocumentError> {
         let path = self.path.clone().ok_or(DocumentError::NoPath)?;
         if !force && self.changed_on_disk()? {
             return Err(DocumentError::ChangedOnDisk);
         }
-        self.write(path)
+        self.write(path, until)
     }
 
     /// Saves to `path` and keeps it. `force` overwrites a different existing file.
-    pub fn save_as(&mut self, path: &Path, force: bool) -> Result<(), DocumentError> {
+    pub fn save_as(
+        &mut self,
+        path: &Path,
+        force: bool,
+        until: Instant,
+    ) -> Result<(), DocumentError> {
         let path = std::path::absolute(path).map_err(|error| io_error(path, error))?;
         if self.path.as_ref() == Some(&path) {
-            return self.save(force);
+            return self.save(force, until);
         }
         if !force && fingerprint(&path)?.is_some() {
             return Err(DocumentError::AlreadyExists(path));
         }
-        self.write(path)
+        self.write(path, until)
     }
 
-    fn write(&mut self, path: PathBuf) -> Result<(), DocumentError> {
+    fn write(&mut self, path: PathBuf, until: Instant) -> Result<(), DocumentError> {
         let text = self.buffer.text();
-        write_atomically(&path, text.as_bytes(), true).map_err(|error| io_error(&path, error))?;
+        self.unconfirmed = write_atomically(&path, text.as_bytes(), Some(until))
+            .map_err(|error| io_error(&path, error))?;
         self.on_disk = Some(Fingerprint::of(text.as_bytes()));
         self.path = Some(path);
         self.saved_node = Some(self.node);
@@ -225,9 +259,14 @@ fn fingerprint(path: &Path) -> Result<Option<Fingerprint>, DocumentError> {
     Ok(read_file(path)?.map(|bytes| Fingerprint::of(&bytes)))
 }
 
-/// Replaces `path` in one rename, so a failure leaves the previous content in place. `durable`
-/// also waits until the content survives a power loss, which can take seconds on a busy disk.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+/// Replaces `path` in one rename, so a failure leaves the previous content in place. With
+/// `until`, the content is also made to survive a power loss. A busy disk can take seconds for that,
+/// so its answer is returned as unconfirmed when it does not come in time.
+pub(crate) fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    until: Option<Instant>,
+) -> io::Result<Option<Unconfirmed>> {
     // Renaming over a symbolic link would replace the link instead of the file it names.
     let target = match fs::canonicalize(path) {
         Ok(target) => target,
@@ -256,43 +295,71 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::
         .create_new(true)
         .open(&temporary)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        // Before the content, so that nobody can read it who could not read the file.
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-        if durable {
-            file.sync_all()?;
-        }
-        drop(file);
-        fs::rename(&temporary, &target)
+        file.write_all(bytes)?;
+        let unconfirmed = match until {
+            Some(until) => settle(move || file.sync_all(), until)?,
+            None => {
+                drop(file);
+                None
+            }
+        };
+        fs::rename(&temporary, &target)?;
+        Ok(unconfirmed)
     })();
     if result.is_err() {
         // The save already failed; that error matters more than a leftover temporary file.
         let _ = fs::remove_file(&temporary);
         return result;
     }
-    if durable {
-        sync_directory(directory);
+    if let Some(until) = until {
+        // Best effort: the new content is already in place, so this must not report a failed save.
+        let directory = directory.to_owned();
+        let _ = settle(move || sync_directory(&directory), until);
     }
-    Ok(())
+    result
 }
 
-/// Best effort: the new content is already in place, so this must not report a failed save.
-#[cfg(unix)]
-fn sync_directory(directory: &Path) {
-    if let Ok(directory) = fs::File::open(directory) {
-        let _ = directory.sync_all();
+/// Does `work` on another thread. Returns its answer to come when there is none before `until`.
+fn settle(
+    work: impl FnOnce() -> io::Result<()> + Send + 'static,
+    until: Instant,
+) -> io::Result<Option<Unconfirmed>> {
+    let (send, answer) = mpsc::channel();
+    thread::Builder::new()
+        .name("nvide-disk".to_owned())
+        .spawn(move || {
+            // Nobody listens once the document is closed.
+            let _ = send.send(work());
+        })?;
+    match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(done) => done.map(|()| None),
+        Err(RecvTimeoutError::Timeout) => Ok(Some(answer)),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the disk did not answer")),
     }
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) {}
+fn sync_directory(_directory: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nvide_buffer::{CursorSnapshot, Edit};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -327,6 +394,10 @@ mod tests {
         }
     }
 
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     fn insert(document: &mut Document, text: &str) -> Result<(), BufferError> {
         document.apply(EditBatch {
             edits: vec![Edit::Insert {
@@ -352,7 +423,7 @@ mod tests {
         document.undo()?;
         assert!(!document.is_dirty(), "undoing to the saved text is clean");
         document.redo()?;
-        document.save(false)?;
+        document.save(false, soon())?;
         assert!(!document.is_dirty());
         document.undo()?;
         assert!(document.is_dirty(), "undoing past the save is dirty");
@@ -363,13 +434,58 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_disk_is_not_waited_for_past_the_deadline() -> TestResult {
+        let (finish, finished) = mpsc::channel::<()>();
+        let slow = settle(
+            move || {
+                let _ = finished.recv();
+                Err(io::Error::other("disk full"))
+            },
+            Instant::now(),
+        )?;
+        let slow = slow.ok_or("the work cannot be done yet")?;
+        assert!(slow.try_recv().is_err());
+        finish.send(())?;
+        assert!(slow.recv()?.is_err());
+
+        assert!(settle(|| Ok(()), soon())?.is_none());
+        assert!(settle(|| Err(io::Error::other("disk full")), soon()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_the_disk_refuses_later_is_dirty_again() -> TestResult {
+        let directory = TestDirectory::new()?;
+        let mut document = Document::open(&directory.file("a.txt"))?;
+        insert(&mut document, "x")?;
+        document.save(false, soon())?;
+        assert!(!document.is_unconfirmed() && !document.is_dirty());
+
+        let (disk, unconfirmed) = mpsc::channel();
+        document.unconfirmed = Some(unconfirmed);
+        assert!(document.late_failure().is_none());
+        assert!(document.is_unconfirmed() && !document.is_dirty());
+        disk.send(Err(io::Error::other("disk full")))?;
+        assert!(document.late_failure().is_some());
+        assert!(!document.is_unconfirmed() && document.is_dirty());
+
+        document.save(false, soon())?;
+        let (disk, unconfirmed) = mpsc::channel();
+        document.unconfirmed = Some(unconfirmed);
+        disk.send(Ok(()))?;
+        assert!(document.late_failure().is_none());
+        assert!(!document.is_unconfirmed() && !document.is_dirty());
+        Ok(())
+    }
+
+    #[test]
     fn a_new_file_appears_only_when_saved() -> TestResult {
         let directory = TestDirectory::new()?;
         let path = directory.file("new.txt");
         let mut document = Document::open(&path)?;
         assert!(!document.is_dirty() && !path.exists());
         insert(&mut document, "x")?;
-        document.save(false)?;
+        document.save(false, soon())?;
         assert_eq!(fs::read_to_string(&path)?, "x");
         Ok(())
     }
@@ -387,13 +503,13 @@ mod tests {
         fs::write(&path, "two")?;
         assert!(document.changed_on_disk()?);
         assert!(matches!(
-            document.save(false),
+            document.save(false, soon()),
             Err(DocumentError::ChangedOnDisk)
         ));
         assert!(document.is_dirty());
         assert_eq!(fs::read_to_string(&path)?, "two");
 
-        document.save(true)?;
+        document.save(true, soon())?;
         assert!(!document.is_dirty());
         assert_eq!(fs::read_to_string(&path)?, "mine one");
 
@@ -409,15 +525,18 @@ mod tests {
         fs::write(&taken, "keep")?;
         let mut document = Document::default();
         insert(&mut document, "x")?;
-        assert!(matches!(document.save(true), Err(DocumentError::NoPath)));
         assert!(matches!(
-            document.save_as(&taken, false),
+            document.save(true, soon()),
+            Err(DocumentError::NoPath)
+        ));
+        assert!(matches!(
+            document.save_as(&taken, false, soon()),
             Err(DocumentError::AlreadyExists(_))
         ));
         assert_eq!(fs::read_to_string(&taken)?, "keep");
         assert!(document.is_dirty() && document.path().is_none());
 
-        document.save_as(&directory.file("b.txt"), false)?;
+        document.save_as(&directory.file("b.txt"), false, soon())?;
         assert_eq!(document.path(), Some(directory.file("b.txt").as_path()));
         assert!(!document.is_dirty());
         Ok(())
@@ -434,7 +553,7 @@ mod tests {
         let blocker = directory.file(&format!(".a.txt.nvide-{}.tmp", std::process::id()));
         fs::write(&blocker, "")?;
         assert!(matches!(
-            document.save(false),
+            document.save(false, soon()),
             Err(DocumentError::Io { .. })
         ));
         assert!(document.is_dirty());
@@ -442,7 +561,7 @@ mod tests {
         assert!(blocker.exists(), "a file this save did not create is kept");
 
         let missing = directory.file("missing").join("b.txt");
-        assert!(document.save_as(&missing, false).is_err());
+        assert!(document.save_as(&missing, false, soon()).is_err());
         assert_eq!(document.path(), Some(path.as_path()));
         Ok(())
     }
@@ -476,7 +595,7 @@ mod tests {
 
         let mut document = Document::open(&link)?;
         insert(&mut document, "x")?;
-        document.save(false)?;
+        document.save(false, soon())?;
         assert!(fs::symlink_metadata(&link)?.is_symlink());
         assert_eq!(fs::read_to_string(&path)?, "xone");
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o750);

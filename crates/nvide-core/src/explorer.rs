@@ -156,7 +156,9 @@ impl Explorer {
     }
 
     pub fn view(&mut self, rows: usize, columns: usize, focused: bool) -> Visible {
-        let rows = rows.max(1);
+        if rows == 0 {
+            return Visible::default();
+        }
         self.top = crate::editor::scroll(self.top, self.selected, rows);
         let lines = self
             .entries

@@ -47,4 +47,4 @@ Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and p
 
 - P1.1–P1.4 and ADR-0024–ADR-0028 are PROPOSED. The owner authorized implementation before review; that is not a verdict.
 - The P0-E6 frame-rate evidence was produced before the renderer drew several panes and colors. It has not been measured again.
-- `:w` waits for the disk. A disk that needs more than five seconds makes the UI restart the core. The file is then either the old or the new one, and the text comes back from the session.
+- A save stops waiting for a slow disk after two seconds (ADR-0028). Only the flush is bounded: a read or write call that blocks, as on a dead network drive, still makes the UI restart the core.

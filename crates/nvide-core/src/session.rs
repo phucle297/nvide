@@ -112,7 +112,7 @@ impl Store {
         let content = hash(text.as_bytes());
         if self.written != Some(content) {
             // Typing must not wait for a busy disk. A crash of the editor does not need it either.
-            write_atomically(&self.file, text.as_bytes(), false)?;
+            write_atomically(&self.file, text.as_bytes(), None)?;
             self.written = Some(content);
         }
         Ok(())

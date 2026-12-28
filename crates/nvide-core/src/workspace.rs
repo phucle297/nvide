@@ -36,6 +36,11 @@ const REFRESH_MS: u16 = 16;
 /// The session is stored after this long without a key, or this long after the first unstored one.
 const STORE_AFTER_IDLE: Duration = Duration::from_secs(1);
 const STORE_AT_LATEST: Duration = Duration::from_secs(10);
+/// How long the saves of one request may wait for the disk. The UI gives up on a request after five
+/// seconds (ADR-0020).
+const DISK_PATIENCE: Duration = Duration::from_secs(2);
+/// How soon to ask again whether a slow disk has finished.
+const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// Longer unsaved text is not copied into the session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
@@ -87,6 +92,8 @@ pub struct Workspace {
     styler: Styler,
     message: String,
     area: Rect,
+    /// When this request stops waiting for the disk.
+    disk_deadline: Instant,
     next_id: usize,
     exit: bool,
     /// Where sessions are kept, until the first request tells which one is ours.
@@ -123,6 +130,7 @@ impl Default for Workspace {
             styler: Styler::default(),
             message: String::new(),
             area: Rect::default(),
+            disk_deadline: Instant::now(),
             next_id: 1,
             exit: false,
             sessions: None,
@@ -281,9 +289,13 @@ impl Workspace {
                 Ok(()) if then_close => self.close_tab(false),
                 Ok(()) => {
                     let id = self.tab().document;
-                    let path = self.documents.get(&id).and_then(Document::path);
+                    let document = self.documents.get(&id);
+                    let path = document.and_then(Document::path);
                     let path = path.map(|path| path.display().to_string());
-                    let message = format!("saved {}", path.unwrap_or_default());
+                    let mut message = format!("saved {}", path.unwrap_or_default());
+                    if document.is_some_and(Document::is_unconfirmed) {
+                        message.push_str("; the disk is slow and still writing");
+                    }
                     self.edit(|editor, _| editor.set_message(message));
                 }
                 Err(problem) => self.report(&format!("not saved: {problem}")),
@@ -472,11 +484,15 @@ impl Workspace {
 
     /// Finds or reads a file, and tells whether it was read. Failures become the message.
     fn load(&mut self, path: &Path) -> Option<(DocumentId, bool)> {
+        // One file can have several names, and two documents for it would overwrite each other.
         let absolute = std::path::absolute(path).ok();
-        let open = self
-            .documents
-            .iter()
-            .find(|(_, document)| absolute.is_some() && document.path() == absolute.as_deref());
+        let real = fs::canonicalize(path).ok();
+        let open = self.documents.iter().find(|(_, document)| {
+            document.path().is_some_and(|open| {
+                Some(open) == absolute.as_deref()
+                    || (real.is_some() && fs::canonicalize(open).ok() == real)
+            })
+        });
         if let Some((&id, _)) = open {
             return Some((id, false));
         }
@@ -690,7 +706,8 @@ impl Workspace {
                 return Err("a BufWritePre handler left the file".to_owned());
             }
         }
-        self.edit(|editor, _| editor.save(path, force))
+        let until = self.disk_deadline;
+        self.edit(|editor, _| editor.save(path, force, until))
             .map_err(|error| error.to_string())?;
         self.raise_for(Event::BufWritePost, id, target);
         Ok(())
@@ -945,6 +962,18 @@ impl Workspace {
             return None;
         }
         let now = Instant::now();
+        let late: Vec<String> = self
+            .documents
+            .values_mut()
+            .filter_map(|document| {
+                let error = document.late_failure()?;
+                Some(format!("{}: {error}", title(document)))
+            })
+            .collect();
+        if !late.is_empty() {
+            self.report(&format!("not saved: {}", late.join("; ")));
+            self.note_changes();
+        }
         if self.autosave_due().is_some_and(|due| due <= now) {
             // One try for each change. A file that changed on disk is reported, not overwritten.
             self.unsaved_since = None;
@@ -957,7 +986,9 @@ impl Workspace {
         if self.store_due().is_some_and(|due| due <= now) {
             self.store_session();
         }
-        let next = [self.autosave_due(), self.store_due()];
+        let unconfirmed = self.documents.values().any(Document::is_unconfirmed);
+        let recheck = unconfirmed.then(|| now + DISK_RECHECK);
+        let next = [self.autosave_due(), self.store_due(), recheck];
         let next = next.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(now))
     }
@@ -1011,6 +1042,7 @@ impl Workspace {
 
     fn begin(&mut self, size: ViewSize) {
         self.events = 0;
+        self.disk_deadline = Instant::now() + DISK_PATIENCE;
         self.area = Rect {
             row: 0,
             column: 0,
@@ -1433,6 +1465,163 @@ mod tests {
         Ok(())
     }
 
+    /// A number below `limit` from a fixed sequence, so a failure repeats.
+    fn next(seed: &mut u64, limit: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % limit as u64) as usize
+    }
+
+    #[test]
+    fn any_keys_leave_a_view_that_fits_and_text_that_undoes() -> TestResult {
+        const TYPED: [&str; 58] = [
+            "h",
+            "j",
+            "k",
+            "l",
+            "w",
+            "b",
+            "e",
+            "0",
+            "^",
+            "$",
+            "gg",
+            "G",
+            "n",
+            "N",
+            "i",
+            "a",
+            "I",
+            "A",
+            "o",
+            "O",
+            "v",
+            "V",
+            "x",
+            "d",
+            "dd",
+            "D",
+            "c",
+            "cc",
+            "C",
+            "y",
+            "yy",
+            "p",
+            "P",
+            "u",
+            "2",
+            "3",
+            "9",
+            "gt",
+            "gT",
+            "/a",
+            "/zz",
+            "(",
+            "\u{e9}",
+            "e\u{301}",
+            "\u{4e2d}",
+            "\t",
+            ":q",
+            ":q!",
+            ":sp",
+            ":vs",
+            ":e!",
+            ":e b.rs",
+            ":vs b.rs",
+            ":s/a/bb/g",
+            ":%s/a//g",
+            ":%s/b/a a/",
+            ":nope",
+            " ",
+        ];
+        const CODES: [KeyCode; 13] = [
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+        ];
+        let directory = directory("workspace-any-keys")?;
+        let text = "fn a() {\r\n\tlet \u{4e2d}\u{6587} = \"a a\"; // e\u{301}\n}\n\n  b a\n";
+        for name in ["a.rs", "b.rs"] {
+            fs::write(directory.join(name), text)?;
+        }
+        let real = directory.join("b.rs").display().to_string();
+        for run in 1..=20_u64 {
+            let mut seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut workspace = Workspace::default();
+            open(&mut workspace, &directory);
+            open(&mut workspace, &directory.join("a.rs"));
+            let (mut pressed, mut in_command) = (Vec::new(), false);
+            for _ in 0..150 {
+                let size = ViewSize {
+                    rows: [1, 2, 5, 12, 40][next(&mut seed, 5)],
+                    columns: [1, 9, 30, 100][next(&mut seed, 4)],
+                };
+                let (code, text, ctrl) = match next(&mut seed, 10) {
+                    // Most command lines are run before other keys change them.
+                    0..=7 if in_command => (KeyCode::Enter, "", false),
+                    0..=5 => (KeyCode::Text, TYPED[next(&mut seed, TYPED.len())], false),
+                    6 => (
+                        KeyCode::Text,
+                        ["e", "n", "r", "w"][next(&mut seed, 4)],
+                        true,
+                    ),
+                    7 => (KeyCode::Escape, "", false),
+                    _ => (CODES[next(&mut seed, CODES.len())], "", false),
+                };
+                // These could reach files outside the test: a new explorer shows the working
+                // directory, and a shortened command can become `:w`.
+                let outside = ctrl && text == "e" && workspace.explorer.is_none()
+                    || code == KeyCode::Backspace && in_command;
+                if outside {
+                    continue;
+                }
+                let text = text.replace("b.rs", &real);
+                pressed.push(format!("{code:?} {text:?} {ctrl}"));
+                let view = workspace.key(&KeyRequest {
+                    trace_id: 1,
+                    size,
+                    code,
+                    text,
+                    ctrl,
+                });
+                in_command = view.mode == Mode::Command;
+                for pane in &view.panes {
+                    let room = usize::from(pane.rows.saturating_sub(1));
+                    let width = usize::from(pane.columns);
+                    let fits = pane.row + pane.rows <= size.rows
+                        && pane.column + pane.columns <= size.columns
+                        && pane.lines.len() <= room
+                        && pane.lines.iter().all(|line| line.chars().count() <= width)
+                        && pane
+                            .cursors
+                            .iter()
+                            .all(|c| usize::from(c.row) < room && usize::from(c.start) <= width);
+                    assert!(fits, "run {run}: {pane:?} in {size:?} after {pressed:?}");
+                }
+            }
+            for document in workspace.documents.values_mut() {
+                while document.undo().is_ok() {}
+                let undone = document.buffer().text();
+                let on_disk = document.path().filter(|path| path.exists());
+                let original = on_disk.map_or(Ok(String::new()), fs::read_to_string)?;
+                assert_eq!(undone, original, "run {run} after {pressed:?}");
+            }
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
     #[test]
     fn colors_follow_edits_reloads_and_file_names() -> TestResult {
         let directory = directory("workspace-colors")?;
@@ -1573,6 +1762,29 @@ mod tests {
         assert_eq!(view.message, "not saved: no file name; use :w path");
         assert!(!view.exit);
         assert!(close_window(&mut workspace).exit);
+    }
+
+    #[test]
+    fn a_file_with_two_names_is_one_document() -> TestResult {
+        let directory = directory("workspace-names")?;
+        fs::create_dir_all(directory.join("sub"))?;
+        fs::write(directory.join("a.txt"), "one\n")?;
+        let mut workspace = Workspace::default();
+        open(&mut workspace, &directory.join("a.txt"));
+        press(&mut workspace, KeyCode::Text, "x");
+        let view = open(
+            &mut workspace,
+            &directory.join("sub").join("..").join("a.txt"),
+        );
+        assert_eq!((view.panes[0].lines[0].as_str(), view.dirty), ("ne", true));
+        assert_eq!(workspace.documents.len(), 1);
+
+        // Two names that do not exist yet are two documents.
+        open(&mut workspace, &directory.join("b.txt"));
+        open(&mut workspace, &directory.join("c.txt"));
+        assert_eq!(workspace.documents.len(), 3);
+        fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]

@@ -9,6 +9,7 @@ use nvide_ipc::schema::{Span, Style};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub use nvide_ipc::schema::Mode;
@@ -1499,10 +1500,15 @@ impl Editor {
         Effect::None
     }
 
-    pub fn save(&mut self, path: Option<&Path>, force: bool) -> Result<(), DocumentError> {
+    pub fn save(
+        &mut self,
+        path: Option<&Path>,
+        force: bool,
+        until: Instant,
+    ) -> Result<(), DocumentError> {
         match path {
-            Some(path) => self.document.save_as(path, force),
-            None => self.document.save(force),
+            Some(path) => self.document.save_as(path, force, until),
+            None => self.document.save(force, until),
         }
     }
 
