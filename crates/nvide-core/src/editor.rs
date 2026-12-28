@@ -5,7 +5,7 @@ use crate::{
     document::{Document, DocumentError},
 };
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
-use nvide_ipc::schema::{ColoredSpan, Span, Style};
+use nvide_ipc::schema::{ColoredSpan, Question, Span, Style};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -64,6 +64,8 @@ pub enum Effect {
     SearchProject(Option<String>),
     /// Let programs run in the project, or stop that.
     Trust(bool),
+    /// Ask the language server about the symbol under the cursor.
+    Ask(Question),
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -1001,6 +1003,14 @@ impl Editor {
             if let (Key::Char('t' | 'T'), None) = (key, pending.operator) {
                 return Effect::Tab(if key == Key::Char('t') { 1 } else { -1 });
             }
+            if let (Key::Char(key @ ('d' | 'r')), None, Mode::Normal) =
+                (key, pending.operator, self.mode)
+            {
+                return Effect::Ask(match key {
+                    'd' => Question::Definition,
+                    _ => Question::References,
+                });
+            }
             if key != Key::Char('g') {
                 self.unsupported(&pending.keys, key);
                 return Effect::None;
@@ -1026,6 +1036,9 @@ impl Editor {
             return Effect::None;
         }
         if self.mode == Mode::Normal {
+            if key == Key::Char('K') {
+                return Effect::Ask(Question::Hover);
+            }
             self.normal_action(key, count, pending, register);
         } else {
             self.visual_action(key, &pending.keys, register);

@@ -77,6 +77,41 @@ fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
     press(&mut client, schema::KeyCode::Text, "h", false)?;
     view_until(&mut client, knows("😀one\n"))?;
 
+    // Definition, references, and hover, which the fake server answers for columns from 2 on.
+    let ask = |client: &mut UiClient, keys: &str| {
+        press(client, schema::KeyCode::Text, &format!("gg0{keys}"), false)
+    };
+    let view = ask(&mut client, "gd")?;
+    assert_eq!(view.message, "asking the language server");
+    let none = "no definitions found";
+    view_until(&mut client, |view| view.message == none)?;
+    // The answer to column 1 never comes, and the next question does not wait for it.
+    ask(&mut client, "lgd")?;
+    ask(&mut client, "llK")?;
+    let view = view_until(&mut client, |view| view.panes.len() == 3)?;
+    assert_eq!(view.panes[2].lines, ["fn é", "second"]);
+    assert_eq!(view.panes[1].cursors.len(), 1, "the text keeps the keys");
+    // The next key hides it and does its own work.
+    let view = ask(&mut client, "oxyz")?;
+    assert_eq!(view.panes.len(), 2);
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
+    ask(&mut client, "llgd")?;
+    let view = view_until(&mut client, |view| {
+        view.line == 2 && view.message.is_empty()
+    })?;
+    assert_eq!(view.column, 3);
+    ask(&mut client, "llgr")?;
+    let view = view_until(&mut client, |view| view.panes.len() == 3)?;
+    assert_eq!(view.panes[2].header, " references (2) ");
+    assert_eq!(view.panes[2].lines, ["a.rs:1: 😀one", "a.rs:2: xyz"]);
+    press(&mut client, schema::KeyCode::Text, "j", false)?;
+    let view = press(&mut client, schema::KeyCode::Enter, "", false)?;
+    assert_eq!((view.line, view.column), (2, 3));
+    press(&mut client, schema::KeyCode::Text, "ddgg0", false)?;
+    let view = press(&mut client, schema::KeyCode::Text, ":grep", false)?;
+    assert_eq!(view.mode, schema::Mode::Command);
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+
     #[cfg(unix)]
     {
         use std::process::Command;

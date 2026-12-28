@@ -58,6 +58,37 @@ pub fn run() -> io::Result<()> {
                 }
                 report(&texts, &uri, &document["version"])?;
             }
+            // Column 0 has no symbol, and column 1 one whose answer never comes.
+            Some("textDocument/definition" | "textDocument/references")
+                if parameters["position"]["character"] == 0 =>
+            {
+                send(&json!({"id": message["id"], "result": null}))?;
+            }
+            Some("textDocument/hover") if parameters["position"]["character"] == 0 => {
+                let error = json!({"code": 1, "message": "no hover"});
+                send(&json!({"id": message["id"], "error": error}))?;
+            }
+            Some(method @ ("textDocument/definition" | "textDocument/references"))
+                if parameters["position"]["character"] != 1 =>
+            {
+                let place = |line, start| {
+                    let start = json!({"line": line, "character": start});
+                    json!({"uri": uri, "range": {"start": start, "end": start}})
+                };
+                let result = match method {
+                    "textDocument/definition" => place(1, 2),
+                    _ => json!([place(1, 2), place(0, 0), place(99, 0)]),
+                };
+                send(&json!({"id": message["id"], "result": result}))?;
+            }
+            Some("textDocument/hover") if parameters["position"]["character"] != 1 => {
+                let contents = json!(["```x\nfn é\n```", {"language": "x", "value": "second"}]);
+                send(&json!({"id": message["id"], "result": {"contents": contents}}))?;
+            }
+            Some("$/cancelRequest") => {
+                let error = json!({"code": -32800, "message": "canceled"});
+                send(&json!({"id": parameters["id"], "error": error}))?;
+            }
             Some("exit") => return Ok(()),
             // The answer to the question above.
             None if message["result"] != json!([null, null]) => std::process::exit(3),

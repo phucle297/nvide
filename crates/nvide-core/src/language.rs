@@ -6,7 +6,8 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    Diagnostic, LanguageAction, LanguageCommand, LanguageEvent, ServerState, Severity, TextEdit,
+    Diagnostic, LanguageAction, LanguageCommand, LanguageEvent, Place, Question, ServerState,
+    Severity, TextEdit,
 };
 use nvide_syntax::Language;
 use std::{
@@ -44,6 +45,15 @@ pub struct Mark {
     pub message: String,
 }
 
+/// What the user should see.
+pub enum News {
+    Message(String),
+    /// The answer to the last question.
+    Places(Question, Vec<Place>),
+    Text(String),
+    NoAnswer(String),
+}
+
 /// What the host knows about a document.
 struct Sent {
     path: PathBuf,
@@ -71,6 +81,9 @@ pub struct Servers {
     /// Counts over all documents, so an old answer never fits a document that was opened again.
     version: u64,
     busy_until: Instant,
+    /// The question that waits for an answer. A new one or any key gives up on it.
+    asked: Option<(u64, Question)>,
+    questions: u64,
 }
 
 /// Whether a file gets a language server in the project at `root`.
@@ -97,6 +110,8 @@ impl Servers {
             sent: BTreeMap::new(),
             version: 0,
             busy_until: Instant::now() + BUSY,
+            asked: None,
+            questions: 0,
         })
     }
 
@@ -156,17 +171,53 @@ impl Servers {
             self.busy_until = Instant::now() + BUSY;
         }
         for (id, version, action) in commands {
-            // When the thread is gone, it said why.
-            let _ = self.commands.send(LanguageCommand {
-                document: id as u64,
-                version,
-                action,
-            });
+            self.send(id, version, action);
         }
     }
 
+    fn send(&self, document: usize, version: u64, action: LanguageAction) {
+        // When the thread is gone, it said why.
+        let _ = self.commands.send(LanguageCommand {
+            document: document as u64,
+            version,
+            action,
+        });
+    }
+
+    /// Asks about a character of a document that `sync` just sent. Returns false when no server
+    /// has the document.
+    pub fn ask(&mut self, document: usize, question: Question, offset: usize) -> bool {
+        self.cancel();
+        let Some(version) = self.sent.get(&document).map(|sent| sent.version) else {
+            return false;
+        };
+        self.questions += 1;
+        self.asked = Some((self.questions, question));
+        self.busy_until = Instant::now() + BUSY;
+        let ask = LanguageAction::Ask {
+            id: self.questions,
+            question,
+            offset: offset as u64,
+        };
+        self.send(document, version, ask);
+        true
+    }
+
+    /// Stops waiting for an answer.
+    pub fn cancel(&mut self) {
+        if let Some((id, _)) = self.asked.take() {
+            self.send(0, 0, LanguageAction::Cancel(id));
+        }
+    }
+
+    /// Whether this answers the question that waits, which it then no longer does.
+    fn answered(&mut self, id: u64) -> Option<Question> {
+        let (_, question) = self.asked.take_if(|(asked, _)| *asked == id)?;
+        Some(question)
+    }
+
     /// Takes in what the host said, and returns what the user should know.
-    pub fn poll(&mut self) -> Vec<String> {
+    pub fn poll(&mut self) -> Vec<News> {
         let mut news = Vec::new();
         for _ in 0..MAX_UPDATES_PER_ANSWER {
             let Ok(update) = self.updates.try_recv() else {
@@ -188,18 +239,36 @@ impl Servers {
                     name,
                     state,
                     reason,
-                }) => news.push(match state {
+                }) => news.push(News::Message(match state {
                     ServerState::Ready => format!("{name} is ready"),
                     ServerState::Restarting => format!("{name} starts again: {reason}"),
                     ServerState::Off => format!("{name} is off: {reason}"),
-                }),
+                })),
+                Update::Event(LanguageEvent::Places { id, places }) => {
+                    let question = self.answered(id);
+                    news.extend(question.map(|question| News::Places(question, places)));
+                }
+                Update::Event(LanguageEvent::Text { id, text }) => {
+                    news.extend(self.answered(id).map(|_| News::Text(text)));
+                }
+                Update::Event(LanguageEvent::Failure { id, reason }) => {
+                    news.extend(self.answered(id).map(|_| News::NoAnswer(reason)));
+                }
                 Update::Restarted(reason) => {
                     self.sent.clear();
-                    news.push(format!("language servers start again: {reason}"));
+                    let reason = format!("language servers start again: {reason}");
+                    news.push(match self.asked.take() {
+                        Some(_) => News::NoAnswer(reason),
+                        None => News::Message(reason),
+                    });
                 }
                 Update::Off(reason) => {
                     self.sent.clear();
-                    news.push(format!("language servers are off: {reason}"));
+                    let reason = format!("language servers are off: {reason}");
+                    news.push(match self.asked.take() {
+                        Some(_) => News::NoAnswer(reason),
+                        None => News::Message(reason),
+                    });
                 }
             }
         }
@@ -360,7 +429,7 @@ fn size(command: &LanguageCommand) -> usize {
     match &command.action {
         LanguageAction::Open { text, .. } => text.len(),
         LanguageAction::Change(edits) => edits.iter().map(|edit| edit.text.len() + 64).sum(),
-        LanguageAction::Save | LanguageAction::Close => 64,
+        _ => 64,
     }
 }
 

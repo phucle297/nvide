@@ -2,7 +2,9 @@
 
 mod fake_server;
 
-use nvide_ipc::schema::{Diagnostic, LanguageEvent, ServerState, Severity, TextEdit};
+use nvide_ipc::schema::{
+    Diagnostic, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+};
 use nvide_lang::{Host, Program};
 use std::{
     env, io,
@@ -18,6 +20,7 @@ fn main() -> TestResult {
         return Ok(fake_server::run()?);
     }
     a_server_follows_every_edit()?;
+    questions_get_one_answer_or_a_reason()?;
     a_restarted_server_knows_the_current_text()?;
     a_server_that_keeps_ending_stays_off()?;
     a_missing_server_is_named_once_and_a_hung_one_never_blocks()
@@ -123,6 +126,59 @@ fn a_server_follows_every_edit() -> TestResult {
     assert_eq!(events(&mut host, 1)?, [knows("b.txt", 1, "garbage", 2)]);
     host.close(2);
     assert!(!host.change(2, 2, &[]));
+    Ok(())
+}
+
+fn questions_get_one_answer_or_a_reason() -> TestResult {
+    let failed = |id, reason: &str| LanguageEvent::Failure {
+        id,
+        reason: reason.to_owned(),
+    };
+    let mut host = host(&[])?;
+    host.open(1, &file("a.txt"), 1, "abc\n😀def\n");
+    host.ask(1, 1, Question::Hover, 0);
+    assert_eq!(events(&mut host, 1)?, [failed(1, "fake is not ready")]);
+    events(&mut host, 2)?;
+
+    host.ask(2, 7, Question::Hover, 0);
+    host.ask(3, 1, Question::Hover, 99);
+    let expected = [
+        failed(2, "no language server takes this file"),
+        failed(3, "the place is outside the text"),
+    ];
+    assert_eq!(events(&mut host, 2)?, expected);
+
+    // The place is after an emoji, and the last one of the list is outside the file.
+    let place = |line, column, text: &str| Place {
+        path: file("a.txt").display().to_string(),
+        line,
+        column,
+        text: text.to_owned(),
+    };
+    let places = |id, places| LanguageEvent::Places { id, places };
+    host.ask(4, 1, Question::Definition, 2);
+    let here = place(1, 1, "😀def");
+    assert_eq!(events(&mut host, 1)?, [places(4, vec![here.clone()])]);
+    host.ask(5, 1, Question::References, 2);
+    let expected = places(5, vec![place(0, 0, "abc"), here]);
+    assert_eq!(events(&mut host, 1)?, [expected]);
+    host.ask(6, 1, Question::Definition, 0);
+    assert_eq!(events(&mut host, 1)?, [places(6, Vec::new())]);
+    host.ask(7, 1, Question::Hover, 0);
+    assert_eq!(events(&mut host, 1)?, [failed(7, "no hover")]);
+
+    // The server answers a canceled question with an error, which nobody sees.
+    host.ask(8, 1, Question::Hover, 1);
+    host.cancel(8);
+    host.ask(9, 1, Question::Hover, 2);
+    let text = "fn é\nsecond".to_owned();
+    assert_eq!(events(&mut host, 1)?, [LanguageEvent::Text { id: 9, text }]);
+
+    host.ask(10, 1, Question::Hover, 1);
+    host.change(1, 2, &[insert(0, "crash")]);
+    let events = events(&mut host, 2)?;
+    assert!(is(&events[0], ServerState::Restarting), "{events:?}");
+    assert_eq!(events[1], failed(10, "the language server ended"));
     Ok(())
 }
 

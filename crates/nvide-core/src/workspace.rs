@@ -5,7 +5,8 @@ use crate::{
     document::{Document, DocumentError, Fingerprint},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
-    language::{self, Servers},
+    hover::Hover,
+    language::{self, News, Servers},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
     places::{self, Places},
     session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
@@ -14,9 +15,10 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    ColoredSpan, EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Severity, Span, Style,
-    ViewRequest, ViewSize,
+    ColoredSpan, EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Place, Question,
+    Severity, Span, Style, ViewRequest, ViewSize,
 };
+use nvide_search::Match;
 use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
     collections::BTreeMap,
@@ -52,6 +54,7 @@ const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
+const ASKING: &str = "asking the language server";
 /// Behind text with a problem, as 0xFFRRGGBB.
 const ERROR_COLOR: u32 = 0xff6b_2b36;
 const WARNING_COLOR: u32 = 0xff5a_4a1e;
@@ -105,6 +108,10 @@ pub struct Workspace {
     /// A hidden terminal keeps running.
     terminal_shown: bool,
     language: Option<Servers>,
+    /// Asked by a key of this request, until the servers know the text.
+    question: Option<Question>,
+    /// Takes the lower part of the screen until the next key.
+    hover: Option<Hover>,
     /// Whether programs may run in the project. `None` until something needs to know.
     trusted: Option<bool>,
     /// The user was told how to trust the project.
@@ -156,6 +163,8 @@ impl Default for Workspace {
             terminal: None,
             terminal_shown: false,
             language: None,
+            question: None,
+            hover: None,
             trusted: None,
             trust_explained: false,
             choosing_window: false,
@@ -202,6 +211,16 @@ impl Workspace {
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
         self.start_session(None);
+        if let Some(language) = &mut self.language {
+            // The user went on, so a late answer must not move the cursor.
+            language.cancel();
+        }
+        if let (Some(hover), KeyCode::PageDown | KeyCode::PageUp) = (&mut self.hover, request.code)
+        {
+            hover.page(request.code == KeyCode::PageDown);
+            return self.answer(request.trace_id);
+        }
+        self.hover = None;
         let leaves = request.code == KeyCode::Text && request.ctrl && request.text == "t";
         if self.focus == Focus::Terminal && !leaves {
             self.message.clear();
@@ -358,6 +377,7 @@ impl Workspace {
             }
             Effect::Terminal => self.enter_terminal(),
             Effect::Trust(trust) => self.trust(trust),
+            Effect::Ask(question) => self.question = Some(question),
             Effect::SearchProject(text) => self.search_project(text.as_deref()),
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
@@ -976,6 +996,7 @@ impl Workspace {
             .map(|(id, document)| (*id, document.take_edits()))
             .collect();
         self.sync_language(&edits);
+        self.ask_language();
         edits.retain(|id, edits| {
             let dirty = self.documents.get(id).is_some_and(Document::is_dirty);
             dirty && !edits.is_empty()
@@ -1214,11 +1235,75 @@ impl Workspace {
             }
         }
         if let Some(language) = &mut self.language {
-            let news = language.poll();
             language.sync(&self.documents, edits);
-            for news in news {
-                self.report(&news);
+        }
+    }
+
+    /// Asks what a key wanted to know, now that the servers have the current text.
+    fn ask_language(&mut self) {
+        let Some(question) = self.question.take() else {
+            return;
+        };
+        let (document, offset) = (self.tab().document, self.tab().editor.place().0);
+        let language = self.language.as_mut();
+        self.message = if language.is_some_and(|l| l.ask(document, question, offset)) {
+            ASKING
+        } else if self.trusted == Some(false) {
+            "language servers are off; :trust lets them run in this project"
+        } else {
+            "this file has no language server"
+        }
+        .to_owned();
+    }
+
+    /// Shows what the servers said since the last request.
+    fn hear_language(&mut self) {
+        let news = self.language.as_mut().map(Servers::poll);
+        for news in news.unwrap_or_default() {
+            if !matches!(news, News::Message(_)) && self.message == ASKING {
+                self.message.clear();
             }
+            match news {
+                News::Message(message) | News::NoAnswer(message) => self.report(&message),
+                News::Text(text) if text.is_empty() => self.report("nothing is known here"),
+                News::Text(text) => self.hover = Some(Hover::new(text)),
+                News::Places(question, places) => self.show_answer(question, places),
+            }
+        }
+    }
+
+    /// Goes to the only definition, and lists everything else.
+    fn show_answer(&mut self, question: Question, places: Vec<Place>) {
+        let title = match question {
+            Question::References => "references",
+            _ => "definitions",
+        };
+        let place = |value| usize::try_from(value).unwrap_or(usize::MAX);
+        let found = places.into_iter().map(|found| Match {
+            path: found.path.into(),
+            line: place(found.line),
+            column: place(found.column),
+            text: found.text,
+        });
+        let found: Vec<_> = found.collect();
+        match found.as_slice() {
+            [] => self.report(&format!("no {title} found")),
+            [only] if question == Question::Definition => {
+                self.go_to(&only.path, only.line, only.column);
+                self.note_changes();
+            }
+            _ => {
+                let root = std::path::absolute(&self.project);
+                let root = root.unwrap_or_else(|_| self.project.clone());
+                self.places = Some(Places::list(&root, title, found));
+                self.show_places();
+            }
+        }
+    }
+
+    fn go_to(&mut self, path: &Path, line: usize, column: usize) {
+        if self.open_path(path) {
+            self.edit(|editor, _| editor.go_to(line, column));
         }
     }
 
@@ -1276,9 +1361,7 @@ impl Workspace {
         match choice {
             places::Choice::None => {}
             places::Choice::Open { path, line, column } => {
-                if self.open_path(&path) {
-                    self.edit(|editor, _| editor.go_to(line, column));
-                }
+                self.go_to(&path, line, column);
             }
             places::Choice::Leave => self.focus = Focus::Text,
             places::Choice::Close => {
@@ -1296,7 +1379,8 @@ impl Workspace {
         // A hidden search goes on, because its queue would fill up otherwise.
         let report = places.poll();
         let refresh_ms = if places.is_searching() { REFRESH_MS } else { 0 };
-        let shown = (self.places_shown && rows > 0).then(|| {
+        let shown = self.places_shown && self.hover.is_none() && rows > 0;
+        let shown = shown.then(|| {
             let visible = places.view(rows - 1, area.columns, focused);
             let rect = Rect {
                 row: area.rows - rows,
@@ -1314,6 +1398,21 @@ impl Workspace {
             self.report(&report);
         }
         shown
+    }
+
+    fn view_hover(&mut self) -> Option<(Pane, u16)> {
+        let (rows, area) = (self.bottom_rows(), self.work_area());
+        let hover = self.hover.as_mut().filter(|_| rows > 0)?;
+        let rect = Rect {
+            row: area.rows - rows,
+            rows,
+            ..area
+        };
+        let shown = Pane {
+            lines: hover.view(rows - 1, area.columns),
+            ..pane(rect, &["about this symbol".to_owned()], 0)
+        };
+        Some((shown, 0))
     }
 
     // Presentation
@@ -1355,7 +1454,8 @@ impl Workspace {
     /// is too small.
     fn bottom_rows(&self) -> usize {
         let rows = (self.area.rows / 3).max(4).min(self.area.rows / 2);
-        if (self.terminal_shown || self.places_shown) && rows > 1 {
+        let shown = self.terminal_shown || self.places_shown || self.hover.is_some();
+        if shown && rows > 1 {
             rows
         } else {
             0
@@ -1380,7 +1480,7 @@ impl Workspace {
     /// Draws the terminal and returns how soon it is worth asking again.
     fn view_terminal(&mut self, trace_id: u64) -> Option<(Pane, u16)> {
         let (rows, size, area) = (self.bottom_rows(), self.terminal_size(), self.work_area());
-        let shown = rows > 0 && !self.places_shown;
+        let shown = rows > 0 && !self.places_shown && self.hover.is_none();
         let terminal = self.terminal.as_mut().filter(|_| shown)?;
         let rect = Rect {
             row: area.rows - rows,
@@ -1474,12 +1574,16 @@ impl Workspace {
     }
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
+        self.hear_language();
         let wait = self.work_when_due();
         self.protect();
         let mut panes = Vec::new();
         // First, because a terminal that ended gives its rows back.
         let terminal = self.view_terminal(trace_id);
-        let bottom = self.view_places().or(terminal);
+        let bottom = self
+            .view_places()
+            .or(terminal)
+            .or_else(|| self.view_hover());
         let mut refresh_ms = bottom.as_ref().map_or(0, |(_, refresh_ms)| *refresh_ms);
         let explorer_columns = self.explorer_columns();
         if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {

@@ -1,5 +1,7 @@
 use crate::{message, text};
-use nvide_ipc::schema::{Diagnostic, LanguageEvent, ServerState, Severity, TextEdit};
+use nvide_ipc::schema::{
+    Diagnostic, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+};
 use ropey::Rope;
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +31,13 @@ const MAX_PAST: usize = 256;
 /// Longer files are not read to place the diagnostics in them.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const INITIALIZE: u64 = 0;
+const SHUTDOWN: u64 = 1;
+/// Questions of the core are numbered after the requests above.
+const FIRST_QUESTION: u64 = 2;
+/// About as many references as anyone reads.
+const MAX_PLACES: usize = 5_000;
+const MAX_PLACE_CHARS: usize = 300;
+const MAX_HOVER_CHARS: usize = 20_000;
 
 /// How to run the server of some languages.
 #[derive(Clone, Debug)]
@@ -119,6 +128,10 @@ pub struct Host {
     root: PathBuf,
     servers: Vec<Server>,
     documents: BTreeMap<u64, Document>,
+    /// The questions without an answer, and the server that was asked.
+    asked: BTreeMap<u64, (usize, Question)>,
+    /// What to say about questions that no server got.
+    failures: Vec<LanguageEvent>,
 }
 
 impl Host {
@@ -132,6 +145,8 @@ impl Host {
             root,
             servers: servers.collect(),
             documents: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            failures: Vec::new(),
         }
     }
 
@@ -202,12 +217,77 @@ impl Host {
         }
     }
 
+    /// Asks about the symbol at a character of a document. `poll` returns the answer.
+    pub fn ask(&mut self, id: u64, document: u64, question: Question, offset: u64) {
+        let reason = match self.try_ask(id, document, question, offset) {
+            Ok(()) => return,
+            Err(reason) => reason,
+        };
+        self.failures.push(LanguageEvent::Failure { id, reason });
+    }
+
+    fn try_ask(
+        &mut self,
+        id: u64,
+        document: u64,
+        question: Question,
+        offset: u64,
+    ) -> Result<(), String> {
+        let document = self.documents.get(&document);
+        let document = document.ok_or("no language server takes this file")?;
+        let server = &mut self.servers[document.server];
+        if !matches!(server.state, State::Running(_)) {
+            return Err(format!("{} is not ready", server.program.name));
+        }
+        let position = usize::try_from(offset).ok();
+        let position = position.and_then(|offset| text::to_lsp(&document.text, offset));
+        let position = position.ok_or("the place is outside the text")?;
+        let mut parameters = json!({
+            "textDocument": {"uri": document.uri},
+            "position": position,
+        });
+        let method = match question {
+            Question::Definition => "textDocument/definition",
+            Question::References => {
+                parameters["context"] = json!({"includeDeclaration": true});
+                "textDocument/references"
+            }
+            Question::Hover => "textDocument/hover",
+        };
+        server.send(json!({
+            "jsonrpc": "2.0",
+            "id": id + FIRST_QUESTION,
+            "method": method,
+            "params": parameters,
+        }));
+        self.asked.insert(id, (document.server, question));
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, id: u64) {
+        if let Some((server, _)) = self.asked.remove(&id) {
+            let parameters = json!({"id": id + FIRST_QUESTION});
+            self.servers[server].tell("$/cancelRequest", parameters);
+        }
+    }
+
     /// Does what is due and returns what the servers said since the last call. Never waits.
     pub fn poll(&mut self) -> Vec<LanguageEvent> {
         let mut events = Vec::new();
         for at in 0..self.servers.len() {
             self.poll_server(at, &mut events);
+            if !matches!(self.servers[at].state, State::Running(_)) {
+                // A server that starts again does not know what the last one was asked.
+                self.asked.retain(|id, (server, _)| {
+                    if *server == at {
+                        let reason = "the language server ended".to_owned();
+                        events.push(LanguageEvent::Failure { id: *id, reason });
+                    }
+                    *server != at
+                });
+            }
         }
+        events.append(&mut self.failures);
         events
     }
 
@@ -273,8 +353,90 @@ impl Host {
                 }
                 events.push(happened(server.program.name, ServerState::Ready, ""));
             }
+            (None, Some(id)) => {
+                let id = id.as_u64().and_then(|id| id.checked_sub(FIRST_QUESTION));
+                // The answer to a canceled question is not known here.
+                let Some(id) =
+                    id.filter(|id| matches!(self.asked.get(id), Some((s, _)) if *s == at))
+                else {
+                    return;
+                };
+                if let Some((_, question)) = self.asked.remove(&id) {
+                    events.push(self.answered(id, question, message));
+                }
+            }
             _ => {}
         }
+    }
+
+    fn answered(&self, id: u64, question: Question, message: &Value) -> LanguageEvent {
+        let Some(result) = message.get("result") else {
+            let reason = message["error"]["message"].as_str();
+            let reason = reason.unwrap_or("the language server failed").to_owned();
+            return LanguageEvent::Failure { id, reason };
+        };
+        match question {
+            Question::Definition | Question::References => LanguageEvent::Places {
+                id,
+                places: self.places(result),
+            },
+            Question::Hover => {
+                let text = hover_text(&result["contents"]);
+                // Some servers send Markdown to everyone. The fences would only be noise.
+                let lines = text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("```"));
+                let text = lines.collect::<Vec<_>>().join("\n");
+                let text = text.trim().chars().take(MAX_HOVER_CHARS).collect();
+                LanguageEvent::Text { id, text }
+            }
+        }
+    }
+
+    /// The places of one location or a list of them. Broken ones are left out.
+    fn places(&self, result: &Value) -> Vec<Place> {
+        let one = std::slice::from_ref(result);
+        let locations = result.as_array().map_or(one, Vec::as_slice);
+        // Many references are in one file, so each file is read once.
+        let mut read: BTreeMap<PathBuf, Option<Rope>> = BTreeMap::new();
+        let places = locations.iter().filter_map(|location| {
+            let path = text::from_uri(location["uri"].as_str()?)?;
+            let start = &location["range"]["start"];
+            let mut documents = self.documents.values();
+            let open = documents.find(|d| same_file(&d.path, &path));
+            let content = match open {
+                Some(document) => Some(&document.text),
+                None => read
+                    .entry(path.clone())
+                    .or_insert_with(|| {
+                        let length = fs::metadata(&path).ok()?.len();
+                        let small = length <= MAX_FILE_BYTES;
+                        Some(Rope::from(
+                            fs::read_to_string(&path).ok().filter(|_| small)?,
+                        ))
+                    })
+                    .as_ref(),
+            };
+            // A file that cannot be read still has a place.
+            let at = match content {
+                Some(content) => text::from_lsp(content, start)?,
+                None => text::Position {
+                    line: usize::try_from(start["line"].as_u64()?).ok()?,
+                    column: usize::try_from(start["character"].as_u64()?).ok()?,
+                },
+            };
+            let line = content.map(|content| content.line(at.line).to_string());
+            let line = line.unwrap_or_default();
+            Some(Place {
+                path: open.map_or(path, |d| d.path.clone()).to_str()?.to_owned(),
+                line: at.line as u64,
+                column: at.column as u64,
+                text: line.trim().chars().take(MAX_PLACE_CHARS).collect(),
+            })
+        });
+        let mut places: Vec<_> = places.take(MAX_PLACES).collect();
+        places.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
+        places
     }
 
     /// `None` when the message is broken or for a text that nobody knows any more.
@@ -339,6 +501,18 @@ impl Host {
             version,
             list: list.collect::<Option<_>>()?,
         })
+    }
+}
+
+/// Hover text comes as a string, an object with a value, or a list of those.
+fn hover_text(contents: &Value) -> String {
+    match contents {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let parts: Vec<String> = parts.iter().map(hover_text).collect();
+            parts.join("\n")
+        }
+        _ => contents["value"].as_str().unwrap_or_default().to_owned(),
     }
 }
 
@@ -476,6 +650,9 @@ fn initialize(root: &str) -> Value {
             "textDocument": {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {"versionSupport": true},
+                "definition": {},
+                "references": {},
+                "hover": {"contentFormat": ["plaintext"]},
             },
             "workspace": {"configuration": true, "workspaceFolders": true},
         },
@@ -556,7 +733,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.send(json!({"jsonrpc": "2.0", "id": 1, "method": "shutdown"}));
+        self.send(json!({"jsonrpc": "2.0", "id": SHUTDOWN, "method": "shutdown"}));
         self.send(json!({"jsonrpc": "2.0", "method": "exit"}));
         self.sender = None;
         // A server that does not read would never see the request to end.

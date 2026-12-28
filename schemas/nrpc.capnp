@@ -194,7 +194,20 @@ struct LanguageCommand {
     change @4 :List(TextEdit);
     save @5 :Void;
     close @6 :Void;
+    ask :group {
+      id @7 :UInt64;
+      question @8 :Question;
+      offset @9 :UInt64;
+    }
+    # The number of a question whose answer nobody waits for any more.
+    cancel @10 :UInt64;
   }
+}
+
+enum Question {
+  definition @0;
+  references @1;
+  hover @2;
 }
 
 struct LanguageRequest {
@@ -217,6 +230,14 @@ struct Diagnostic {
   message @5 :Text;
 }
 
+struct Place {
+  path @0 :Text;
+  line @1 :UInt64;
+  column @2 :UInt64;
+  # The line itself.
+  text @3 :Text;
+}
+
 struct LanguageEvent {
   union {
     diagnostics :group {
@@ -229,6 +250,18 @@ struct LanguageEvent {
       name @3 :Text;
       state @4 :ServerState;
       reason @5 :Text;
+    }
+    places :group {
+      id @6 :UInt64;
+      places @7 :List(Place);
+    }
+    text :group {
+      id @8 :UInt64;
+      text @9 :Text;
+    }
+    failure :group {
+      id @10 :UInt64;
+      reason @11 :Text;
     }
   }
 }

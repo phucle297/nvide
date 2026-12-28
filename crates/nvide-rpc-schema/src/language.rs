@@ -8,7 +8,7 @@ use crate::{
 use capnp::{message::ReaderOptions, serialize};
 use std::io::Cursor;
 
-pub use nrpc_capnp::{ServerState, Severity};
+pub use nrpc_capnp::{Question, ServerState, Severity};
 
 /// One replacement, in characters of the text that the edits before it left.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +36,24 @@ pub enum LanguageAction {
     /// The text was written to the disk.
     Save,
     Close,
+    /// Asks about the symbol at a character of the text.
+    Ask {
+        id: u64,
+        question: Question,
+        offset: u64,
+    },
+    /// Nobody waits for the answer to this question any more.
+    Cancel(u64),
+}
+
+/// A line and a character of a file, counted from zero.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Place {
+    pub path: String,
+    pub line: u64,
+    pub column: u64,
+    /// The line itself.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +80,19 @@ pub enum LanguageEvent {
     Server {
         name: String,
         state: ServerState,
+        reason: String,
+    },
+    Places {
+        id: u64,
+        places: Vec<Place>,
+    },
+    Text {
+        id: u64,
+        text: String,
+    },
+    /// There is no answer to the question.
+    Failure {
+        id: u64,
         reason: String,
     },
 }
@@ -91,6 +122,17 @@ pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, 
             }
             LanguageAction::Save => item.set_save(()),
             LanguageAction::Close => item.set_close(()),
+            LanguageAction::Ask {
+                id,
+                question,
+                offset,
+            } => {
+                let mut ask = item.init_ask();
+                ask.set_id(*id);
+                ask.set_question(*question);
+                ask.set_offset(*offset);
+            }
+            LanguageAction::Cancel(id) => item.set_cancel(*id),
         }
     }
     Ok(serialize::write_message_to_words(&message))
@@ -120,6 +162,12 @@ pub fn decode_language_request(bytes: &[u8]) -> Result<Vec<LanguageCommand>, Sch
                 }
                 language_command::Save(()) => LanguageAction::Save,
                 language_command::Close(()) => LanguageAction::Close,
+                language_command::Ask(ask) => LanguageAction::Ask {
+                    id: ask.get_id(),
+                    question: ask.get_question().map_err(|_| SchemaError::UnknownEnum)?,
+                    offset: ask.get_offset(),
+                },
+                language_command::Cancel(id) => LanguageAction::Cancel(id),
             },
         })
     });
@@ -162,6 +210,28 @@ pub fn encode_language_reply(events: &[LanguageEvent]) -> Result<Vec<u8>, Schema
                 item.set_state(*state);
                 item.set_reason(reason.as_str());
             }
+            LanguageEvent::Places { id, places } => {
+                let mut item = item.init_places();
+                item.set_id(*id);
+                let mut items = item.init_places(length(places.len())?);
+                for (index, place) in (0..).zip(places) {
+                    let mut item = items.reborrow().get(index);
+                    item.set_path(place.path.as_str());
+                    item.set_line(place.line);
+                    item.set_column(place.column);
+                    item.set_text(place.text.as_str());
+                }
+            }
+            LanguageEvent::Text { id, text } => {
+                let mut item = item.init_text();
+                item.set_id(*id);
+                item.set_text(text.as_str());
+            }
+            LanguageEvent::Failure { id, reason } => {
+                let mut item = item.init_failure();
+                item.set_id(*id);
+                item.set_reason(reason.as_str());
+            }
         }
     }
     Ok(serialize::write_message_to_words(&message))
@@ -194,6 +264,28 @@ pub fn decode_language_reply(bytes: &[u8]) -> Result<Vec<LanguageEvent>, SchemaE
                 state: item.get_state().map_err(|_| SchemaError::UnknownEnum)?,
                 reason: text(item.get_reason())?,
             },
+            language_event::Places(item) => {
+                let places = item.get_places()?.iter().map(|place| {
+                    Ok(Place {
+                        path: text(place.get_path())?,
+                        line: place.get_line(),
+                        column: place.get_column(),
+                        text: text(place.get_text())?,
+                    })
+                });
+                LanguageEvent::Places {
+                    id: item.get_id(),
+                    places: places.collect::<Result<_, SchemaError>>()?,
+                }
+            }
+            language_event::Text(item) => LanguageEvent::Text {
+                id: item.get_id(),
+                text: text(item.get_text())?,
+            },
+            language_event::Failure(item) => LanguageEvent::Failure {
+                id: item.get_id(),
+                reason: text(item.get_reason())?,
+            },
         })
     });
     events.collect()
@@ -222,6 +314,12 @@ mod tests {
             }])),
             command(LanguageAction::Save),
             command(LanguageAction::Close),
+            command(LanguageAction::Ask {
+                id: 4,
+                question: Question::Hover,
+                offset: 5,
+            }),
+            command(LanguageAction::Cancel(4)),
         ];
         let bytes = encode_language_request(&commands)?;
         assert_eq!(decode_language_request(&bytes)?, commands);
@@ -242,6 +340,23 @@ mod tests {
             LanguageEvent::Server {
                 name: "s".to_owned(),
                 state: ServerState::Off,
+                reason: "r".to_owned(),
+            },
+            LanguageEvent::Places {
+                id: 4,
+                places: vec![Place {
+                    path: "/é".to_owned(),
+                    line: 1,
+                    column: 2,
+                    text: "t".to_owned(),
+                }],
+            },
+            LanguageEvent::Text {
+                id: 4,
+                text: "t".to_owned(),
+            },
+            LanguageEvent::Failure {
+                id: 4,
                 reason: "r".to_owned(),
             },
         ];

@@ -27,6 +27,7 @@ pub enum Choice {
 
 pub struct Places {
     root: PathBuf,
+    title: String,
     query: String,
     /// `None` once the search ended.
     search: Option<Search>,
@@ -44,6 +45,7 @@ impl Places {
     pub fn search(root: &Path, query: &str, open: HashMap<PathBuf, String>) -> io::Result<Self> {
         Ok(Self {
             root: root.to_owned(),
+            title: format!("search: {query}"),
             query: query.to_owned(),
             search: Some(Search::start(root, query, open)?),
             found: Vec::new(),
@@ -53,6 +55,22 @@ impl Places {
             top: 0,
             rows: 1,
         })
+    }
+
+    /// A list that is complete from the start.
+    pub fn list(root: &Path, title: &str, found: Vec<Match>) -> Self {
+        Self {
+            root: root.to_owned(),
+            title: title.to_owned(),
+            query: String::new(),
+            search: None,
+            found,
+            unreadable: Vec::new(),
+            complete: true,
+            selected: 0,
+            top: 0,
+            rows: 1,
+        }
     }
 
     /// Takes what the search found meanwhile. Returns a report when the search just ended.
@@ -93,7 +111,7 @@ impl Places {
             (false, false) => ", not all",
             (false, true) => "",
         };
-        format!("search: {} ({}{more})", self.query, self.found.len())
+        format!("{} ({}{more})", self.title, self.found.len())
     }
 
     pub fn handle(&mut self, key: Key) -> Choice {

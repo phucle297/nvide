@@ -45,6 +45,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 LanguageAction::Save => host.save(id),
                 LanguageAction::Close => host.close(id),
+                LanguageAction::Ask {
+                    id: ask,
+                    question,
+                    offset,
+                } => host.ask(ask, id, question, offset),
+                LanguageAction::Cancel(ask) => host.cancel(ask),
             }
         }
         waiting.extend(host.poll());
@@ -66,6 +72,11 @@ fn size(event: &LanguageEvent) -> usize {
         LanguageEvent::Diagnostics { list, .. } => {
             list.iter().map(|item| item.message.len() + 64).sum()
         }
-        LanguageEvent::Server { .. } => 0,
+        LanguageEvent::Places { places, .. } => places
+            .iter()
+            .map(|place| place.path.len() + place.text.len() + 64)
+            .sum(),
+        LanguageEvent::Text { text, .. } => text.len(),
+        LanguageEvent::Server { .. } | LanguageEvent::Failure { .. } => 0,
     }
 }
