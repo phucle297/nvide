@@ -28,7 +28,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         };
         let reply = match request.action {
             GitAction::Status => nvide_git::status(&directory, request.trusted),
-            GitAction::Diff { .. } => Err("diffs are not supported".into()),
+            GitAction::Diff { path, staged } => {
+                nvide_git::diff(&directory, request.trusted, &path, staged)
+            }
         };
         Ok(Response::Git(reply.unwrap_or_else(|error| {
             GitReply::Failure(error.to_string())

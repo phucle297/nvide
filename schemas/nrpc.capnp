@@ -344,7 +344,8 @@ struct DiffLine {
   unended @2 :Bool;
 }
 
-# Changed lines that are close together. Lines are counted from one.
+# Changed lines that are close together. Lines are counted from one, and a side without lines is
+# named by the line before it.
 struct Hunk {
   oldStart @0 :UInt32;
   newStart @1 :UInt32;

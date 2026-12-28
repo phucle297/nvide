@@ -1,6 +1,6 @@
 //! Reads repositories that the Git command line made.
 
-use nvide_ipc::schema::{FileState, GitFile, GitReply};
+use nvide_ipc::schema::{FileState, GitFile, GitReply, LineKind};
 use std::{
     env,
     error::Error,
@@ -112,6 +112,58 @@ fn the_status_tells_staged_from_unstaged() -> TestResult {
     assert_eq!(branch, "other");
     let both = list.iter().find(|file| file.path == "both");
     assert_eq!(both.map(|file| file.unstaged), Some(Conflicted));
+    assert!(changes(&directory.0, "both", false).is_err());
+    Ok(())
+}
+
+/// The changed lines with their signs, without the unchanged ones.
+fn changes(directory: &Path, path: &str, staged: bool) -> Result<Vec<String>, String> {
+    let reply = nvide_git::diff(directory, false, path, staged);
+    let GitReply::Diff(hunks) = reply.map_err(|error| error.to_string())? else {
+        return Err("no diff".to_owned());
+    };
+    let lines = hunks.into_iter().flat_map(|hunk| hunk.lines);
+    let lines = lines.filter_map(|line| match line.kind {
+        LineKind::Context => None,
+        LineKind::Removed => Some(format!("-{}", line.text)),
+        LineKind::Added => Some(format!("+{}", line.text)),
+    });
+    Ok(lines.collect())
+}
+
+#[test]
+fn a_diff_compares_the_disk_the_index_and_the_last_commit() -> TestResult {
+    let directory = Directory::new("diff")?;
+    let root = &directory.0;
+    directory.git(&["init", "-q"])?;
+    directory.git(&["config", "core.autocrlf", "true"])?;
+    fs::create_dir(root.join("é"))?;
+    directory.write("é/a", "1\n2\n")?;
+    directory.git(&["add", "."])?;
+    // Without a commit everything in the index is new.
+    assert_eq!(changes(root, "é/a", true)?, ["+1", "+2"]);
+    directory.git(&["commit", "-qm", "one"])?;
+    directory.write("é/a", "1\n3\n")?;
+    directory.git(&["add", "."])?;
+    // Git stores this without the carriage returns, so they are no change.
+    directory.write("é/a", "1\r\n4\r\n")?;
+    assert_eq!(changes(&root.join("é"), "é/a", true)?, ["-2", "+3"]);
+    assert_eq!(changes(root, "é/a", false)?, ["-3", "+4"]);
+    fs::remove_file(root.join("é/a"))?;
+    assert_eq!(changes(root, "é/a", false)?, ["-1", "-3"]);
+    directory.write("new", "x")?;
+    assert_eq!(changes(root, "new", false)?, ["+x"]);
+    assert_eq!(changes(root, "new", true)?, [""; 0]);
+
+    directory.write("binary", "a\0")?;
+    for path in ["binary", "é", "../a", "/a", ""] {
+        assert!(changes(root, path, false).is_err(), "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/passwd", root.join("link"))?;
+        assert_eq!(changes(root, "link", false)?, ["+/etc/passwd"]);
+    }
     Ok(())
 }
 
@@ -135,6 +187,7 @@ fn a_repository_runs_no_program_before_it_is_trusted() -> TestResult {
     directory.write("a", "2\n")?;
     let changed = file("a", FileState::Unchanged, FileState::Modified);
     assert!(files(&directory.0, false)?.1.contains(&changed));
+    assert_eq!(changes(&directory.0, "a", false)?, ["-1", "+2"]);
     assert!(!ran.exists());
     assert!(files(&directory.0, true)?.1.contains(&changed));
     assert!(ran.exists());

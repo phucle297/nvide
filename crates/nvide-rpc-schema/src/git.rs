@@ -46,7 +46,8 @@ pub struct DiffLine {
     pub unended: bool,
 }
 
-/// Changed lines that are close together. Lines are counted from one.
+/// Changed lines that are close together. Lines are counted from one, and a side without lines is
+/// named by the line before it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hunk {
     pub old_start: u32,
