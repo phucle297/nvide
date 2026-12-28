@@ -15,8 +15,8 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    ColoredSpan, EditorView, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Place, Question,
-    Severity, Span, Style, ViewRequest, ViewSize,
+    ColoredSpan, EditorView, FileEdit, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Place,
+    Question, Severity, Span, Style, ViewRequest, ViewSize,
 };
 use nvide_search::Match;
 use nvide_syntax::{Highlighter, Language, Styler};
@@ -109,7 +109,7 @@ pub struct Workspace {
     terminal_shown: bool,
     language: Option<Servers>,
     /// Asked by a key of this request, until the servers know the text.
-    question: Option<Question>,
+    question: Option<(Question, String)>,
     /// Takes the lower part of the screen until the next key.
     hover: Option<Hover>,
     /// Whether programs may run in the project. `None` until something needs to know.
@@ -377,7 +377,7 @@ impl Workspace {
             }
             Effect::Terminal => self.enter_terminal(),
             Effect::Trust(trust) => self.trust(trust),
-            Effect::Ask(question) => self.question = Some(question),
+            Effect::Ask(question, text) => self.question = Some((question, text)),
             Effect::SearchProject(text) => self.search_project(text.as_deref()),
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
@@ -1241,12 +1241,12 @@ impl Workspace {
 
     /// Asks what a key wanted to know, now that the servers have the current text.
     fn ask_language(&mut self) {
-        let Some(question) = self.question.take() else {
+        let Some((question, text)) = self.question.take() else {
             return;
         };
         let (document, offset) = (self.tab().document, self.tab().editor.place().0);
         let language = self.language.as_mut();
-        self.message = if language.is_some_and(|l| l.ask(document, question, offset)) {
+        self.message = if language.is_some_and(|l| l.ask(document, question, offset, text)) {
             ASKING
         } else if self.trusted == Some(false) {
             "language servers are off; :trust lets them run in this project"
@@ -1268,7 +1268,111 @@ impl Workspace {
                 News::Text(text) if text.is_empty() => self.report("nothing is known here"),
                 News::Text(text) => self.hover = Some(Hover::new(text)),
                 News::Places(question, places) => self.show_answer(question, places),
+                News::Edits(question, files) => {
+                    let message = match self.apply_files(question, &files) {
+                        Ok(message) => message,
+                        Err(reason) => format!("nothing changed: {reason}"),
+                    };
+                    self.report(&message);
+                    self.note_changes();
+                }
             }
+        }
+    }
+
+    /// Applies all changes or none. Files that were not open get a tab, and nothing is saved.
+    fn apply_files(&mut self, question: Question, files: &[FileEdit]) -> Result<String, String> {
+        if files.is_empty() {
+            return Ok(match question {
+                // Servers say the same when the text is fine and when their formatter is missing.
+                Question::Format => "the formatter changed nothing",
+                _ => "nothing to rename here",
+            }
+            .to_owned());
+        }
+        let mut opened = Vec::new();
+        let checked: Result<Vec<_>, String> = files
+            .iter()
+            .map(|file| self.check_file(file, &mut opened))
+            .collect();
+        let documents = match checked {
+            Ok(documents) => documents,
+            Err(reason) => {
+                for id in opened {
+                    self.drop_unused(id);
+                }
+                return Err(reason);
+            }
+        };
+        let window = self.window_mut();
+        for &document in &opened {
+            let editor = Editor::default();
+            window.tabs.push(Tab { document, editor });
+        }
+        for &document in &opened {
+            self.raise_open(document);
+        }
+        let options = self.config.options();
+        let mut count = 0;
+        for (file, id) in files.iter().zip(documents) {
+            // The window with the cursor comes first, so its cursor moves with the text.
+            let focused = self.focused;
+            let mut windows: Vec<_> = self.windows.iter_mut().collect();
+            windows.sort_by_key(|(window, _)| **window != focused);
+            let mut tabs = windows.into_iter().flat_map(|(_, window)| &mut window.tabs);
+            let tab = tabs.find(|tab| tab.document == id);
+            let (Some(tab), Some(document)) = (tab, self.documents.get_mut(&id)) else {
+                return Err(format!("{} was closed; undo the rest", file.path));
+            };
+            tab.editor.options = options;
+            let applied = tab
+                .editor
+                .with_document(document, |editor| editor.replace(&file.edits));
+            applied.map_err(|error| format!("{}: {error}; undo the rest", file.path))?;
+            count += file.edits.len();
+        }
+        Ok(match question {
+            Question::Format => "formatted".to_owned(),
+            _ if files.len() == 1 => format!("{count} changes"),
+            _ => format!("{count} changes in {} files; :wa saves them", files.len()),
+        })
+    }
+
+    /// Finds or opens a file and makes sure that its changes fit.
+    fn check_file(
+        &mut self,
+        file: &FileEdit,
+        opened: &mut Vec<DocumentId>,
+    ) -> Result<DocumentId, String> {
+        let path = Path::new(&file.path);
+        let root = std::path::absolute(&self.project).map_err(|error| error.to_string())?;
+        if !path.starts_with(root) {
+            return Err(format!("{} is outside the project", file.path));
+        }
+        let Some((id, is_new)) = self.load(path) else {
+            return Err(std::mem::take(&mut self.message));
+        };
+        if is_new {
+            opened.push(id);
+        }
+        let same = self.documents.get(&id).is_some_and(|document| {
+            let version = self.language.as_ref().and_then(|l| l.version(id));
+            // A file that the servers do not have was read from the disk.
+            let same = version.map_or(file.version == 0 && !document.is_dirty(), |version| {
+                file.version == version
+            });
+            same && document.buffer().len_chars() as u64 == file.length
+        });
+        let mut next = file.length;
+        let fit = file.edits.iter().all(|edit| {
+            let fits = edit.start <= edit.end && edit.end <= next;
+            next = edit.start;
+            fits
+        });
+        if same && fit {
+            Ok(id)
+        } else {
+            Err(format!("{} is not what the server saw", file.path))
         }
     }
 

@@ -3,7 +3,7 @@
 mod fake_server;
 
 use nvide_ipc::schema::{
-    Diagnostic, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+    Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
 };
 use nvide_lang::{Host, Program};
 use std::{
@@ -21,6 +21,7 @@ fn main() -> TestResult {
     }
     a_server_follows_every_edit()?;
     questions_get_one_answer_or_a_reason()?;
+    edits_fit_together_or_are_refused()?;
     a_restarted_server_knows_the_current_text()?;
     a_server_that_keeps_ending_stays_off()?;
     a_missing_server_is_named_once_and_a_hung_one_never_blocks()
@@ -136,12 +137,12 @@ fn questions_get_one_answer_or_a_reason() -> TestResult {
     };
     let mut host = host(&[])?;
     host.open(1, &file("a.txt"), 1, "abc\n😀def\n");
-    host.ask(1, 1, Question::Hover, 0);
+    host.ask(1, 1, Question::Hover, 0, "");
     assert_eq!(events(&mut host, 1)?, [failed(1, "fake is not ready")]);
     events(&mut host, 2)?;
 
-    host.ask(2, 7, Question::Hover, 0);
-    host.ask(3, 1, Question::Hover, 99);
+    host.ask(2, 7, Question::Hover, 0, "");
+    host.ask(3, 1, Question::Hover, 99, "");
     let expected = [
         failed(2, "no language server takes this file"),
         failed(3, "the place is outside the text"),
@@ -156,29 +157,73 @@ fn questions_get_one_answer_or_a_reason() -> TestResult {
         text: text.to_owned(),
     };
     let places = |id, places| LanguageEvent::Places { id, places };
-    host.ask(4, 1, Question::Definition, 2);
+    host.ask(4, 1, Question::Definition, 2, "");
     let here = place(1, 1, "😀def");
     assert_eq!(events(&mut host, 1)?, [places(4, vec![here.clone()])]);
-    host.ask(5, 1, Question::References, 2);
+    host.ask(5, 1, Question::References, 2, "");
     let expected = places(5, vec![place(0, 0, "abc"), here]);
     assert_eq!(events(&mut host, 1)?, [expected]);
-    host.ask(6, 1, Question::Definition, 0);
+    host.ask(6, 1, Question::Definition, 0, "");
     assert_eq!(events(&mut host, 1)?, [places(6, Vec::new())]);
-    host.ask(7, 1, Question::Hover, 0);
+    host.ask(7, 1, Question::Hover, 0, "");
     assert_eq!(events(&mut host, 1)?, [failed(7, "no hover")]);
 
     // The server answers a canceled question with an error, which nobody sees.
-    host.ask(8, 1, Question::Hover, 1);
+    host.ask(8, 1, Question::Hover, 1, "");
     host.cancel(8);
-    host.ask(9, 1, Question::Hover, 2);
+    host.ask(9, 1, Question::Hover, 2, "");
     let text = "fn é\nsecond".to_owned();
     assert_eq!(events(&mut host, 1)?, [LanguageEvent::Text { id: 9, text }]);
 
-    host.ask(10, 1, Question::Hover, 1);
+    host.ask(10, 1, Question::Hover, 1, "");
     host.change(1, 2, &[insert(0, "crash")]);
     let events = events(&mut host, 2)?;
     assert!(is(&events[0], ServerState::Restarting), "{events:?}");
     assert_eq!(events[1], failed(10, "the language server ended"));
+    Ok(())
+}
+
+fn edits_fit_together_or_are_refused() -> TestResult {
+    let mut host = host(&[])?;
+    host.open(1, &file("a.txt"), 5, "abc\n  def\n");
+    events(&mut host, 2)?;
+    let edit = |start, end, text: &str| TextEdit {
+        start,
+        end,
+        text: text.to_owned(),
+    };
+    let edits = |id, edits| LanguageEvent::Edits {
+        id,
+        files: vec![FileEdit {
+            path: file("a.txt").display().to_string(),
+            version: 5,
+            length: 10,
+            edits,
+        }],
+    };
+    // The last place first, and at one place the insertion after the replacement.
+    host.ask(1, 1, Question::Rename, 0, "n");
+    let expected = edits(1, vec![edit(4, 5, "n"), edit(0, 1, ""), edit(0, 0, "n")]);
+    assert_eq!(events(&mut host, 1)?, [expected]);
+    host.ask(2, 1, Question::Format, 0, "");
+    assert_eq!(
+        events(&mut host, 1)?,
+        [edits(2, vec![edit(0, 0, "true2 ")])]
+    );
+    for (id, name) in (3..).zip(["overlap", "outside", "create"]) {
+        host.ask(id, 1, Question::Rename, 0, name);
+        let refused = events(&mut host, 1)?;
+        assert!(
+            matches!(refused[..], [LanguageEvent::Failure { .. }]),
+            "{name}: {refused:?}"
+        );
+    }
+    // The answer is for a text that is gone.
+    host.ask(9, 1, Question::Rename, 0, "n");
+    host.change(1, 6, &[insert(0, "x")]);
+    let late = events(&mut host, 2)?;
+    let refused = |e: &LanguageEvent| matches!(e, LanguageEvent::Failure { id: 9, .. });
+    assert!(late.iter().any(refused), "{late:?}");
     Ok(())
 }
 

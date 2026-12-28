@@ -49,7 +49,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     id: ask,
                     question,
                     offset,
-                } => host.ask(ask, id, question, offset),
+                    text,
+                } => host.ask(ask, id, question, offset, &text),
                 LanguageAction::Cancel(ask) => host.cancel(ask),
             }
         }
@@ -77,6 +78,11 @@ fn size(event: &LanguageEvent) -> usize {
             .map(|place| place.path.len() + place.text.len() + 64)
             .sum(),
         LanguageEvent::Text { text, .. } => text.len(),
+        LanguageEvent::Edits { files, .. } => files
+            .iter()
+            .flat_map(|file| &file.edits)
+            .map(|edit| edit.text.len() + 64)
+            .sum(),
         LanguageEvent::Server { .. } | LanguageEvent::Failure { .. } => 0,
     }
 }

@@ -85,6 +85,37 @@ pub fn run() -> io::Result<()> {
                 let contents = json!(["```x\nfn é\n```", {"language": "x", "value": "second"}]);
                 send(&json!({"id": message["id"], "result": {"contents": contents}}))?;
             }
+            // A name chooses the answer. `both` also changes `b.rs` beside the file.
+            Some("textDocument/rename") => {
+                let name = parameters["newName"].as_str().unwrap_or_default();
+                let edit = |line, start, end, text: &str| {
+                    let start = json!({"line": line, "character": start});
+                    let end = json!({"line": line, "character": end});
+                    json!({"range": {"start": start, "end": end}, "newText": text})
+                };
+                let own = match name {
+                    "overlap" => json!([edit(0, 0, 2, name), edit(0, 1, 2, name)]),
+                    "outside" => json!([edit(99, 0, 0, name)]),
+                    _ => json!([edit(0, 0, 1, ""), edit(1, 0, 1, name), edit(0, 0, 0, name)]),
+                };
+                let mut result = json!({"changes": {uri.clone(): own}});
+                if name == "both" || name == "missing" {
+                    let other = uri.replace("a.rs", if name == "both" { "b.rs" } else { "c.rs" });
+                    result["changes"][other] = json!([edit(0, 0, 1, name)]);
+                }
+                if name == "create" {
+                    result = json!({"documentChanges": [{"kind": "create", "uri": uri}]});
+                }
+                send(&json!({"id": message["id"], "result": result}))?;
+            }
+            Some("textDocument/formatting") => {
+                let spaces = parameters["options"]["insertSpaces"] == true;
+                let size = parameters["options"]["tabSize"].as_u64().unwrap_or(0);
+                let at = json!({"line": 0, "character": 0});
+                let range = json!({"start": at, "end": at});
+                let edit = json!({"range": range, "newText": format!("{spaces}{size} ")});
+                send(&json!({"id": message["id"], "result": [edit]}))?;
+            }
             Some("$/cancelRequest") => {
                 let error = json!({"code": -32800, "message": "canceled"});
                 send(&json!({"id": parameters["id"], "error": error}))?;

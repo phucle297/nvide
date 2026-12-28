@@ -3,9 +3,10 @@
 use crate::{
     config::Options,
     document::{Document, DocumentError},
+    language::moved,
 };
 use nvide_buffer::{Buffer, BufferError, CursorSnapshot, Edit, EditBatch};
-use nvide_ipc::schema::{ColoredSpan, Question, Span, Style};
+use nvide_ipc::schema::{ColoredSpan, Question, Span, Style, TextEdit};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -65,7 +66,8 @@ pub enum Effect {
     /// Let programs run in the project, or stop that.
     Trust(bool),
     /// Ask the language server about the symbol under the cursor.
-    Ask(Question),
+    /// The text is the new name for `Rename`.
+    Ask(Question, String),
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -243,6 +245,37 @@ impl Editor {
         let line = line.min(self.document.buffer().line_count() - 1);
         let (start, end) = (self.line_start(line), self.line_end(line));
         self.cursors = vec![Cursor::at((start + column).min(end))];
+    }
+
+    /// Applies changes from outside as one undo step. The last place comes first. The cursor stays
+    /// with the text around it.
+    pub fn replace(&mut self, changes: &[TextEdit]) -> Result<(), BufferError> {
+        let before = self.cursors[0].head;
+        let after = moved(before..before, changes).start;
+        let mut edits = Vec::new();
+        for change in changes {
+            let (start, end) = (change.start as usize, change.end as usize);
+            if start < end {
+                edits.push(Edit::Delete { range: start..end });
+            }
+            if !change.text.is_empty() {
+                edits.push(Edit::Insert {
+                    at: start,
+                    text: change.text.clone(),
+                });
+            }
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        self.document.apply(EditBatch {
+            edits,
+            before: snapshot(before),
+            after: snapshot(after),
+        })?;
+        self.cursors = vec![Cursor::at(after)];
+        self.clamp_cursors();
+        Ok(())
     }
 
     /// The primary cursor's offset and the first visible line.
@@ -1006,10 +1039,11 @@ impl Editor {
             if let (Key::Char(key @ ('d' | 'r')), None, Mode::Normal) =
                 (key, pending.operator, self.mode)
             {
-                return Effect::Ask(match key {
+                let question = match key {
                     'd' => Question::Definition,
                     _ => Question::References,
-                });
+                };
+                return Effect::Ask(question, String::new());
             }
             if key != Key::Char('g') {
                 self.unsupported(&pending.keys, key);
@@ -1037,7 +1071,7 @@ impl Editor {
         }
         if self.mode == Mode::Normal {
             if key == Key::Char('K') {
-                return Effect::Ask(Question::Hover);
+                return Effect::Ask(Question::Hover, String::new());
             }
             self.normal_action(key, count, pending, register);
         } else {
@@ -1540,6 +1574,11 @@ impl Editor {
             ("wa", "") => return Effect::SaveAll,
             ("reload", "") => return Effect::ReloadConfig,
             ("term", "") => return Effect::Terminal,
+            ("rename", name) if !name.is_empty() => {
+                return Effect::Ask(Question::Rename, name.to_owned());
+            }
+            ("rename", _) => self.message = "use :rename name".to_owned(),
+            ("format", "") => return Effect::Ask(Question::Format, String::new()),
             ("trust", "") => return Effect::Trust(true),
             ("trust", "off") => return Effect::Trust(false),
             ("grep", text) => {

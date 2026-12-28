@@ -198,6 +198,8 @@ struct LanguageCommand {
       id @7 :UInt64;
       question @8 :Question;
       offset @9 :UInt64;
+      # The new name when the question is `rename`.
+      text @11 :Text;
     }
     # The number of a question whose answer nobody waits for any more.
     cancel @10 :UInt64;
@@ -208,6 +210,8 @@ enum Question {
   definition @0;
   references @1;
   hover @2;
+  rename @3;
+  format @4;
 }
 
 struct LanguageRequest {
@@ -238,6 +242,15 @@ struct Place {
   text @3 :Text;
 }
 
+# Changes for a file that is not open are for its content on the disk, and `version` is 0.
+struct FileEdit {
+  path @0 :Text;
+  version @1 :UInt64;
+  # Characters of the text before the edits, which come last place first.
+  length @2 :UInt64;
+  edits @3 :List(TextEdit);
+}
+
 struct LanguageEvent {
   union {
     diagnostics :group {
@@ -262,6 +275,10 @@ struct LanguageEvent {
     failure :group {
       id @10 :UInt64;
       reason @11 :Text;
+    }
+    edits :group {
+      id @12 :UInt64;
+      files @13 :List(FileEdit);
     }
   }
 }

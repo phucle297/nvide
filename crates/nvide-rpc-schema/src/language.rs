@@ -41,6 +41,8 @@ pub enum LanguageAction {
         id: u64,
         question: Question,
         offset: u64,
+        /// The new name when the question is `Rename`.
+        text: String,
     },
     /// Nobody waits for the answer to this question any more.
     Cancel(u64),
@@ -68,6 +70,18 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// Changes of one file that belong together.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileEdit {
+    pub path: String,
+    /// The version of the open document, or 0 for the file on the disk.
+    pub version: u64,
+    /// Characters of the text before the edits.
+    pub length: u64,
+    /// The last place comes first, so no edit moves another one.
+    pub edits: Vec<TextEdit>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LanguageEvent {
     /// Replaces every earlier diagnostic of the file.
@@ -90,11 +104,40 @@ pub enum LanguageEvent {
         id: u64,
         text: String,
     },
+    /// All of these changes or none.
+    Edits {
+        id: u64,
+        files: Vec<FileEdit>,
+    },
     /// There is no answer to the question.
     Failure {
         id: u64,
         reason: String,
     },
+}
+
+type EditList = nrpc_capnp::text_edit::Owned;
+
+fn set_edits(mut list: capnp::struct_list::Builder<'_, EditList>, edits: &[TextEdit]) {
+    for (index, edit) in (0..).zip(edits) {
+        let mut item = list.reborrow().get(index);
+        item.set_start(edit.start);
+        item.set_end(edit.end);
+        item.set_text(edit.text.as_str());
+    }
+}
+
+fn text_edits(
+    list: capnp::struct_list::Reader<'_, EditList>,
+) -> Result<Vec<TextEdit>, SchemaError> {
+    let edits = list.iter().map(|edit| {
+        Ok(TextEdit {
+            start: edit.get_start(),
+            end: edit.get_end(),
+            text: text(edit.get_text())?,
+        })
+    });
+    edits.collect()
 }
 
 pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, SchemaError> {
@@ -112,13 +155,7 @@ pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, 
                 open.set_text(text.as_str());
             }
             LanguageAction::Change(edits) => {
-                let mut list = item.init_change(length(edits.len())?);
-                for (index, edit) in (0..).zip(edits) {
-                    let mut item = list.reborrow().get(index);
-                    item.set_start(edit.start);
-                    item.set_end(edit.end);
-                    item.set_text(edit.text.as_str());
-                }
+                set_edits(item.init_change(length(edits.len())?), edits);
             }
             LanguageAction::Save => item.set_save(()),
             LanguageAction::Close => item.set_close(()),
@@ -126,11 +163,13 @@ pub fn encode_language_request(commands: &[LanguageCommand]) -> Result<Vec<u8>, 
                 id,
                 question,
                 offset,
+                text,
             } => {
                 let mut ask = item.init_ask();
                 ask.set_id(*id);
                 ask.set_question(*question);
                 ask.set_offset(*offset);
+                ask.set_text(text.as_str());
             }
             LanguageAction::Cancel(id) => item.set_cancel(*id),
         }
@@ -150,22 +189,14 @@ pub fn decode_language_request(bytes: &[u8]) -> Result<Vec<LanguageCommand>, Sch
                     path: text(open.get_path())?,
                     text: text(open.get_text())?,
                 },
-                language_command::Change(edits) => {
-                    let edits = edits?.iter().map(|edit| {
-                        Ok(TextEdit {
-                            start: edit.get_start(),
-                            end: edit.get_end(),
-                            text: text(edit.get_text())?,
-                        })
-                    });
-                    LanguageAction::Change(edits.collect::<Result<_, SchemaError>>()?)
-                }
+                language_command::Change(edits) => LanguageAction::Change(text_edits(edits?)?),
                 language_command::Save(()) => LanguageAction::Save,
                 language_command::Close(()) => LanguageAction::Close,
                 language_command::Ask(ask) => LanguageAction::Ask {
                     id: ask.get_id(),
                     question: ask.get_question().map_err(|_| SchemaError::UnknownEnum)?,
                     offset: ask.get_offset(),
+                    text: text(ask.get_text())?,
                 },
                 language_command::Cancel(id) => LanguageAction::Cancel(id),
             },
@@ -227,6 +258,18 @@ pub fn encode_language_reply(events: &[LanguageEvent]) -> Result<Vec<u8>, Schema
                 item.set_id(*id);
                 item.set_text(text.as_str());
             }
+            LanguageEvent::Edits { id, files } => {
+                let mut item = item.init_edits();
+                item.set_id(*id);
+                let mut items = item.init_files(length(files.len())?);
+                for (index, file) in (0..).zip(files) {
+                    let mut item = items.reborrow().get(index);
+                    item.set_path(file.path.as_str());
+                    item.set_version(file.version);
+                    item.set_length(file.length);
+                    set_edits(item.init_edits(length(file.edits.len())?), &file.edits);
+                }
+            }
             LanguageEvent::Failure { id, reason } => {
                 let mut item = item.init_failure();
                 item.set_id(*id);
@@ -282,6 +325,20 @@ pub fn decode_language_reply(bytes: &[u8]) -> Result<Vec<LanguageEvent>, SchemaE
                 id: item.get_id(),
                 text: text(item.get_text())?,
             },
+            language_event::Edits(item) => {
+                let files = item.get_files()?.iter().map(|file| {
+                    Ok(FileEdit {
+                        path: text(file.get_path())?,
+                        version: file.get_version(),
+                        length: file.get_length(),
+                        edits: text_edits(file.get_edits()?)?,
+                    })
+                });
+                LanguageEvent::Edits {
+                    id: item.get_id(),
+                    files: files.collect::<Result<_, SchemaError>>()?,
+                }
+            }
             language_event::Failure(item) => LanguageEvent::Failure {
                 id: item.get_id(),
                 reason: text(item.get_reason())?,
@@ -316,8 +373,9 @@ mod tests {
             command(LanguageAction::Close),
             command(LanguageAction::Ask {
                 id: 4,
-                question: Question::Hover,
+                question: Question::Rename,
                 offset: 5,
+                text: "é".to_owned(),
             }),
             command(LanguageAction::Cancel(4)),
         ];
@@ -354,6 +412,19 @@ mod tests {
             LanguageEvent::Text {
                 id: 4,
                 text: "t".to_owned(),
+            },
+            LanguageEvent::Edits {
+                id: 4,
+                files: vec![FileEdit {
+                    path: "/é".to_owned(),
+                    version: 1,
+                    length: 2,
+                    edits: vec![TextEdit {
+                        start: 0,
+                        end: 1,
+                        text: "x".to_owned(),
+                    }],
+                }],
             },
             LanguageEvent::Failure {
                 id: 4,

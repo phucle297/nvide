@@ -8,6 +8,8 @@ use common::*;
 use nvide_ipc::schema;
 use std::{error::Error, path::Path, time::Duration};
 
+const ASKING: &str = "asking the language server";
+
 fn main() -> Result<(), Box<dyn Error>> {
     // The host finds a copy of this program under the name of a server.
     let name = std::env::current_exe()?;
@@ -82,7 +84,7 @@ fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
         press(client, schema::KeyCode::Text, &format!("gg0{keys}"), false)
     };
     let view = ask(&mut client, "gd")?;
-    assert_eq!(view.message, "asking the language server");
+    assert_eq!(view.message, ASKING);
     let none = "no definitions found";
     view_until(&mut client, |view| view.message == none)?;
     // The answer to column 1 never comes, and the next question does not wait for it.
@@ -107,6 +109,33 @@ fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
     press(&mut client, schema::KeyCode::Text, "j", false)?;
     let view = press(&mut client, schema::KeyCode::Enter, "", false)?;
     assert_eq!((view.line, view.column), (2, 3));
+    // A rename changes every file or none, saves nothing, and is one undo step.
+    std::fs::write(project.join("b.rs"), "two\n")?;
+    let command = |client: &mut UiClient, text: &str| {
+        press(client, schema::KeyCode::Text, text, false)?;
+        press(client, schema::KeyCode::Enter, "", false)
+    };
+    command(&mut client, ":rename missing")?;
+    let view = view_until(&mut client, |view| view.message != ASKING)?;
+    assert!(view.message.contains("c.rs"), "{}", view.message);
+    assert_eq!(view.panes[1].lines, ["😀one", "xyz", ""]);
+    command(&mut client, ":rename both")?;
+    let view = view_until(&mut client, |view| view.message != ASKING)?;
+    assert_eq!(view.message, "4 changes in 2 files; :wa saves them");
+    assert_eq!(view.panes[1].lines, ["both😀one", "bothyz", ""]);
+    assert_eq!(view.panes[1].header, " a.rs +  b.rs + ");
+    assert_eq!(std::fs::read_to_string(project.join("b.rs"))?, "two\n");
+    let view = press(&mut client, schema::KeyCode::Text, "u", false)?;
+    assert_eq!(view.panes[1].lines, ["😀one", "xyz", ""]);
+    let view = press(&mut client, schema::KeyCode::Text, "gt", false)?;
+    assert_eq!(view.panes[1].lines, ["bothwo", ""]);
+    let view = command(&mut client, ":q!")?;
+    assert_eq!(view.panes[1].header, " a.rs + ");
+    command(&mut client, ":format")?;
+    let view = view_until(&mut client, |view| view.message == "formatted")?;
+    assert_eq!(view.panes[1].lines[0], "true4 😀one");
+    press(&mut client, schema::KeyCode::Text, "ugg0", false)?;
+    press(&mut client, schema::KeyCode::Text, "j", false)?;
     press(&mut client, schema::KeyCode::Text, "ddgg0", false)?;
     let view = press(&mut client, schema::KeyCode::Text, ":grep", false)?;
     assert_eq!(view.mode, schema::Mode::Command);

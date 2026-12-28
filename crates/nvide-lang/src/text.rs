@@ -40,6 +40,29 @@ pub fn to_lsp(text: &Rope, offset: usize) -> Option<Value> {
     Some(json!({"line": line, "character": units}))
 }
 
+/// Servers end a line at a lone CR and NVide does not, so no position in such a text would agree.
+pub fn has_lone_return(text: &str) -> bool {
+    text.replace("\r\n", "\n").contains('\r')
+}
+
+/// Whether lines are indented with spaces, and by how many. Servers want to be told, and the file
+/// itself knows best.
+pub fn indentation(text: &Rope) -> (bool, usize) {
+    let mut width = None;
+    for line in text.lines() {
+        let spaces = line.chars().take_while(|c| *c == ' ').count();
+        match line.get_char(spaces) {
+            Some('\t') if spaces == 0 => return (false, 4),
+            // One space is no indentation but, for example, a comment's second line.
+            Some(c) if spaces > 1 && !c.is_whitespace() => {
+                width = Some(width.map_or(spaces, |width: usize| width.min(spaces)));
+            }
+            _ => {}
+        }
+    }
+    (true, width.unwrap_or(4).min(8))
+}
+
 /// Applies edits in order and returns them as LSP content changes. `None`, with the text
 /// unchanged, when an edit is outside the text.
 pub fn apply(text: &mut Rope, edits: &[TextEdit]) -> Option<Vec<Value>> {
@@ -149,6 +172,18 @@ mod tests {
         for bad in [edit(0, 9, ""), edit(2, 1, "")] {
             assert_eq!(apply(&mut text, &[edit(0, 1, ""), bad]), None);
             assert_eq!(text, "😀xyc");
+        }
+    }
+
+    #[test]
+    fn indentation_comes_from_the_text() {
+        for (text, expected) in [
+            ("", (true, 4)),
+            ("a\n    b\n  c\n * d\n", (true, 2)),
+            ("a\n    b\n", (true, 4)),
+            ("a\n\tb\n  c", (false, 4)),
+        ] {
+            assert_eq!(indentation(&Rope::from_str(text)), expected, "{text:?}");
         }
     }
 

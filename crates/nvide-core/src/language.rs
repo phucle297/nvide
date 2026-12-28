@@ -6,8 +6,8 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    Diagnostic, LanguageAction, LanguageCommand, LanguageEvent, Place, Question, ServerState,
-    Severity, TextEdit,
+    Diagnostic, FileEdit, LanguageAction, LanguageCommand, LanguageEvent, Place, Question,
+    ServerState, Severity, TextEdit,
 };
 use nvide_syntax::Language;
 use std::{
@@ -51,6 +51,7 @@ pub enum News {
     /// The answer to the last question.
     Places(Question, Vec<Place>),
     Text(String),
+    Edits(Question, Vec<FileEdit>),
     NoAnswer(String),
 }
 
@@ -186,7 +187,13 @@ impl Servers {
 
     /// Asks about a character of a document that `sync` just sent. Returns false when no server
     /// has the document.
-    pub fn ask(&mut self, document: usize, question: Question, offset: usize) -> bool {
+    pub fn ask(
+        &mut self,
+        document: usize,
+        question: Question,
+        offset: usize,
+        text: String,
+    ) -> bool {
         self.cancel();
         let Some(version) = self.sent.get(&document).map(|sent| sent.version) else {
             return false;
@@ -198,9 +205,15 @@ impl Servers {
             id: self.questions,
             question,
             offset: offset as u64,
+            text,
         };
         self.send(document, version, ask);
         true
+    }
+
+    /// The version of the text that `sync` sent last.
+    pub fn version(&self, document: usize) -> Option<u64> {
+        self.sent.get(&document).map(|sent| sent.version)
     }
 
     /// Stops waiting for an answer.
@@ -250,6 +263,10 @@ impl Servers {
                 }
                 Update::Event(LanguageEvent::Text { id, text }) => {
                     news.extend(self.answered(id).map(|_| News::Text(text)));
+                }
+                Update::Event(LanguageEvent::Edits { id, files }) => {
+                    let question = self.answered(id);
+                    news.extend(question.map(|question| News::Edits(question, files)));
                 }
                 Update::Event(LanguageEvent::Failure { id, reason }) => {
                     news.extend(self.answered(id).map(|_| News::NoAnswer(reason)));
@@ -342,7 +359,7 @@ fn text_edit(edit: &Edit) -> TextEdit {
 }
 
 /// Where a range is after the edits. Text typed at either end stays outside.
-fn moved(range: Range<usize>, edits: &[TextEdit]) -> Range<usize> {
+pub(crate) fn moved(range: Range<usize>, edits: &[TextEdit]) -> Range<usize> {
     edits.iter().fold(range, |range, edit| {
         let (from, to) = (edit.start as usize, edit.end as usize);
         let new = edit.text.chars().count();

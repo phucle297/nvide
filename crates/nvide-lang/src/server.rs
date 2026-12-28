@@ -1,6 +1,6 @@
 use crate::{message, text};
 use nvide_ipc::schema::{
-    Diagnostic, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
+    Diagnostic, FileEdit, LanguageEvent, Place, Question, ServerState, Severity, TextEdit,
 };
 use ropey::Rope;
 use serde_json::{json, Value};
@@ -38,6 +38,8 @@ const FIRST_QUESTION: u64 = 2;
 const MAX_PLACES: usize = 5_000;
 const MAX_PLACE_CHARS: usize = 300;
 const MAX_HOVER_CHARS: usize = 20_000;
+/// Bounds the changes of one answer well below the NRPC payload limit.
+const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// How to run the server of some languages.
 #[derive(Clone, Debug)]
@@ -123,13 +125,22 @@ struct Document {
     past: VecDeque<(u64, Rope)>,
 }
 
+struct Asked {
+    server: usize,
+    question: Question,
+    uri: String,
+    changes: u64,
+}
+
 /// The servers of one project and the documents they know.
 pub struct Host {
     root: PathBuf,
     servers: Vec<Server>,
     documents: BTreeMap<u64, Document>,
-    /// The questions without an answer, and the server that was asked.
-    asked: BTreeMap<u64, (usize, Question)>,
+    /// The questions without an answer.
+    asked: BTreeMap<u64, Asked>,
+    /// Counts what the core said about documents, to notice changes after a question.
+    changes: u64,
     /// What to say about questions that no server got.
     failures: Vec<LanguageEvent>,
 }
@@ -146,6 +157,7 @@ impl Host {
             servers: servers.collect(),
             documents: BTreeMap::new(),
             asked: BTreeMap::new(),
+            changes: 0,
             failures: Vec::new(),
         }
     }
@@ -154,13 +166,13 @@ impl Host {
     /// server takes it.
     pub fn open(&mut self, id: u64, path: &Path, version: u64, content: &str) -> bool {
         self.close(id);
+        self.changes += 1;
         let mut servers = self.servers.iter().enumerate();
         let known = servers.find_map(|(at, server)| Some((at, server.program.language(path)?)));
         let (Some((server, language)), Some(uri)) = (known, text::to_uri(path)) else {
             return false;
         };
-        // Servers end a line at a lone CR and NVide does not, so no position would agree.
-        if content.replace("\r\n", "\n").contains('\r') {
+        if text::has_lone_return(content) {
             return false;
         }
         let document = Document {
@@ -185,6 +197,7 @@ impl Host {
         let Some(document) = self.documents.get_mut(&id) else {
             return false;
         };
+        self.changes += 1;
         let before = document.text.clone();
         let Some(changes) = text::apply(&mut document.text, edits) else {
             return false;
@@ -212,14 +225,16 @@ impl Host {
 
     pub fn close(&mut self, id: u64) {
         if let Some(document) = self.documents.remove(&id) {
+            self.changes += 1;
             let parameters = json!({"textDocument": {"uri": document.uri}});
             self.servers[document.server].tell("textDocument/didClose", parameters);
         }
     }
 
-    /// Asks about the symbol at a character of a document. `poll` returns the answer.
-    pub fn ask(&mut self, id: u64, document: u64, question: Question, offset: u64) {
-        let reason = match self.try_ask(id, document, question, offset) {
+    /// Asks about the symbol at a character of a document. `poll` returns the answer. `name` is
+    /// the new name for `Rename`.
+    pub fn ask(&mut self, id: u64, document: u64, question: Question, offset: u64, name: &str) {
+        let reason = match self.try_ask(id, document, question, offset, name) {
             Ok(()) => return,
             Err(reason) => reason,
         };
@@ -232,6 +247,7 @@ impl Host {
         document: u64,
         question: Question,
         offset: u64,
+        name: &str,
     ) -> Result<(), String> {
         let document = self.documents.get(&document);
         let document = document.ok_or("no language server takes this file")?;
@@ -253,6 +269,18 @@ impl Host {
                 "textDocument/references"
             }
             Question::Hover => "textDocument/hover",
+            Question::Rename => {
+                parameters["newName"] = json!(name);
+                "textDocument/rename"
+            }
+            Question::Format => {
+                let (spaces, width) = text::indentation(&document.text);
+                parameters = json!({
+                    "textDocument": {"uri": document.uri},
+                    "options": {"tabSize": width, "insertSpaces": spaces},
+                });
+                "textDocument/formatting"
+            }
         };
         server.send(json!({
             "jsonrpc": "2.0",
@@ -260,14 +288,20 @@ impl Host {
             "method": method,
             "params": parameters,
         }));
-        self.asked.insert(id, (document.server, question));
+        let asked = Asked {
+            server: document.server,
+            question,
+            uri: document.uri.clone(),
+            changes: self.changes,
+        };
+        self.asked.insert(id, asked);
         Ok(())
     }
 
     pub fn cancel(&mut self, id: u64) {
-        if let Some((server, _)) = self.asked.remove(&id) {
+        if let Some(asked) = self.asked.remove(&id) {
             let parameters = json!({"id": id + FIRST_QUESTION});
-            self.servers[server].tell("$/cancelRequest", parameters);
+            self.servers[asked.server].tell("$/cancelRequest", parameters);
         }
     }
 
@@ -278,12 +312,12 @@ impl Host {
             self.poll_server(at, &mut events);
             if !matches!(self.servers[at].state, State::Running(_)) {
                 // A server that starts again does not know what the last one was asked.
-                self.asked.retain(|id, (server, _)| {
-                    if *server == at {
+                self.asked.retain(|id, asked| {
+                    if asked.server == at {
                         let reason = "the language server ended".to_owned();
                         events.push(LanguageEvent::Failure { id: *id, reason });
                     }
-                    *server != at
+                    asked.server != at
                 });
             }
         }
@@ -356,26 +390,25 @@ impl Host {
             (None, Some(id)) => {
                 let id = id.as_u64().and_then(|id| id.checked_sub(FIRST_QUESTION));
                 // The answer to a canceled question is not known here.
-                let Some(id) =
-                    id.filter(|id| matches!(self.asked.get(id), Some((s, _)) if *s == at))
+                let Some(id) = id.filter(|id| self.asked.get(id).is_some_and(|a| a.server == at))
                 else {
                     return;
                 };
-                if let Some((_, question)) = self.asked.remove(&id) {
-                    events.push(self.answered(id, question, message));
+                if let Some(asked) = self.asked.remove(&id) {
+                    events.push(self.answered(id, &asked, message));
                 }
             }
             _ => {}
         }
     }
 
-    fn answered(&self, id: u64, question: Question, message: &Value) -> LanguageEvent {
+    fn answered(&self, id: u64, asked: &Asked, message: &Value) -> LanguageEvent {
         let Some(result) = message.get("result") else {
             let reason = message["error"]["message"].as_str();
             let reason = reason.unwrap_or("the language server failed").to_owned();
             return LanguageEvent::Failure { id, reason };
         };
-        match question {
+        match asked.question {
             Question::Definition | Question::References => LanguageEvent::Places {
                 id,
                 places: self.places(result),
@@ -390,7 +423,91 @@ impl Host {
                 let text = text.trim().chars().take(MAX_HOVER_CHARS).collect();
                 LanguageEvent::Text { id, text }
             }
+            Question::Rename | Question::Format => match self.edits(asked, result) {
+                Ok(files) => LanguageEvent::Edits { id, files },
+                Err(reason) => LanguageEvent::Failure { id, reason },
+            },
         }
+    }
+
+    /// Checks every change, because a part of them would leave the project broken.
+    fn edits(&self, asked: &Asked, result: &Value) -> Result<Vec<FileEdit>, String> {
+        if asked.changes != self.changes {
+            return Err("the text changed meanwhile".to_owned());
+        }
+        let mut files: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+        if let Some(edits) = result.as_array() {
+            files.insert(&asked.uri, edits.iter().collect());
+        }
+        for change in result["documentChanges"].as_array().into_iter().flatten() {
+            if change.get("kind").is_some() {
+                return Err("this would create, rename, or delete files".to_owned());
+            }
+            let uri = change["textDocument"]["uri"].as_str();
+            let edits = change["edits"].as_array().into_iter().flatten();
+            let uri = uri.ok_or("the language server names no file")?;
+            files.entry(uri).or_default().extend(edits);
+        }
+        if result.get("documentChanges").is_none() {
+            for (uri, edits) in result["changes"].as_object().into_iter().flatten() {
+                files.insert(uri, edits.as_array().into_iter().flatten().collect());
+            }
+        }
+        let mut bytes = 0;
+        let mut all = Vec::new();
+        for (uri, edits) in files.into_iter().filter(|(_, edits)| !edits.is_empty()) {
+            let file = self.file_edit(uri, &edits)?;
+            bytes += file.edits.iter().map(|e| e.text.len() + 64).sum::<usize>();
+            all.push(file);
+        }
+        if bytes > MAX_EDIT_BYTES {
+            return Err("the changes are too large".to_owned());
+        }
+        Ok(all)
+    }
+
+    fn file_edit(&self, uri: &str, edits: &[&Value]) -> Result<FileEdit, String> {
+        let path = text::from_uri(uri).ok_or_else(|| format!("{uri} is not a file"))?;
+        let open = self.documents.values().find(|d| same_file(&d.path, &path));
+        let from_disk;
+        let (path, version, content) = match open {
+            Some(document) => (document.path.clone(), document.version, &document.text),
+            None => {
+                let read = fs::read_to_string(&path);
+                let read = read.map_err(|error| format!("{}: {error}", path.display()))?;
+                if text::has_lone_return(&read) {
+                    return Err(format!("{} has unusual line ends", path.display()));
+                }
+                from_disk = Rope::from(read);
+                (path, 0, &from_disk)
+            }
+        };
+        let place = |at| {
+            let at = text::from_lsp(content, at)?;
+            Some((content.line_to_char(at.line) + at.column) as u64)
+        };
+        let edits = edits.iter().map(|edit| {
+            let start = place(&edit["range"]["start"])?;
+            Some(TextEdit {
+                start,
+                end: place(&edit["range"]["end"]).filter(|end| start <= *end)?,
+                text: edit["newText"].as_str()?.to_owned(),
+            })
+        });
+        let outside = || format!("a change does not fit {}", path.display());
+        let mut edits = edits.collect::<Option<Vec<_>>>().ok_or_else(outside)?;
+        // Text inserted at one place keeps its order, and goes before what is replaced there.
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        if edits.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Err(outside());
+        }
+        edits.reverse();
+        Ok(FileEdit {
+            path: path.to_str().ok_or_else(outside)?.to_owned(),
+            version,
+            length: content.len_chars() as u64,
+            edits,
+        })
     }
 
     /// The places of one location or a list of them. Broken ones are left out.
@@ -653,6 +770,8 @@ fn initialize(root: &str) -> Value {
                 "definition": {},
                 "references": {},
                 "hover": {"contentFormat": ["plaintext"]},
+                "rename": {},
+                "formatting": {},
             },
             "workspace": {"configuration": true, "workspaceFolders": true},
         },
