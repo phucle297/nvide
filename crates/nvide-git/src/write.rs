@@ -47,6 +47,18 @@ pub fn commit(directory: &Path, message: &str) -> Result<GitReply, Box<dyn Error
     git(directory, &["commit", "--file=-"], message)
 }
 
+/// Pushes the branch to where the user configured. Never forces anything.
+pub fn push(directory: &Path) -> Result<GitReply, Box<dyn Error>> {
+    git(directory, &["push"], "")?;
+    // Git says what it pushed among its errors and in many lines.
+    Ok(GitReply::Done("pushed".to_owned()))
+}
+
+/// Pulls as the user configured. Conflicts stay in the files.
+pub fn pull(directory: &Path) -> Result<GitReply, Box<dyn Error>> {
+    git(directory, &["pull"], "")
+}
+
 /// One hunk as `git apply` reads it. `unstage` tells which side the index has now.
 fn patch(path: &str, unstage: bool, hunk: &Hunk) -> Result<String, &'static str> {
     let has = |other| hunk.lines.iter().filter(|line| line.kind != other).count();
@@ -109,6 +121,8 @@ fn git(directory: &Path, arguments: &[&str], input: &str) -> Result<GitReply, Bo
         .args(arguments)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // A pull that merges takes the message that Git proposes.
+        .env("GIT_MERGE_AUTOEDIT", "no")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

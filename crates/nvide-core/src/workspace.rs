@@ -443,6 +443,8 @@ impl Workspace {
             Effect::Terminal => self.enter_terminal(),
             Effect::Git => self.toggle_git(),
             Effect::Commit(message) => self.write_git(GitAction::Commit(message)),
+            Effect::Push => self.write_git(GitAction::Push),
+            Effect::Pull => self.write_git(GitAction::Pull),
             Effect::Problems => self.toggle_problems(),
             Effect::Trust(trust) => self.trust(trust),
             Effect::Ask(question, text) => self.question = Some((question, text)),

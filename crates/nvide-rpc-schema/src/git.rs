@@ -34,6 +34,9 @@ pub enum GitAction {
     },
     /// Commits the index with this message.
     Commit(String),
+    /// With the remote and the branch that the user configured.
+    Push,
+    Pull,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +88,8 @@ pub fn encode_git_request(request: &GitRequest) -> Result<Vec<u8>, SchemaError> 
     root.set_trusted(request.trusted);
     match &request.action {
         GitAction::Status => root.set_status(()),
+        GitAction::Push => root.set_push(()),
+        GitAction::Pull => root.set_pull(()),
         GitAction::Commit(message) => root.set_commit(message.as_str()),
         GitAction::Diff { path, staged } => {
             let mut diff = root.init_diff();
@@ -142,6 +147,8 @@ pub fn decode_git_request(bytes: &[u8]) -> Result<GitRequest, SchemaError> {
         trusted: root.get_trusted(),
         action: match root.which().map_err(|_| SchemaError::UnknownEnum)? {
             git_request::Status(()) => GitAction::Status,
+            git_request::Push(()) => GitAction::Push,
+            git_request::Pull(()) => GitAction::Pull,
             git_request::Commit(message) => GitAction::Commit(text(message)?),
             git_request::Diff(diff) => GitAction::Diff {
                 path: text(diff.get_path())?,
@@ -239,6 +246,8 @@ mod tests {
         };
         for action in [
             GitAction::Status,
+            GitAction::Push,
+            GitAction::Pull,
             GitAction::Commit("é\n".to_owned()),
             GitAction::Diff {
                 path: "é".to_owned(),

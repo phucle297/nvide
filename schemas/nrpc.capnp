@@ -371,6 +371,9 @@ struct GitRequest {
     }
     # Commits the index with this message.
     commit @7 :Text;
+    # With the remote and the branch that the user configured.
+    push @8 :Void;
+    pull @9 :Void;
   }
 }
 

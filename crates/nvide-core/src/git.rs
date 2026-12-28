@@ -377,7 +377,7 @@ fn work(directory: &Path, requests: &Receiver<GitRequest>, replies: &Sender<GitR
             Ok(running) => {
                 let patience = match request.action {
                     GitAction::Status | GitAction::Diff { .. } => PATIENCE,
-                    GitAction::Stage { .. } | GitAction::Commit(_) => LONG_PATIENCE,
+                    _ => LONG_PATIENCE,
                 };
                 let deadline = Instant::now() + patience;
                 let reply = running.client.git_before(&request, deadline);

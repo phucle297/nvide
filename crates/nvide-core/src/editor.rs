@@ -68,6 +68,8 @@ pub enum Effect {
     Git,
     /// Commit what is staged with this message.
     Commit(String),
+    Push,
+    Pull,
     /// Show or hide what the language servers complain about.
     Problems,
     /// Let programs run in the project, or stop that.
@@ -1619,6 +1621,8 @@ impl Editor {
             ("rename", _) => self.message = "use :rename name".to_owned(),
             ("format", "") => return Effect::Ask(Question::Format, String::new()),
             ("git", "") => return Effect::Git,
+            ("push", "") => return Effect::Push,
+            ("pull", "") => return Effect::Pull,
             ("commit", "") => self.message = "use :commit message".to_owned(),
             ("commit", message) => return Effect::Commit(message.to_owned()),
             ("problems", "") => return Effect::Problems,

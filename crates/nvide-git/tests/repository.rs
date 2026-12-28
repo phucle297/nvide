@@ -294,6 +294,68 @@ fn a_commit_runs_the_hooks_and_says_why_it_failed() -> TestResult {
 }
 
 #[test]
+fn a_branch_is_pushed_and_pulled_and_conflicts_stay_in_the_files() -> TestResult {
+    let directory = Directory::new("remote")?;
+    directory.git(&["init", "-q", "--bare", "-b", "main", "remote"])?;
+    for name in ["one", "two"] {
+        directory.git(&["clone", "-q", "remote", name])?;
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+            ("pull.rebase", "false"),
+            ("push.default", "current"),
+        ] {
+            directory.git(&["-C", name, "config", key, value])?;
+        }
+        directory.git(&["-C", name, "checkout", "-q", "-B", "main"])?;
+    }
+    let (one, two) = (directory.0.join("one"), directory.0.join("two"));
+    let save = |name: &Path, text: &str| -> TestResult {
+        fs::write(name.join("a"), text)?;
+        nvide_git::stage(name, "a", false, None)?;
+        nvide_git::commit(name, text)?;
+        Ok(())
+    };
+    save(&one, "1\n")?;
+    assert_eq!(nvide_git::push(&one)?, GitReply::Done("pushed".to_owned()));
+    directory.git(&["-C", "two", "config", "branch.main.remote", "origin"])?;
+    directory.git(&[
+        "-C",
+        "two",
+        "config",
+        "branch.main.merge",
+        "refs/heads/main",
+    ])?;
+    nvide_git::pull(&two)?;
+    assert_eq!(fs::read_to_string(two.join("a"))?, "1\n");
+
+    save(&one, "2\n")?;
+    nvide_git::push(&one)?;
+    save(&two, "3\n")?;
+    // The remote has something newer, and nothing is forced.
+    let failure = nvide_git::push(&two).err().ok_or("the push was forced")?;
+    assert!(failure.to_string().contains("rejected"), "{failure}");
+    assert!(nvide_git::pull(&two).is_err());
+    assert!(fs::read_to_string(two.join("a"))?.contains("<<<<<<<"));
+    assert_eq!(
+        files(&two, true)?.1,
+        [file("a", FileState::Unchanged, FileState::Conflicted)]
+    );
+    // A merge without conflicts asks for no message.
+    save(&two, "4\n")?;
+    nvide_git::push(&two)?;
+    fs::write(one.join("b"), "")?;
+    nvide_git::stage(&one, "b", false, None)?;
+    nvide_git::commit(&one, "b")?;
+    directory.git(&["-C", "one", "branch", "-q", "--set-upstream-to=origin/main"])?;
+    nvide_git::pull(&one)?;
+    assert_eq!(fs::read_to_string(one.join("a"))?, "4\n");
+    Ok(())
+}
+
+#[test]
 fn a_repository_runs_no_program_before_it_is_trusted() -> TestResult {
     let directory = Directory::new("filter")?;
     let name = directory.0.file_name().ok_or("no name")?.to_owned();

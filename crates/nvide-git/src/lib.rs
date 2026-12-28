@@ -5,4 +5,4 @@ mod read;
 mod write;
 
 pub use read::{diff, status};
-pub use write::{commit, stage};
+pub use write::{commit, pull, push, stage};
