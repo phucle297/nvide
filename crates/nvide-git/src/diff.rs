@@ -8,7 +8,8 @@ const CONTEXT: u32 = 3;
 
 pub fn hunks(old: &str, new: &str) -> Vec<Hunk> {
     let input = InternedInput::new(lines(old), lines(new));
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    // The default of Git, so both show the same.
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
     diff.postprocess_lines(&input);
     let length = u32::try_from(input.before.len()).unwrap_or(u32::MAX);
     let line = |kind, tokens: &[_], at: u32| {
