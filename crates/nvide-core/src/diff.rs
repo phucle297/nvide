@@ -76,6 +76,43 @@ impl Diff {
         start + lines[..before].iter().filter(is_new).count()
     }
 
+    /// The hunk or the line at the selection as a change of the index, and whether that is
+    /// everything the diff has. `None` when there is no change.
+    pub fn chosen(&self) -> Option<(Hunk, bool)> {
+        let hunks = self.hunks.as_ref()?;
+        let (at, line) = match *self.rows.get(self.selected)? {
+            Row::Hunk(at) => (at, None),
+            Row::Line(at, line) if hunks[at].lines[line].kind == LineKind::Context => (at, None),
+            Row::Line(at, line) => (at, Some(line)),
+        };
+        let is_chosen = |index| line.is_none_or(|line| line == index);
+        let hunk = &hunks[at];
+        // A change that is left out is still, or already, in the index.
+        let kept = if self.staged {
+            LineKind::Added
+        } else {
+            LineKind::Removed
+        };
+        let mut all = hunks.len() == 1;
+        let mut lines = Vec::new();
+        for (index, line) in hunk.lines.iter().enumerate() {
+            if line.kind == LineKind::Context || is_chosen(index) {
+                lines.push(line.clone());
+                continue;
+            }
+            all = false;
+            if line.kind == kept {
+                lines.push(DiffLine {
+                    kind: LineKind::Context,
+                    ..line.clone()
+                });
+            }
+        }
+        let hunk = Hunk { lines, ..*hunk };
+        let changes = hunk.lines.iter().any(|line| line.kind != LineKind::Context);
+        changes.then_some((hunk, all))
+    }
+
     pub fn title(&self) -> String {
         let side = if self.staged { "staged" } else { "not staged" };
         let count = match &self.hunks {
@@ -172,9 +209,33 @@ mod tests {
             lines.push(diff.line());
         }
         assert_eq!(lines, [5, 5, 6, 6, 7]);
+        // The other change stays as the index has it: the old lines before staging, and the new
+        // ones after it.
+        let mut chosen = |staged, row| {
+            (diff.staged, diff.selected) = (staged, row);
+            let (hunk, all) = diff.chosen()?;
+            let sign = |line: &DiffLine| match line.kind {
+                LineKind::Context => ' ',
+                LineKind::Removed => '-',
+                LineKind::Added => '+',
+            };
+            Some((hunk.lines.iter().map(sign).collect::<String>(), all))
+        };
+        for (staged, row, lines, all) in [
+            (false, 0, " -+ ", true),
+            (false, 1, " -+ ", true),
+            (false, 2, " - ", false),
+            (false, 3, "  + ", false),
+            (true, 2, " -  ", false),
+            (true, 3, " + ", false),
+        ] {
+            assert_eq!(chosen(staged, row), Some((lines.to_owned(), all)));
+        }
+        diff.staged = false;
         // A shorter answer keeps the selection inside.
         diff.set(Vec::new());
         assert_eq!((diff.selected, diff.line()), (0, 0));
+        assert_eq!(diff.chosen(), None);
         assert_eq!(diff.title(), "a, not staged (no changes)");
     }
 }

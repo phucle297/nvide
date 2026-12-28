@@ -334,6 +334,11 @@ impl Workspace {
             Key::Ctrl('t') if self.focus == Focus::Terminal => self.focus = Focus::Text,
             Key::Ctrl('t') if normal => self.enter_terminal(),
             _ if self.focus == Focus::Explorer => self.explorer_key(key),
+            // Letters are keys of the list, so a command must not begin there unnoticed.
+            Key::Char(':') if self.focus == Focus::Places => {
+                self.focus = Focus::Text;
+                self.press_unmapped(key);
+            }
             _ if self.focus == Focus::Places => self.places_key(key),
             _ => {
                 let mut completions = self.completions.take();
@@ -1654,6 +1659,7 @@ impl Workspace {
                 self.message = format!("{} is not a file", path.display());
             }
             git::Choice::Ask(action) => self.ask_git(action),
+            git::Choice::Refuse(reason) => self.message = reason.to_owned(),
             git::Choice::Reread => self.reread_git(),
             git::Choice::Leave => self.focus = Focus::Text,
             git::Choice::Close => {

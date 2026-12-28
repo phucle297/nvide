@@ -33,6 +33,7 @@ The Architecture asks for a streaming, ripgrep-class project search in `nvide-se
 | `Enter` | open the match; the list stays |
 | `Esc` | return to the text; the list stays |
 | `q` | close the list |
+| `:` | return to the text and begin a command; the list stays |
 | `Ctrl-W` then `j` | go to the list from the lowest window |
 
 The list and the terminal share the lower part of the screen. Showing one hides the other, and a hidden terminal keeps running.

@@ -30,6 +30,8 @@ pub enum Choice {
         line: Option<usize>,
     },
     Ask(GitAction),
+    /// Nothing was done, for this reason.
+    Refuse(&'static str),
     Reread,
     Leave,
     Close,
@@ -153,7 +155,7 @@ impl Git {
                     message = Some(reason);
                 }
                 GitReply::Done(said) => {
-                    message = Some(said);
+                    message = Some(said).filter(|said| !said.is_empty());
                     self.reread(self.trusted);
                 }
             }
@@ -171,8 +173,11 @@ impl Git {
     }
 
     pub fn handle(&mut self, key: Key) -> Choice {
-        if key == Key::Char('r') {
-            return Choice::Reread;
+        match key {
+            Key::Char('r') => return Choice::Reread,
+            Key::Char('s') => return self.stage(false).unwrap_or_else(Choice::Refuse),
+            Key::Char('u') => return self.stage(true).unwrap_or_else(Choice::Refuse),
+            _ => {}
         }
         if let Some(diff) = &mut self.diff {
             if diff.handle(key) {
@@ -218,6 +223,50 @@ impl Git {
             Key::Char('q') => Choice::Close,
             _ => Choice::None,
         }
+    }
+
+    /// Takes the file, or what is chosen in its diff, into the index or out of it.
+    fn stage(&mut self, unstage: bool) -> Result<Choice, &'static str> {
+        let path = match &self.diff {
+            Some(diff) => Some(&diff.path),
+            None => self.files.get(self.selected).map(|file| &file.path),
+        };
+        let file = self.files.iter().find(|file| Some(&file.path) == path);
+        let file = file.ok_or("there is no change here")?;
+        let mut hunk = None;
+        if let Some(diff) = &self.diff {
+            if diff.staged != unstage {
+                return Err("Tab shows the changes that this key is for");
+            }
+            // The lines on the screen may not be the ones in the index any more.
+            if !self.waiting.is_empty() {
+                return Err("still reading; try again");
+            }
+            let (chosen, all) = diff.chosen().ok_or("there is no change here")?;
+            // A patch cannot tell an empty file from none, so a file comes or goes as a whole.
+            let (comes, goes) = if unstage {
+                (
+                    file.staged == FileState::Deleted,
+                    file.staged == FileState::Added,
+                )
+            } else {
+                let new = matches!(file.unstaged, FileState::Untracked | FileState::Added);
+                (new, file.unstaged == FileState::Deleted)
+            };
+            if comes && !all {
+                return Err("the index does not have this file; take all of it first");
+            }
+            hunk = (!(all && (comes || goes))).then_some(chosen);
+        } else if unstage && file.staged == FileState::Unchanged {
+            return Err("nothing of this file is staged");
+        } else if !unstage && file.unstaged == FileState::Unchanged {
+            return Err("all of this file is staged");
+        }
+        Ok(Choice::Ask(GitAction::Stage {
+            path: file.path.clone(),
+            unstage,
+            hunk,
+        }))
     }
 
     fn open_diff(&mut self, path: String, staged: bool) -> Choice {
