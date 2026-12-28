@@ -20,8 +20,16 @@ pub fn stage(
 ) -> Result<GitReply, Box<dyn Error>> {
     inside(path)?;
     match (hunk, unstage) {
-        (None, false) => git(directory, &["add", "--all", "--", path], ""),
-        (None, true) => git(directory, &["reset", "--quiet", "--", path], ""),
+        (None, false) => git(
+            directory,
+            &["--literal-pathspecs", "add", "--all", "--", path],
+            "",
+        ),
+        (None, true) => git(
+            directory,
+            &["--literal-pathspecs", "reset", "--quiet", "--", path],
+            "",
+        ),
         (Some(hunk), _) => {
             // The names and the text come from Git, so no setting may change them.
             let mut arguments = vec!["apply", "--cached", "--whitespace=nowarn", "-p1"];
@@ -101,7 +109,6 @@ fn git(directory: &Path, arguments: &[&str], input: &str) -> Result<GitReply, Bo
         .args(arguments)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

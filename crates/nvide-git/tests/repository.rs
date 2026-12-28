@@ -258,11 +258,16 @@ fn a_commit_runs_the_hooks_and_says_why_it_failed() -> TestResult {
         failure.to_string().contains("nothing to commit"),
         "{failure}"
     );
-    directory.write("a", "")?;
-    directory.git(&["add", "a"])?;
+    directory.write("a.x", "")?;
+    // A name is no pattern here, but it is one in a hook.
+    assert!(nvide_git::stage(root, "*.x", false, None).is_err());
+    nvide_git::stage(root, "a.x", false, None)?;
     let hook = root.join(".git").join("hooks").join("pre-commit");
     fs::create_dir_all(root.join(".git").join("hooks"))?;
-    fs::write(&hook, "#!/bin/sh\necho one\necho two >&2\nexit 1\n")?;
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngit diff --cached --name-only -- '*.x'\necho two >&2\nexit 1\n",
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -273,7 +278,7 @@ fn a_commit_runs_the_hooks_and_says_why_it_failed() -> TestResult {
         .ok_or("the hook did not run")?;
     let failure = failure.to_string();
     assert!(
-        failure.contains("one") && failure.contains("two"),
+        failure.contains("a.x") && failure.contains("two"),
         "{failure}"
     );
     fs::remove_file(hook)?;
