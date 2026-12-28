@@ -60,6 +60,8 @@ pub enum Effect {
     ReloadConfig,
     /// Show or hide the terminal.
     Terminal,
+    /// Search the project, or show the last search again.
+    SearchProject(Option<String>),
     Split {
         vertical: bool,
         path: Option<PathBuf>,
@@ -228,6 +230,15 @@ impl Editor {
             top,
             ..Self::default()
         }
+    }
+
+    /// Moves to a place found elsewhere. The text may have changed since, so it is only close.
+    pub fn go_to(&mut self, line: usize, column: usize) {
+        // From any mode to normal mode with one cursor.
+        self.handle(Key::Escape, &mut Register::default());
+        let line = line.min(self.document.buffer().line_count() - 1);
+        let (start, end) = (self.line_start(line), self.line_end(line));
+        self.cursors = vec![Cursor::at((start + column).min(end))];
     }
 
     /// The primary cursor's offset and the first visible line.
@@ -1478,6 +1489,9 @@ impl Editor {
             ("wa", "") => return Effect::SaveAll,
             ("reload", "") => return Effect::ReloadConfig,
             ("term", "") => return Effect::Terminal,
+            ("grep", text) => {
+                return Effect::SearchProject((!text.is_empty()).then(|| text.to_owned()));
+            }
             ("sp" | "vs", path) => {
                 return Effect::Split {
                     vertical: name == "vs",

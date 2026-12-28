@@ -55,14 +55,15 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 | python3 -c '
           import json, sys
           metadata = json.load(sys.stdin)
-          expected = {"nvide", "nvide-core", "nvide-buffer", "nvide-platform", "nvide-ipc", "nvide-rpc-schema", "nvide-render", "nvide-syntax", "nvide-term", "nvide-ui"}
+          expected = {"nvide", "nvide-core", "nvide-buffer", "nvide-platform", "nvide-ipc", "nvide-rpc-schema", "nvide-render", "nvide-search", "nvide-syntax", "nvide-term", "nvide-ui"}
           allowed = {
               "nvide": {"nvide-ui", "nvide-rpc-schema"},
-              "nvide-core": {"nvide-buffer", "nvide-ipc", "nvide-syntax"},
+              "nvide-core": {"nvide-buffer", "nvide-ipc", "nvide-search", "nvide-syntax"},
               "nvide-buffer": set(),
               "nvide-platform": set(),
               "nvide-ipc": {"nvide-platform", "nvide-rpc-schema"},
               "nvide-rpc-schema": set(),
+              "nvide-search": set(),
               "nvide-syntax": set(),
               "nvide-term": {"nvide-ipc"},
               "nvide-render": {"nvide-platform"},

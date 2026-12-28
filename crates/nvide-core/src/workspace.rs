@@ -6,6 +6,7 @@ use crate::{
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
+    places::{self, Places},
     session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
 };
@@ -52,6 +53,16 @@ const EXPLORER_COLUMNS: usize = 30;
 const MIN_ROWS: usize = 3;
 const MIN_COLUMNS: usize = 10;
 
+/// Which part of the screen gets the keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Focus {
+    /// The window named by `focused`.
+    Text,
+    Explorer,
+    Terminal,
+    Places,
+}
+
 #[derive(Default)]
 struct Tab {
     document: DocumentId,
@@ -79,11 +90,14 @@ pub struct Workspace {
     layout: Layout,
     focused: WindowId,
     explorer: Option<Explorer>,
-    in_explorer: bool,
+    focus: Focus,
+    places: Option<Places>,
+    places_shown: bool,
+    /// What was opened first: the root of searches and of a new explorer.
+    project: PathBuf,
     terminal: Option<Terminal>,
     /// A hidden terminal keeps running.
     terminal_shown: bool,
-    in_terminal: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
     choosing_window: bool,
     register: Register,
@@ -122,10 +136,12 @@ impl Default for Workspace {
             layout: Layout::Window(0),
             focused: 0,
             explorer: None,
-            in_explorer: false,
+            focus: Focus::Text,
+            places: None,
+            places_shown: false,
+            project: PathBuf::from("."),
             terminal: None,
             terminal_shown: false,
-            in_terminal: false,
             choosing_window: false,
             register: Register::default(),
             config: Config::default(),
@@ -169,7 +185,7 @@ impl Workspace {
         self.begin(request.size);
         self.start_session(None);
         let leaves = request.code == KeyCode::Text && request.ctrl && request.text == "t";
-        if self.in_terminal && !leaves {
+        if self.focus == Focus::Terminal && !leaves {
             self.message.clear();
             let size = self.terminal_size();
             if let Some(terminal) = &mut self.terminal {
@@ -201,6 +217,9 @@ impl Workspace {
         self.begin(request.size);
         let path = Path::new(&request.path);
         self.start_session(Some(path));
+        if path.is_dir() {
+            self.project = path.to_owned();
+        }
         if !path.is_dir() {
             self.open_path(path);
         } else if self.explorer.is_none() && self.is_untouched(self.tab().document) {
@@ -216,7 +235,7 @@ impl Workspace {
     fn press(&mut self, key: Key) {
         let editor = &self.tab().editor;
         let mode = editor.mode();
-        let elsewhere = self.choosing_window || self.in_explorer || self.in_terminal;
+        let elsewhere = self.choosing_window || self.focus != Focus::Text;
         if elsewhere || editor.is_mid_command() {
             return self.press_unmapped(key);
         }
@@ -250,13 +269,14 @@ impl Workspace {
             return;
         }
         let mode = self.tab().editor.mode();
-        let normal = self.in_explorer || mode == Mode::Normal;
+        let normal = self.focus != Focus::Text || mode == Mode::Normal;
         match key {
             Key::Ctrl('w') if normal => self.choosing_window = true,
             Key::Ctrl('e') if normal => self.toggle_explorer(),
-            Key::Ctrl('t') if self.in_terminal => self.in_terminal = false,
+            Key::Ctrl('t') if self.focus == Focus::Terminal => self.focus = Focus::Text,
             Key::Ctrl('t') if normal => self.enter_terminal(),
-            _ if self.in_explorer => self.explorer_key(key),
+            _ if self.focus == Focus::Explorer => self.explorer_key(key),
+            _ if self.focus == Focus::Places => self.places_key(key),
             _ => {
                 let effect = self.edit(|editor, register| editor.handle(key, register));
                 self.finish(mode, effect);
@@ -313,11 +333,11 @@ impl Workspace {
                     self.use_config(self.config.reload());
                 }
             }
-            Effect::Terminal if self.terminal_shown => {
+            Effect::Terminal if self.terminal_shown && !self.places_shown => {
                 self.terminal_shown = false;
-                self.in_terminal = false;
             }
             Effect::Terminal => self.enter_terminal(),
+            Effect::SearchProject(text) => self.search_project(text.as_deref()),
             Effect::Split { vertical, path } => self.split(vertical, path.as_deref()),
             Effect::Tab(step) => {
                 let window = self.window_mut();
@@ -337,7 +357,7 @@ impl Workspace {
                 let placed = self.place();
                 let at = placed.iter().position(|(id, _)| *id == self.focused);
                 self.focused = placed[at.map_or(0, |at| (at + 1) % placed.len())].0;
-                self.in_explorer = false;
+                self.focus = Focus::Text;
                 return;
             }
             Key::Escape => return,
@@ -346,12 +366,20 @@ impl Workspace {
                 return;
             }
         };
-        if self.in_explorer {
-            self.in_explorer = direction != Direction::Right;
+        if self.focus == Focus::Explorer {
+            if direction == Direction::Right {
+                self.focus = Focus::Text;
+            }
+        } else if self.focus == Focus::Places {
+            if direction == Direction::Up {
+                self.focus = Focus::Text;
+            }
         } else if let Some(window) = neighbour(&self.place(), self.focused, direction) {
             self.focused = window;
         } else if direction == Direction::Left && self.explorer.is_some() {
-            self.in_explorer = true;
+            self.focus = Focus::Explorer;
+        } else if direction == Direction::Down && self.places_shown {
+            self.focus = Focus::Places;
         } else if direction == Direction::Down && self.terminal_shown {
             self.enter_terminal();
         }
@@ -520,7 +548,7 @@ impl Workspace {
         let Some((document, is_new)) = self.load(path) else {
             return false;
         };
-        self.in_explorer = false;
+        self.focus = Focus::Text;
         let window = self.window_mut();
         if let Some(at) = window.tabs.iter().position(|t| t.document == document) {
             window.active = at;
@@ -732,7 +760,7 @@ impl Workspace {
     /// Saves the changed documents that `wanted` accepts. Returns the number and the failures.
     fn save_documents(&mut self, wanted: impl Fn(&Document) -> bool) -> (usize, Vec<String>) {
         let (mut saved, mut failures) = (0, Vec::new());
-        let (focused, in_explorer) = (self.focused, self.in_explorer);
+        let (focused, focus) = (self.focused, self.focus);
         let dirty: Vec<DocumentId> = self
             .documents
             .iter()
@@ -764,7 +792,7 @@ impl Workspace {
         if self.windows.contains_key(&focused) {
             self.focused = focused;
         }
-        self.in_explorer = in_explorer;
+        self.focus = focus;
         (saved, failures)
     }
 
@@ -873,7 +901,9 @@ impl Workspace {
         }
         if let Some(root) = session.explorer {
             self.show_explorer(&root);
-            self.in_explorer &= session.in_explorer;
+            if !session.in_explorer {
+                self.focus = Focus::Text;
+            }
         }
         if !restored.is_empty() {
             self.report(&format!("unsaved text restored: {}", restored.join(", ")));
@@ -914,7 +944,7 @@ impl Workspace {
             layout: self.layout.clone(),
             focused: self.focused,
             explorer: self.explorer.as_ref().map(|e| e.root().to_owned()),
-            in_explorer: self.in_explorer,
+            in_explorer: self.focus == Focus::Explorer,
         }
     }
 
@@ -1064,20 +1094,20 @@ impl Workspace {
         match Explorer::new(root) {
             Ok(explorer) => {
                 self.explorer = Some(explorer);
-                self.in_explorer = true;
+                self.focus = Focus::Explorer;
             }
             Err(error) => self.message = format!("{}: {error}", root.display()),
         }
     }
 
     fn toggle_explorer(&mut self) {
-        if self.in_explorer {
+        if self.focus == Focus::Explorer {
             self.explorer = None;
-            self.in_explorer = false;
+            self.focus = Focus::Text;
         } else if self.explorer.is_some() {
-            self.in_explorer = true;
+            self.focus = Focus::Explorer;
         } else {
-            self.show_explorer(&PathBuf::from("."));
+            self.show_explorer(&self.project.clone());
         }
     }
 
@@ -1091,7 +1121,7 @@ impl Workspace {
             Choice::Open(path) => {
                 self.open_path(&path);
             }
-            Choice::Leave => self.in_explorer = false,
+            Choice::Leave => self.focus = Focus::Text,
             Choice::Report(problem) => self.message = problem,
         }
     }
@@ -1099,8 +1129,88 @@ impl Workspace {
     fn enter_terminal(&mut self) {
         self.terminal.get_or_insert_with(Terminal::start);
         self.terminal_shown = true;
-        self.in_terminal = true;
-        self.in_explorer = false;
+        self.places_shown = false;
+        self.focus = Focus::Terminal;
+    }
+
+    // Project search
+
+    fn search_project(&mut self, text: Option<&str>) {
+        let Some(text) = text else {
+            if self.places.is_none() {
+                self.message = "use :grep text".to_owned();
+            } else if self.places_shown {
+                self.places_shown = false;
+            } else {
+                self.show_places();
+            }
+            return;
+        };
+        let root = std::path::absolute(&self.project).unwrap_or_else(|_| self.project.clone());
+        let unsaved = self.documents.values().filter(|d| d.is_dirty());
+        let open = unsaved
+            .filter_map(|d| Some((d.path()?.to_owned(), d.buffer().text())))
+            .collect();
+        match Places::search(&root, text, open) {
+            Ok(places) => {
+                self.places = Some(places);
+                self.show_places();
+            }
+            Err(error) => self.message = format!("no search: {error}"),
+        }
+    }
+
+    fn show_places(&mut self) {
+        self.places_shown = true;
+        self.focus = Focus::Places;
+    }
+
+    fn places_key(&mut self, key: Key) {
+        let choice = match self.places.as_mut() {
+            Some(places) => places.handle(key),
+            None => places::Choice::Leave,
+        };
+        match choice {
+            places::Choice::None => {}
+            places::Choice::Open { path, line, column } => {
+                if self.open_path(&path) {
+                    self.edit(|editor, _| editor.go_to(line, column));
+                }
+            }
+            places::Choice::Leave => self.focus = Focus::Text,
+            places::Choice::Close => {
+                self.places_shown = false;
+                self.focus = Focus::Text;
+            }
+        }
+    }
+
+    /// Draws the list and returns how soon it is worth asking again.
+    fn view_places(&mut self) -> Option<(Pane, u16)> {
+        let (rows, area) = (self.bottom_rows(), self.work_area());
+        let focused = self.focus == Focus::Places;
+        let places = self.places.as_mut()?;
+        // A hidden search goes on, because its queue would fill up otherwise.
+        let report = places.poll();
+        let refresh_ms = if places.is_searching() { REFRESH_MS } else { 0 };
+        let shown = (self.places_shown && rows > 0).then(|| {
+            let visible = places.view(rows - 1, area.columns, focused);
+            let rect = Rect {
+                row: area.rows - rows,
+                rows,
+                ..area
+            };
+            let shown = Pane {
+                lines: visible.lines,
+                selections: visible.selections,
+                ..pane(rect, &[places.title()], 0)
+            };
+            (shown, refresh_ms)
+        });
+        if let Some(report) = report {
+            self.report(&report);
+        }
+        shown
     }
 
     // Presentation
@@ -1138,10 +1248,11 @@ impl Workspace {
         }
     }
 
-    /// The terminal's rows with its header: a third of the screen, or none when that is too small.
-    fn terminal_rows(&self) -> usize {
+    /// The rows of the terminal or the list with a header: a third of the screen, or none when that
+    /// is too small.
+    fn bottom_rows(&self) -> usize {
         let rows = (self.area.rows / 3).max(4).min(self.area.rows / 2);
-        if self.terminal_shown && rows > 1 {
+        if (self.terminal_shown || self.places_shown) && rows > 1 {
             rows
         } else {
             0
@@ -1150,7 +1261,7 @@ impl Workspace {
 
     fn terminal_size(&self) -> ViewSize {
         ViewSize {
-            rows: cells(self.terminal_rows().saturating_sub(1).max(1)),
+            rows: cells(self.bottom_rows().saturating_sub(1).max(1)),
             columns: cells(self.work_area().columns.max(1)),
         }
     }
@@ -1158,15 +1269,16 @@ impl Workspace {
     fn place(&self) -> Vec<(WindowId, Rect)> {
         let area = self.work_area();
         self.layout.place(Rect {
-            rows: area.rows - self.terminal_rows(),
+            rows: area.rows - self.bottom_rows(),
             ..area
         })
     }
 
     /// Draws the terminal and returns how soon it is worth asking again.
     fn view_terminal(&mut self, trace_id: u64) -> Option<(Pane, u16)> {
-        let (rows, size, area) = (self.terminal_rows(), self.terminal_size(), self.work_area());
-        let terminal = self.terminal.as_mut().filter(|_| rows > 0)?;
+        let (rows, size, area) = (self.bottom_rows(), self.terminal_size(), self.work_area());
+        let shown = rows > 0 && !self.places_shown;
+        let terminal = self.terminal.as_mut().filter(|_| shown)?;
         let rect = Rect {
             row: area.rows - rows,
             rows,
@@ -1184,7 +1296,7 @@ impl Workspace {
                 let shown = Pane {
                     lines: screen.lines,
                     colors: screen.colors,
-                    cursors: if self.in_terminal {
+                    cursors: if self.focus == Focus::Terminal {
                         screen.cursors
                     } else {
                         Vec::new()
@@ -1196,7 +1308,9 @@ impl Workspace {
             Screen::Ended(reason) => {
                 self.terminal = None;
                 self.terminal_shown = false;
-                self.in_terminal = false;
+                if self.focus == Focus::Terminal {
+                    self.focus = Focus::Text;
+                }
                 self.report(&reason);
                 None
             }
@@ -1253,14 +1367,15 @@ impl Workspace {
         let mut panes = Vec::new();
         // First, because a terminal that ended gives its rows back.
         let terminal = self.view_terminal(trace_id);
-        let mut refresh_ms = terminal.as_ref().map_or(0, |(_, refresh_ms)| *refresh_ms);
+        let bottom = self.view_places().or(terminal);
+        let mut refresh_ms = bottom.as_ref().map_or(0, |(_, refresh_ms)| *refresh_ms);
         let explorer_columns = self.explorer_columns();
         if let Some(explorer) = self.explorer.as_mut().filter(|_| explorer_columns > 0) {
             let rect = Rect {
                 columns: explorer_columns,
                 ..self.area
             };
-            let visible = explorer.view(rect.rows - 1, rect.columns, self.in_explorer);
+            let visible = explorer.view(rect.rows - 1, rect.columns, self.focus == Focus::Explorer);
             panes.push(Pane {
                 cursors: visible.cursors,
                 selections: visible.selections,
@@ -1273,7 +1388,7 @@ impl Workspace {
             if rect.columns == 0 || rect.rows == 0 {
                 continue;
             }
-            let focused = id == self.focused && !self.in_explorer && !self.in_terminal;
+            let focused = id == self.focused && self.focus == Focus::Text;
             if self.highlight(id) {
                 refresh_ms = REFRESH_MS;
             }
@@ -1301,7 +1416,7 @@ impl Workspace {
             }
             panes.push(shown);
         }
-        panes.extend(terminal.map(|(pane, _)| pane));
+        panes.extend(bottom.map(|(pane, _)| pane));
         if let Some(wait) = wait {
             // Rounded up, so the next request does not come just too early.
             let wait = u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1));
@@ -1323,7 +1438,7 @@ impl Workspace {
             trace_id,
             version: document.map_or(0, |document| document.buffer().version()),
             panes,
-            mode: if self.in_terminal {
+            mode: if self.focus == Focus::Terminal {
                 Mode::Terminal
             } else {
                 tab.editor.mode()
@@ -1541,7 +1656,7 @@ mod tests {
 
     #[test]
     fn any_keys_leave_a_view_that_fits_and_text_that_undoes() -> TestResult {
-        const TYPED: [&str; 58] = [
+        const TYPED: [&str; 59] = [
             "h",
             "j",
             "k",
@@ -1600,6 +1715,7 @@ mod tests {
             ":%s/b/a a/",
             ":nope",
             " ",
+            ":grep a",
         ];
         const CODES: [KeyCode; 13] = [
             KeyCode::Enter,
@@ -2022,6 +2138,67 @@ mod tests {
     /// Ends as if the process was killed right after the session was stored.
     fn crash(mut workspace: Workspace) {
         workspace.store_session();
+    }
+
+    fn poll(workspace: &mut Workspace) -> EditorView {
+        workspace.view(&ViewRequest {
+            trace_id: 2,
+            size: SIZE,
+            close: false,
+        })
+    }
+
+    #[test]
+    fn a_project_search_lists_places_and_opens_them() -> TestResult {
+        let (state, project) = project("workspace-search")?;
+        let mut workspace = Workspace::default();
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        let found = |workspace: &mut Workspace| {
+            for _ in 0..2_000 {
+                let view = poll(workspace);
+                if !view.message.is_empty() {
+                    return view;
+                }
+                assert!(view.refresh_ms > 0, "{view:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            poll(workspace)
+        };
+        command(&mut workspace, ":grep EE");
+        assert_eq!(found(&mut workspace).message, "not found: EE");
+        press(&mut workspace, KeyCode::Escape, "");
+        command(&mut workspace, ":grep ee");
+        let view = found(&mut workspace);
+        assert_eq!(view.message, "2 matches");
+        let list = &view.panes[2];
+        assert_eq!(list.header, " search: ee (2) ");
+        assert_eq!(list.lines, ["a.txt:3: three", "b.txt:1: bee"]);
+        assert_eq!(list.selections.len(), 1);
+        assert!(view.panes[1].cursors.is_empty());
+
+        // Opening goes to the match and leaves the list on the screen.
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert_eq!(
+            (view.title.as_str(), view.line, view.column),
+            ("a.txt", 3, 4)
+        );
+        assert!(view.panes[2].selections.is_empty() && view.panes[1].cursors.len() == 1);
+
+        // Unsaved text is searched, not the file under it.
+        press(&mut workspace, KeyCode::Text, "ccqueer");
+        press(&mut workspace, KeyCode::Escape, "");
+        command(&mut workspace, ":grep ee");
+        assert_eq!(found(&mut workspace).panes[2].lines[0], "a.txt:3: queer");
+        press(&mut workspace, KeyCode::Down, "");
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert_eq!((view.title.as_str(), view.column), ("b.txt", 2));
+
+        assert_eq!(choose(&mut workspace, "j").panes[2].selections.len(), 1);
+        assert_eq!(press(&mut workspace, KeyCode::Text, "q").panes.len(), 2);
+        assert_eq!(command(&mut workspace, ":grep").panes.len(), 3);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
     }
 
     #[test]

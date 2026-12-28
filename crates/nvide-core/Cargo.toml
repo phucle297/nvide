@@ -9,6 +9,7 @@ publish.workspace = true
 mlua.workspace = true
 nvide-buffer = { path = "../nvide-buffer" }
 nvide-ipc = { path = "../nvide-ipc" }
+nvide-search = { path = "../nvide-search" }
 nvide-syntax = { path = "../nvide-syntax" }
 
 [lints]
