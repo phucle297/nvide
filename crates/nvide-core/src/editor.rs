@@ -64,6 +64,8 @@ pub enum Effect {
     Terminal,
     /// Search the project, or show the last search again.
     SearchProject(Option<String>),
+    /// Show or hide the changed files.
+    Git,
     /// Show or hide what the language servers complain about.
     Problems,
     /// Let programs run in the project, or stop that.
@@ -1614,6 +1616,7 @@ impl Editor {
             }
             ("rename", _) => self.message = "use :rename name".to_owned(),
             ("format", "") => return Effect::Ask(Question::Format, String::new()),
+            ("git", "") => return Effect::Git,
             ("problems", "") => return Effect::Problems,
             ("trust", "") => return Effect::Trust(true),
             ("trust", "off") => return Effect::Trust(false),

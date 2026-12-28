@@ -5,6 +5,7 @@ pub mod config;
 pub mod document;
 pub mod editor;
 pub mod explorer;
+pub mod git;
 mod host;
 pub mod hover;
 pub mod language;

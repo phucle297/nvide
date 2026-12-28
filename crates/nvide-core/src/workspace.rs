@@ -6,6 +6,7 @@ use crate::{
     document::{Document, DocumentError, Fingerprint},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
+    git::{self, Git},
     hover::Hover,
     language::{self, News, Servers},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
@@ -16,8 +17,8 @@ use crate::{
 };
 use nvide_buffer::{Buffer, Edit};
 use nvide_ipc::schema::{
-    ColoredSpan, EditorView, FileEdit, KeyCode, KeyRequest, Mode, OpenRequest, Pane, Place,
-    Question, Severity, Span, Style, ViewRequest, ViewSize,
+    ColoredSpan, EditorView, FileEdit, GitAction, KeyCode, KeyRequest, Mode, OpenRequest, Pane,
+    Place, Question, Severity, Span, Style, ViewRequest, ViewSize,
 };
 use nvide_search::Match;
 use nvide_syntax::{Highlighter, Language, Styler};
@@ -103,7 +104,11 @@ pub struct Workspace {
     explorer: Option<Explorer>,
     focus: Focus,
     places: Option<Places>,
+    /// Whether the list below the text is shown.
     places_shown: bool,
+    git: Option<Git>,
+    /// The list shows the changed files and not `places`.
+    git_listed: bool,
     /// What was opened first: the root of searches and of a new explorer.
     project: PathBuf,
     terminal: Option<Terminal>,
@@ -164,6 +169,8 @@ impl Default for Workspace {
             focus: Focus::Text,
             places: None,
             places_shown: false,
+            git: None,
+            git_listed: false,
             project: PathBuf::from("."),
             terminal: None,
             terminal_shown: false,
@@ -269,6 +276,7 @@ impl Workspace {
             self.project = path.to_owned();
             self.trusted = None;
             self.language = None;
+            self.git = None;
         }
         if !path.is_dir() {
             self.open_path(path);
@@ -427,6 +435,7 @@ impl Workspace {
                 self.terminal_shown = false;
             }
             Effect::Terminal => self.enter_terminal(),
+            Effect::Git => self.toggle_git(),
             Effect::Problems => self.toggle_problems(),
             Effect::Trust(trust) => self.trust(trust),
             Effect::Ask(question, text) => self.question = Some((question, text)),
@@ -838,6 +847,9 @@ impl Workspace {
         self.edit(|editor, _| editor.save(path, force, until))
             .map_err(|error| error.to_string())?;
         self.raise_for(Event::BufWritePost, id, target);
+        if self.places_shown && self.git_listed {
+            self.ask_git(GitAction::Status);
+        }
         Ok(())
     }
 
@@ -1233,6 +1245,14 @@ impl Workspace {
 
     // Trust
 
+    fn is_trusted(&mut self) -> bool {
+        let known = self.trusted.unwrap_or_else(|| {
+            let state = self.state.as_ref();
+            state.is_some_and(|state| trust::is_trusted(state, &self.project))
+        });
+        *self.trusted.insert(known)
+    }
+
     fn trust(&mut self, trust: bool) {
         let result = match &self.state {
             Some(state) => trust::set(state, &self.project, trust),
@@ -1263,16 +1283,13 @@ impl Workspace {
                 return;
             };
             let mut paths = self.documents.values().filter_map(Document::path);
-            let Some(state) = self.state.as_ref() else {
+            if self.state.is_none() {
                 return;
-            };
+            }
             if !paths.any(|path| language::serves(path, &root)) {
                 return;
             }
-            let trusted = self.trusted;
-            let trusted = trusted.unwrap_or_else(|| trust::is_trusted(state, &root));
-            self.trusted = Some(trusted);
-            if !trusted {
+            if !self.is_trusted() {
                 if !std::mem::replace(&mut self.trust_explained, true) {
                     self.report("language servers are off; :trust lets them run in this project");
                 }
@@ -1450,7 +1467,8 @@ impl Workspace {
 
     fn toggle_problems(&mut self) {
         let is_list = |places: &Places| places.is_list(PROBLEMS);
-        if self.places_shown && self.places.as_ref().is_some_and(is_list) {
+        let shown = self.places_shown && !self.git_listed;
+        if shown && self.places.as_ref().is_some_and(is_list) {
             self.places_shown = false;
             return;
         }
@@ -1564,7 +1582,7 @@ impl Workspace {
         let Some(text) = text else {
             if self.places.is_none() {
                 self.message = "use :grep text".to_owned();
-            } else if self.places_shown {
+            } else if self.places_shown && !self.git_listed {
                 self.places_shown = false;
             } else {
                 self.show_places();
@@ -1585,12 +1603,65 @@ impl Workspace {
         }
     }
 
+    fn toggle_git(&mut self) {
+        if self.places_shown && self.git_listed {
+            self.places_shown = false;
+            return;
+        }
+        if self.git.is_none() {
+            let root = std::path::absolute(&self.project);
+            match root.and_then(|root| Git::start(&root)) {
+                Ok(git) => self.git = Some(git),
+                Err(error) => {
+                    self.message = format!("no Git: {error}");
+                    return;
+                }
+            }
+        }
+        self.ask_git(GitAction::Status);
+        self.show_places();
+        self.git_listed = true;
+    }
+
+    fn ask_git(&mut self, action: GitAction) {
+        let trusted = self.is_trusted();
+        if let Some(git) = &mut self.git {
+            git.ask(trusted, action);
+        }
+    }
+
+    fn git_key(&mut self, key: Key) {
+        let choice = match self.git.as_mut() {
+            Some(git) => git.handle(key),
+            None => git::Choice::Leave,
+        };
+        match choice {
+            git::Choice::None => {}
+            git::Choice::Open(path) if path.is_file() => {
+                self.open_path(&path);
+            }
+            git::Choice::Open(path) => {
+                self.message = format!("{} is not a file", path.display());
+            }
+            git::Choice::Reread => self.ask_git(GitAction::Status),
+            git::Choice::Leave => self.focus = Focus::Text,
+            git::Choice::Close => {
+                self.places_shown = false;
+                self.focus = Focus::Text;
+            }
+        }
+    }
+
     fn show_places(&mut self) {
         self.places_shown = true;
+        self.git_listed = false;
         self.focus = Focus::Places;
     }
 
     fn places_key(&mut self, key: Key) {
+        if self.git_listed {
+            return self.git_key(key);
+        }
         let choice = match self.places.as_mut() {
             Some(places) => places.handle(key),
             None => places::Choice::Leave,
@@ -1613,18 +1684,32 @@ impl Workspace {
         let (rows, area) = (self.bottom_rows(), self.work_area());
         let focused = self.focus == Focus::Places;
         let explaining = self.is_explaining();
-        let places = self.places.as_mut()?;
+        let rect = Rect {
+            row: area.rows.saturating_sub(rows),
+            rows,
+            ..area
+        };
+        let mut changes = None;
+        if let Some(git) = &mut self.git {
+            if self.places_shown && self.git_listed && !explaining && rows > 0 {
+                let visible = git.view(rows - 1, area.columns, focused);
+                let shown = Pane {
+                    lines: visible.lines,
+                    selections: visible.selections,
+                    ..pane(rect, &[git.title()], 0)
+                };
+                changes = Some((shown, 0));
+            }
+        }
+        let Some(places) = self.places.as_mut() else {
+            return changes;
+        };
         // A hidden search goes on, because its queue would fill up otherwise.
         let report = places.poll();
         let refresh_ms = if places.is_searching() { REFRESH_MS } else { 0 };
-        let shown = self.places_shown && !explaining && rows > 0;
+        let shown = self.places_shown && !self.git_listed && !explaining && rows > 0;
         let shown = shown.then(|| {
             let visible = places.view(rows - 1, area.columns, focused);
-            let rect = Rect {
-                row: area.rows - rows,
-                rows,
-                ..area
-            };
             let shown = Pane {
                 lines: visible.lines,
                 selections: visible.selections,
@@ -1635,7 +1720,7 @@ impl Workspace {
         if let Some(report) = report {
             self.report(&report);
         }
-        shown
+        shown.or(changes)
     }
 
     /// Whether something about the text at the cursor takes the place of the list and the terminal.
@@ -1835,6 +1920,9 @@ impl Workspace {
 
     fn answer(&mut self, trace_id: u64) -> EditorView {
         self.hear_language();
+        if let Some(git) = &mut self.git {
+            git.poll();
+        }
         let wait = self.work_when_due();
         self.protect();
         if !self.is_completing() {
@@ -1903,7 +1991,8 @@ impl Workspace {
             u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1))
         });
         let language = self.language.as_ref().map_or(0, Servers::refresh_ms);
-        for wait in [wait, language] {
+        let git = self.git.as_ref().map_or(0, Git::refresh_ms);
+        for wait in [wait, language, git] {
             refresh_ms = match (refresh_ms, wait) {
                 (0, wait) => wait,
                 (refresh_ms, 0) => refresh_ms,

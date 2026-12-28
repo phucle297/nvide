@@ -25,6 +25,20 @@ pub enum Choice {
     Close,
 }
 
+/// Where a key moves the selection in a list, or `None` when it does not move it.
+pub(crate) fn step(key: Key, selected: usize, rows: usize, count: usize) -> Option<usize> {
+    let last = count.saturating_sub(1);
+    Some(match key {
+        Key::Char('j') | Key::Down => (selected + 1).min(last),
+        Key::Char('k') | Key::Up => selected.saturating_sub(1),
+        Key::PageDown => (selected + rows).min(last),
+        Key::PageUp => selected.saturating_sub(rows),
+        Key::Home => 0,
+        Key::End => last,
+        _ => return None,
+    })
+}
+
 pub struct Places {
     root: PathBuf,
     title: String,
@@ -126,29 +140,23 @@ impl Places {
     }
 
     pub fn handle(&mut self, key: Key) -> Choice {
-        let last = self.found.len().saturating_sub(1);
-        self.selected = match key {
-            Key::Char('j') | Key::Down => (self.selected + 1).min(last),
-            Key::Char('k') | Key::Up => self.selected.saturating_sub(1),
-            Key::PageDown => (self.selected + self.rows).min(last),
-            Key::PageUp => self.selected.saturating_sub(self.rows),
-            Key::Home => 0,
-            Key::End => last,
-            Key::Enter => {
-                return match self.found.get(self.selected) {
-                    Some(found) => Choice::Open {
-                        path: found.path.clone(),
-                        line: found.line,
-                        column: found.column,
-                    },
-                    None => Choice::None,
-                }
-            }
-            Key::Escape => return Choice::Leave,
-            Key::Char('q') => return Choice::Close,
-            _ => self.selected,
-        };
-        Choice::None
+        if let Some(selected) = step(key, self.selected, self.rows, self.found.len()) {
+            self.selected = selected;
+            return Choice::None;
+        }
+        match key {
+            Key::Enter => match self.found.get(self.selected) {
+                Some(found) => Choice::Open {
+                    path: found.path.clone(),
+                    line: found.line,
+                    column: found.column,
+                },
+                None => Choice::None,
+            },
+            Key::Escape => Choice::Leave,
+            Key::Char('q') => Choice::Close,
+            _ => Choice::None,
+        }
     }
 
     pub fn view(&mut self, rows: usize, columns: usize, focused: bool) -> Visible {

@@ -1,0 +1,82 @@
+//! Runs a core and its Git host as real processes.
+
+mod common;
+
+use common::*;
+use nvide_ipc::schema::{self, KeyCode};
+use std::{error::Error, path::Path, process::Command};
+
+fn git(directory: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+        .args(arguments)
+        .current_dir(directory)
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into())
+    }
+}
+
+#[test]
+fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>> {
+    // `cargo test --workspace` builds the host. A single-package run does not.
+    let name = format!("nvide-git{}", std::env::consts::EXE_SUFFIX);
+    let host = Path::new(env!("CARGO_BIN_EXE_nvide-core")).with_file_name(name);
+    assert!(host.is_file(), "run `cargo build -p nvide-git` first");
+    let root = std::env::temp_dir().join(format!("nvide-changes-{}", std::process::id()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project)?;
+
+    let endpoint = test_endpoint("git")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let mut child = core_command(&endpoint, &root.join("state")).spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+    client.open(&schema::OpenRequest {
+        trace_id: 1,
+        size: SIZE,
+        path: project.display().to_string(),
+    })?;
+    press(&mut client, KeyCode::Escape, "", false)?;
+    let list = |view: &schema::EditorView| view.panes.last().cloned().unwrap_or_default();
+
+    // Without a repository the list says so, and `r` looks again.
+    press(&mut client, KeyCode::Text, ":git", false)?;
+    press(&mut client, KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| list(view).header == " Git ")?;
+    assert!(!list(&view).lines[0].is_empty());
+    git(&project, &["init", "-q", "-b", "main"])?;
+    std::fs::write(project.join("a"), "1\n")?;
+    std::fs::write(project.join("b"), "1\n")?;
+    git(&project, &["add", "."])?;
+    git(&project, &["commit", "-qm", "one"])?;
+    std::fs::write(project.join("b"), "22\n")?;
+    press(&mut client, KeyCode::Text, "r", false)?;
+    let view = view_until(&mut client, |view| {
+        list(view).header == " changes on main (1) "
+    })?;
+    assert_eq!(list(&view).lines, [" M b"]);
+    assert_eq!(list(&view).selections.len(), 1);
+
+    let view = press(&mut client, KeyCode::Text, "o", false)?;
+    assert_eq!(view.title, "b");
+    std::fs::write(project.join("new"), "")?;
+    press(&mut client, KeyCode::Text, "x:w", false)?;
+    press(&mut client, KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| {
+        list(view).header == " changes on main (2) "
+    })?;
+    assert_eq!(list(&view).lines, [" M b", "?? new"]);
+
+    let view = {
+        press(&mut client, KeyCode::Text, ":git", false)?;
+        press(&mut client, KeyCode::Enter, "", false)?
+    };
+    assert!(!list(&view).header.contains("changes"));
+    child.kill()?;
+    child.wait()?;
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
