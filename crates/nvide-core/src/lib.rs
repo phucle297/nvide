@@ -11,6 +11,7 @@ mod host;
 pub mod hover;
 pub mod language;
 pub mod layout;
+pub mod palette;
 pub mod places;
 pub mod session;
 pub mod terminal;

@@ -10,6 +10,7 @@ use crate::{
     hover::Hover,
     language::{self, News, Servers},
     layout::{neighbour, Direction, Layout, Rect, WindowId},
+    palette::{self, Palette},
     places::{self, Places},
     session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
@@ -56,6 +57,9 @@ const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// longer than this is replaced by a new session.
 const MAX_STORED_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_COLUMNS: usize = 30;
+/// The largest palette, including its header.
+const PALETTE_ROWS: usize = 14;
+const PALETTE_COLUMNS: usize = 60;
 const WORKING: &str = "git is working";
 const PROBLEMS: &str = "problems";
 const ASKING: &str = "asking the language server";
@@ -104,6 +108,8 @@ pub struct Workspace {
     focused: WindowId,
     explorer: Option<Explorer>,
     focus: Focus,
+    /// Gets every key while it is open, whatever has the focus.
+    palette: Option<Palette>,
     places: Option<Places>,
     /// Whether the list below the text is shown.
     places_shown: bool,
@@ -168,6 +174,7 @@ impl Default for Workspace {
             focused: 0,
             explorer: None,
             focus: Focus::Text,
+            palette: None,
             places: None,
             places_shown: false,
             git: None,
@@ -226,6 +233,9 @@ impl Workspace {
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
         self.start_session(None);
+        if self.palette.is_some() {
+            return self.press_all(request);
+        }
         if let Some(language) = &mut self.language {
             // The user went on, so a late answer must not move the cursor.
             self.completing = language.cancel() == Some(Question::Complete);
@@ -248,6 +258,10 @@ impl Workspace {
             }
             return self.answer(request.trace_id);
         }
+        self.press_all(request)
+    }
+
+    fn press_all(&mut self, request: &KeyRequest) -> EditorView {
         for key in keys(request) {
             self.message.clear();
             self.press(key);
@@ -295,7 +309,7 @@ impl Workspace {
         let editor = &self.tab().editor;
         let mode = editor.mode();
         let elsewhere = self.choosing_window || self.focus != Focus::Text;
-        if elsewhere || editor.is_mid_command() {
+        if self.palette.is_some() || elsewhere || editor.is_mid_command() {
             return self.press_unmapped(key);
         }
         self.held.push(key);
@@ -323,6 +337,10 @@ impl Workspace {
     }
 
     fn press_unmapped(&mut self, key: Key) {
+        if let Some(palette) = &mut self.palette {
+            let choice = palette.handle(key);
+            return self.follow_palette(choice);
+        }
         if std::mem::take(&mut self.choosing_window) {
             self.choose_window(key);
             return;
@@ -330,6 +348,10 @@ impl Workspace {
         let mode = self.tab().editor.mode();
         let normal = self.focus != Focus::Text || mode == Mode::Normal;
         match key {
+            // The keys of an entry must not complete an operator.
+            Key::Ctrl('P') if normal && !self.tab().editor.is_mid_command() => {
+                self.palette = Some(Palette::default());
+            }
             Key::Ctrl('w') if normal => self.choosing_window = true,
             Key::Ctrl('e') if normal => self.toggle_explorer(),
             Key::Ctrl('t') if self.focus == Focus::Terminal => self.focus = Focus::Text,
@@ -358,6 +380,25 @@ impl Workspace {
                 self.finish(mode, effect);
                 self.complete_further(key, completions);
             }
+        }
+    }
+
+    fn follow_palette(&mut self, choice: palette::Choice) {
+        match choice {
+            palette::Choice::None => {}
+            palette::Choice::Use(keys) => {
+                self.palette = None;
+                // An answer of git can have come while the palette was open.
+                self.hover = None;
+                // `Ctrl-E` leaves the explorer only from there, and works from everywhere.
+                if !matches!(keys[..], [Key::Ctrl(_)]) {
+                    self.focus = Focus::Text;
+                }
+                for key in keys {
+                    self.press_unmapped(key);
+                }
+            }
+            palette::Choice::Close => self.palette = None,
         }
     }
 
@@ -1833,6 +1874,25 @@ impl Workspace {
         Some((shown, 0))
     }
 
+    fn view_palette(&mut self) -> Option<Pane> {
+        let rows = PALETTE_ROWS.min(self.area.rows);
+        let columns = PALETTE_COLUMNS.min(self.area.columns);
+        let palette = self.palette.as_mut().filter(|_| rows > 1)?;
+        let rect = Rect {
+            row: (self.area.rows - rows) / 2,
+            column: (self.area.columns - columns) / 2,
+            rows,
+            columns,
+        };
+        let (visible, colors) = palette.view(rows - 1, columns);
+        Some(Pane {
+            colors,
+            lines: visible.lines,
+            selections: visible.selections,
+            ..pane(rect, &[palette.title()], 0)
+        })
+    }
+
     // Presentation
 
     fn begin(&mut self, size: ViewSize) {
@@ -2057,6 +2117,13 @@ impl Workspace {
             panes.push(shown);
         }
         panes.extend(bottom.map(|(pane, _)| pane));
+        if let Some(palette) = self.view_palette() {
+            for pane in &mut panes {
+                pane.cursors.clear();
+                clear_below(pane, &palette);
+            }
+            panes.push(palette);
+        }
         // Rounded up, so the next request does not come just too early.
         let wait = wait.map_or(0, |wait| {
             u16::try_from(wait.as_millis()).map_or(u16::MAX, |ms| ms.saturating_add(1))
@@ -2198,6 +2265,20 @@ fn pane(rect: Rect, titles: &[String], active: usize) -> Pane {
             end: cells((range.end - hidden).min(rect.columns)),
         },
         ..Pane::default()
+    }
+}
+
+/// Blanks the text of `pane` below `top` and its separator, because the UI draws all text.
+fn clear_below(pane: &mut Pane, top: &Pane) {
+    let rows = top.row..top.row + top.rows;
+    let columns = top.column.saturating_sub(1)..top.column + top.columns;
+    let texts = std::iter::once(&mut pane.header).chain(&mut pane.lines);
+    for (row, text) in (pane.row..).zip(texts) {
+        if rows.contains(&row) {
+            let cells = (pane.column..).zip(text.chars());
+            let shown = cells.map(|(at, c)| if columns.contains(&at) { ' ' } else { c });
+            *text = shown.collect();
+        }
     }
 }
 
@@ -2776,6 +2857,48 @@ mod tests {
         let view = send(&mut workspace, KeyCode::Text, "e", true);
         assert_eq!(view.panes.len(), 1);
         std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_palette_covers_the_center_and_types_its_entries() -> TestResult {
+        let directory = directory("workspace-palette")?;
+        fs::write(directory.join("a-name-that-reaches-below.txt"), "")?;
+        let mut workspace = Workspace::default();
+        let before = open(&mut workspace, &directory);
+        let toggle = |workspace: &mut Workspace| send(workspace, KeyCode::Text, "P", true);
+
+        let view = toggle(&mut workspace);
+        let (palette, below) = view.panes.split_last().ok_or("no panes")?;
+        assert_eq!(palette.header, " commands (34) ");
+        let place = (palette.row, palette.column, palette.rows, palette.columns);
+        assert_eq!(place, (0, 10, 10, 60));
+        assert_eq!(palette.colors.len(), 9);
+        let covered = below[0].lines.iter().chain([&below[0].header]);
+        for text in covered {
+            assert!(text.chars().skip(9).all(|c| c == ' '), "{text:?}");
+        }
+        let view = press(&mut workspace, KeyCode::Escape, "");
+        assert_eq!(view.panes, before.panes);
+
+        toggle(&mut workspace);
+        press(&mut workspace, KeyCode::Text, "ctrl-e");
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert!(workspace.explorer.is_none() && view.panes.len() == 1);
+
+        toggle(&mut workspace);
+        press(&mut workspace, KeyCode::Text, ":e");
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert_eq!(
+            (view.mode, view.command_line.as_str()),
+            (Mode::Command, ":e ")
+        );
+        // Neither on the command line nor after an operator.
+        assert_eq!(toggle(&mut workspace).panes.len(), 1);
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "d");
+        assert_eq!(toggle(&mut workspace).panes.len(), 1);
+        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
