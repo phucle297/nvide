@@ -132,6 +132,24 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     })?;
     assert_eq!(list(&view).lines, [" M b", "?? new"]);
 
+    // A pull shows the new text of a file that is open.
+    git(&root, &["init", "-q", "--bare", "-b", "main", "remote"])?;
+    git(&project, &["remote", "add", "origin", "../remote"])?;
+    git(&project, &["checkout", "-q", "."])?;
+    git(&project, &["push", "-q", "-u", "origin", "main"])?;
+    git(&root, &["clone", "-q", "remote", "other"])?;
+    std::fs::write(root.join("other").join("b"), "far\n")?;
+    git(&root.join("other"), &["commit", "-qam", "far"])?;
+    git(&root.join("other"), &["push", "-q", "origin", "main"])?;
+    press(&mut client, KeyCode::Text, ":e!", false)?;
+    let view = press(&mut client, KeyCode::Enter, "", false)?;
+    assert_eq!(view.panes[1].lines[0], "22");
+    press(&mut client, KeyCode::Text, ":pull", false)?;
+    press(&mut client, KeyCode::Enter, "", false)?;
+    let view = view_until(&mut client, |view| view.message != "git is working")?;
+    assert_eq!(view.panes[1].lines[0], "far", "{}", view.message);
+    assert!(!view.dirty);
+
     let view = {
         press(&mut client, KeyCode::Text, ":git", false)?;
         press(&mut client, KeyCode::Enter, "", false)?

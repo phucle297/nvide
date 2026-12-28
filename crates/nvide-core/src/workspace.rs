@@ -713,11 +713,30 @@ impl Workspace {
     fn reload(&mut self) {
         let id = self.tab().document;
         let path = self.documents.get(&id).and_then(Document::path);
-        let Some(path) = path.map(Path::to_owned) else {
-            self.message = "no file to reload".to_owned();
-            return;
-        };
-        match Document::open(&path) {
+        match path.map(Path::to_owned) {
+            Some(path) => self.reload_from(id, &path),
+            None => self.message = "no file to reload".to_owned(),
+        }
+    }
+
+    /// Reads the open files again that Git changed. Those with unsaved changes stay, and saving
+    /// them says that the disk has something else.
+    fn reload_changed(&mut self) {
+        let documents = self.documents.iter();
+        let changed = documents.filter(|(_, document)| {
+            !document.is_dirty() && matches!(document.changed_on_disk(), Ok(true))
+        });
+        let changed = changed.filter_map(|(id, document)| {
+            let path = document.path().filter(|path| path.is_file())?;
+            Some((*id, path.to_owned()))
+        });
+        for (id, path) in changed.collect::<Vec<_>>() {
+            self.reload_from(id, &path);
+        }
+    }
+
+    fn reload_from(&mut self, id: DocumentId, path: &Path) {
+        match Document::open(path) {
             Ok(document) => {
                 // A new id, because the new document counts its versions from zero again.
                 let new = self.new_id();
@@ -730,7 +749,7 @@ impl Workspace {
                 self.drop_unused(id);
                 self.raise_open(new);
             }
-            Err(error) => self.message = error.to_string(),
+            Err(error) => self.report(&error.to_string()),
         }
     }
 
@@ -1644,7 +1663,14 @@ impl Workspace {
 
     /// Shows what Git answered, in the panel when it has more than one line.
     fn hear_git(&mut self) {
-        let Some(message) = self.git.as_mut().and_then(Git::poll) else {
+        let Some(git) = &mut self.git else {
+            return;
+        };
+        let message = git.poll();
+        if std::mem::take(&mut git.pulled) {
+            self.reload_changed();
+        }
+        let Some(message) = message else {
             return;
         };
         if self.message == WORKING {

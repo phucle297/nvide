@@ -33,7 +33,7 @@ The Architecture fixes a hybrid: gitoxide reads, and the Git command line writes
 - Staging and unstaging make a patch from the chosen hunks or lines, and `git apply --cached` puts it into the index. A patch that no longer fits is refused by Git and changes nothing.
 - Commit, push, and pull run `git` in the repository with the user's environment, so hooks, signing, and credential helpers work.
 - There is no terminal to ask in. Git is told not to prompt, and what it says when it fails is shown.
-- Pull is `git pull` with the user's settings. Conflicts are left in the files, as on the command line.
+- Pull is `git pull` with the user's settings. Conflicts are left in the files, as on the command line. Open files without unsaved changes are read again.
 - One write runs at a time. NVide never forces a push, discards changes, or repeats a write whose answer was lost.
 
 ### Use

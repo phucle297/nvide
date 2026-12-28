@@ -46,6 +46,8 @@ pub struct Git {
     replies: Receiver<GitReply>,
     /// The requests without a reply, which come in the same order.
     waiting: VecDeque<GitAction>,
+    /// A pull ended, well or not, so files on the disk can be new.
+    pub pulled: bool,
     /// Shown in place of the list.
     diff: Option<Diff>,
     root: PathBuf,
@@ -74,6 +76,7 @@ impl Git {
             trusted: false,
             replies,
             waiting: VecDeque::new(),
+            pulled: false,
             diff: None,
             root: PathBuf::new(),
             branch: String::new(),
@@ -120,6 +123,7 @@ impl Git {
         let mut message = None;
         while let Ok(reply) = self.replies.try_recv() {
             let action = self.waiting.pop_front();
+            self.pulled |= action == Some(GitAction::Pull);
             match reply {
                 GitReply::Status {
                     root,
