@@ -97,7 +97,7 @@ impl Entry {
     }
 
     fn rank(&self, query: &str) -> Option<u8> {
-        let texts = [self.key.trim_end(), self.description];
+        let texts = [self.key, self.description];
         let ranks = texts.map(|text| rank(&text.to_lowercase(), query));
         ranks.into_iter().flatten().min()
     }
@@ -263,6 +263,8 @@ mod tests {
         assert_eq!(keys("TER"), expected);
         assert_eq!(keys("").len(), COMMANDS.len());
         assert!(keys("zz").is_empty());
+        // A typed space asks for the entry with an argument.
+        assert_eq!(keys(":w "), [":w "]);
     }
 
     #[test]
