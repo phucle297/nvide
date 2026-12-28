@@ -424,19 +424,23 @@ impl ApplicationHandler for App {
         let attributes = Window::default_attributes()
             .with_title("NVide")
             .with_inner_size(if benchmark {
-                winit::dpi::PhysicalSize::new(1920, 1080)
+                winit::dpi::Size::from(winit::dpi::PhysicalSize::new(1920, 1080))
             } else {
-                winit::dpi::PhysicalSize::new(960, 600)
+                winit::dpi::LogicalSize::new(960, 600).into()
             });
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => return self.fail(event_loop, error),
         };
         let size = window.inner_size();
-        let renderer = match nvide_render::Renderer::new(window.clone(), size.width, size.height) {
-            Ok(renderer) => renderer,
-            Err(error) => return self.fail(event_loop, error),
-        };
+        let mut renderer =
+            match nvide_render::Renderer::new(window.clone(), size.width, size.height) {
+                Ok(renderer) => renderer,
+                Err(error) => return self.fail(event_loop, error),
+            };
+        if !benchmark {
+            renderer.set_scale(window.scale_factor());
+        }
         let needs_core = !matches!(self.benchmark, Some(Benchmark::Clear { .. }));
         if needs_core {
             match core_executable().and_then(CoreSupervisor::start) {
@@ -483,6 +487,12 @@ impl ApplicationHandler for App {
                 if self.benchmark.is_none() {
                     self.refresh_view(event_loop, false);
                 }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } if self.benchmark.is_none() => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_scale(scale_factor);
+                }
+                self.refresh_view(event_loop, false);
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

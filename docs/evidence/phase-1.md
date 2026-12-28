@@ -39,6 +39,8 @@ The same day, with fcitx5 and Unikey (Telex) on X11: Vietnamese text was typed, 
 
 A stress run in the same setting typed 2,500 keys at 4 ms each, changed the file behind an autosave, resized the window from 60×40 to 1200×900, and wrote 30 MB to the terminal. The UI stayed near 140 MB. Before the renderer uploaded once per frame, the same typing took it to 1.8 GB for 400 keys.
 
+On 2026-12-28, 900,000 random keys were pressed in 6,000 sequences without a crash, a view that does not fit, or text that does not undo; CI repeats 20 of them. The app was shown at screen scales 1, 2, and 3 with a file of 6,617 different characters. Moving a window between screens with different scales has not been tried.
+
 ## Diagnostic startup times
 
 Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and polling of screenshots. From process creation until text was visible for `crates/nvide-ui/src/lib.rs`: 227, 197, 195, 219, and 192 ms.

@@ -17,11 +17,16 @@ use std::{
 };
 use wgpu::util::DeviceExt;
 
+/// The atlas grows from the first size to the second when a frame shows many different glyphs.
 const ATLAS_SIZE: u32 = 1_024;
+const MAX_ATLAS_SIZE: u32 = 4_096;
 /// The atlas starts with opaque white texels, so filled rectangles share the glyph pipeline.
 const WHITE_TEXELS: u32 = 2;
+/// The sizes in pixels that the Phase 0 benchmark was approved with.
 const FONT_SIZE: f32 = 24.0;
 const LINE_HEIGHT: f32 = 32.0;
+/// The font size on a screen that is not scaled.
+const LOGICAL_FONT_SIZE: f32 = 16.0;
 const FLOATS_PER_VERTEX: usize = 8;
 
 /// An sRGB color with straight alpha.
@@ -134,6 +139,9 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     atlas: wgpu::Texture,
+    atlas_size: u32,
+    atlas_layout: wgpu::BindGroupLayout,
+    atlas_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -142,6 +150,7 @@ pub struct Renderer {
     shaping: ShapingBuffer,
     swash_cache: SwashCache,
     cell_width: f32,
+    line_height: f32,
     scene: Vec<Block>,
     /// The next frame must shape and upload `scene` first.
     scene_changed: bool,
@@ -243,21 +252,6 @@ impl Renderer {
             }
         });
 
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nvide-glyph-atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nvide-atlas-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -285,20 +279,7 @@ impl Renderer {
                 },
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nvide-atlas-bind-group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let (atlas, bind_group) = create_atlas(&device, &bind_group_layout, &sampler, ATLAS_SIZE);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nvide-text-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -343,7 +324,7 @@ impl Renderer {
         let mut font_system = FontSystem::new();
         let mut shaping =
             ShapingBuffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
-        let cell_width = measure_cell(&mut shaping, &mut font_system);
+        let cell_width = measure_cell(&mut shaping, &mut font_system, FONT_SIZE);
         Ok(Self {
             adapter_info,
             surface,
@@ -352,6 +333,9 @@ impl Renderer {
             config,
             pipeline,
             atlas,
+            atlas_size: ATLAS_SIZE,
+            atlas_layout: bind_group_layout,
+            atlas_sampler: sampler,
             bind_group,
             vertex_buffer,
             index_buffer,
@@ -360,6 +344,7 @@ impl Renderer {
             shaping,
             swash_cache: SwashCache::new(),
             cell_width,
+            line_height: LINE_HEIGHT,
             scene: Vec::new(),
             scene_changed: false,
             text: String::new(),
@@ -388,17 +373,28 @@ impl Renderer {
         }
     }
 
+    /// Sizes text for a screen, where `scale` is physical pixels for each logical one. Until the
+    /// first call the text has the benchmark's size.
+    pub fn set_scale(&mut self, scale: f64) {
+        let (font_size, line_height) = text_metrics(scale);
+        self.shaping
+            .set_metrics(&mut self.font_system, Metrics::new(font_size, line_height));
+        self.cell_width = measure_cell(&mut self.shaping, &mut self.font_system, font_size);
+        self.line_height = line_height;
+        self.scene_changed = true;
+    }
+
     /// The whole rows and columns that fit the surface, at least one of each.
     pub fn grid(&self) -> (usize, usize) {
         (
-            ((self.config.height as f32 / LINE_HEIGHT) as usize).max(1),
+            ((self.config.height as f32 / self.line_height) as usize).max(1),
             ((self.config.width as f32 / self.cell_width) as usize).max(1),
         )
     }
 
     /// The width and height of one cell in physical pixels.
     pub fn cell_size(&self) -> (f32, f32) {
-        (self.cell_width, LINE_HEIGHT)
+        (self.cell_width, self.line_height)
     }
 
     /// Replaces what the next frame shows. Fast input can replace it many times for each frame, and
@@ -412,7 +408,25 @@ impl Renderer {
 
     fn shape_scene(&mut self) -> Result<(), RenderError> {
         self.fit_shaping();
-        let mut atlas = Atlas::new(self.config.width, self.config.height);
+        loop {
+            match self.scene_atlas() {
+                Ok(atlas) => return self.upload(atlas),
+                Err(RenderError::AtlasFull) if self.atlas_size < MAX_ATLAS_SIZE => {
+                    self.atlas_size *= 2;
+                    (self.atlas, self.bind_group) = create_atlas(
+                        &self.device,
+                        &self.atlas_layout,
+                        &self.atlas_sampler,
+                        self.atlas_size,
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn scene_atlas(&mut self) -> Result<Atlas, RenderError> {
+        let mut atlas = Atlas::new(self.config.width, self.config.height, self.atlas_size);
         for block in &self.scene {
             let plain = Attrs::new().family(Family::Monospace);
             let runs = colored_runs(&block.lines, &block.colors);
@@ -439,14 +453,15 @@ impl Renderer {
                 &mut self.swash_cache,
                 &Placement {
                     left,
-                    top: block.row as f32 * LINE_HEIGHT,
+                    top: block.row as f32 * self.line_height,
                     right: left + block.columns as f32 * self.cell_width,
                     cell_width: self.cell_width,
+                    line_height: self.line_height,
                     highlights: &block.highlights,
                 },
             )?;
         }
-        self.upload(atlas)
+        Ok(atlas)
     }
 
     pub fn set_benchmark_text(&mut self, text: &str) -> Result<u64, RenderError> {
@@ -467,7 +482,7 @@ impl Renderer {
             &Attrs::new().family(Family::Monospace),
             Shaping::Advanced,
         );
-        let mut atlas = Atlas::new(self.config.width, self.config.height);
+        let mut atlas = Atlas::new(self.config.width, self.config.height, self.atlas_size);
         atlas.add(
             &self.shaping,
             &mut self.font_system,
@@ -477,6 +492,7 @@ impl Renderer {
                 top: 0.0,
                 right: self.config.width as f32,
                 cell_width: self.cell_width,
+                line_height: self.line_height,
                 highlights: &[],
             },
         )?;
@@ -502,12 +518,12 @@ impl Renderer {
             &atlas.pixels,
             wgpu::ImageDataLayout {
                 offset: 0,
-                bytes_per_row: Some(ATLAS_SIZE * 4),
-                rows_per_image: Some(ATLAS_SIZE),
+                bytes_per_row: Some(atlas.size * 4),
+                rows_per_image: Some(atlas.size),
             },
             wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
+                width: atlas.size,
+                height: atlas.size,
                 depth_or_array_layers: 1,
             },
         );
@@ -811,11 +827,14 @@ struct Placement<'a> {
     top: f32,
     right: f32,
     cell_width: f32,
+    line_height: f32,
     highlights: &'a [Highlight],
 }
 
 /// The glyph images and rectangles of one frame.
 struct Atlas {
+    /// Width and height in texels.
+    size: u32,
     pixels: Vec<u8>,
     quads: Quads,
     glyphs: usize,
@@ -826,13 +845,14 @@ struct Atlas {
 }
 
 impl Atlas {
-    fn new(width: u32, height: u32) -> Self {
-        let mut pixels = vec![0_u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
+    fn new(width: u32, height: u32, size: u32) -> Self {
+        let mut pixels = vec![0_u8; (size * size * 4) as usize];
         for row in 0..WHITE_TEXELS {
-            let start = (row * ATLAS_SIZE * 4) as usize;
+            let start = (row * size * 4) as usize;
             pixels[start..start + (WHITE_TEXELS * 4) as usize].fill(255);
         }
         Self {
+            size,
             pixels,
             quads: Quads {
                 width,
@@ -855,22 +875,22 @@ impl Atlas {
         at: &Placement<'_>,
     ) -> Result<(), RenderError> {
         // The corner shared by all four white texels samples as white under linear filtering.
-        let white = 1.0 / ATLAS_SIZE as f32;
+        let white = 1.0 / self.size as f32;
         for highlight in at.highlights {
             let x = |column| at.left + column_x(shaping, highlight.row, column, at.cell_width);
             let left = x(highlight.start);
             let right = if highlight.caret {
-                left + 2.0
+                left + (at.line_height / 16.0).round().max(2.0)
             } else {
                 x(highlight.end)
             };
-            let top = at.top + highlight.row as f32 * LINE_HEIGHT;
+            let top = at.top + highlight.row as f32 * at.line_height;
             self.quads.push(
                 [
                     left.min(at.right),
                     top,
                     right.min(at.right),
-                    top + LINE_HEIGHT,
+                    top + at.line_height,
                 ],
                 [white; 4],
                 highlight.color,
@@ -898,7 +918,8 @@ impl Atlas {
                     }
                     SwashContent::SubpixelMask | SwashContent::Color => WHITE,
                 };
-                let texel = |value: u32| value as f32 / ATLAS_SIZE as f32;
+                let size = self.size as f32;
+                let texel = |value: u32| value as f32 / size;
                 self.quads.push(
                     [
                         x as f32,
@@ -925,16 +946,16 @@ impl Atlas {
             return Ok(origin);
         }
         let (width, height) = (image.placement.width, image.placement.height);
-        if self.x + width + 1 > ATLAS_SIZE {
+        if self.x + width + 1 > self.size {
             self.x = 1;
             self.y = self.y.saturating_add(self.row_height + 1);
             self.row_height = 0;
         }
-        if self.x + width + 1 > ATLAS_SIZE || self.y + height + 1 > ATLAS_SIZE {
+        if self.x + width + 1 > self.size || self.y + height + 1 > self.size {
             return Err(RenderError::AtlasFull);
         }
         let origin = (self.x, self.y);
-        copy_glyph(&mut self.pixels, self.x, self.y, image);
+        copy_glyph(&mut self.pixels, self.size, self.x, self.y, image);
         self.placed.insert(key, origin);
         self.row_height = self.row_height.max(height);
         self.x += width + 1;
@@ -1012,7 +1033,51 @@ fn column_x(shaping: &ShapingBuffer, row: usize, column: usize, cell_width: f32)
     }
 }
 
-fn measure_cell(shaping: &mut ShapingBuffer, font_system: &mut FontSystem) -> f32 {
+/// The font size and line height in pixels. Whole lines keep the edges of filled rows sharp.
+fn text_metrics(scale: f64) -> (f32, f32) {
+    let font_size = LOGICAL_FONT_SIZE * scale.clamp(0.5, 8.0) as f32;
+    (font_size, (font_size * LINE_HEIGHT / FONT_SIZE).round())
+}
+
+fn create_atlas(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    size: u32,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nvide-glyph-atlas"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nvide-atlas-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (atlas, bind_group)
+}
+
+fn measure_cell(shaping: &mut ShapingBuffer, font_system: &mut FontSystem, font_size: f32) -> f32 {
     shaping.set_text(
         font_system,
         "M",
@@ -1025,16 +1090,16 @@ fn measure_cell(shaping: &mut ShapingBuffer, font_system: &mut FontSystem) -> f3
     if width >= 1.0 {
         width
     } else {
-        FONT_SIZE / 2.0
+        font_size / 2.0
     }
 }
 
-fn copy_glyph(atlas: &mut [u8], x: u32, y: u32, image: &cosmic_text::SwashImage) {
+fn copy_glyph(atlas: &mut [u8], size: u32, x: u32, y: u32, image: &cosmic_text::SwashImage) {
     let width = image.placement.width as usize;
     let height = image.placement.height as usize;
     for row in 0..height {
         for column in 0..width {
-            let destination = ((y as usize + row) * ATLAS_SIZE as usize + x as usize + column) * 4;
+            let destination = ((y as usize + row) * size as usize + x as usize + column) * 4;
             match image.content {
                 SwashContent::Mask => {
                     let alpha = image.data[row * width + column];
@@ -1110,12 +1175,13 @@ mod tests {
             &Attrs::new().family(Family::Monospace),
             Shaping::Advanced,
         );
-        let mut atlas = Atlas::new(width, height);
+        let mut atlas = Atlas::new(width, height, ATLAS_SIZE);
         let at = Placement {
             left: 0.0,
             top: 0.0,
             right: width as f32,
             cell_width: FONT_SIZE,
+            line_height: LINE_HEIGHT,
             highlights: &[],
         };
         let mut cache = SwashCache::new();
@@ -1127,7 +1193,7 @@ mod tests {
         assert_eq!(quads, atlas.glyphs);
 
         // A narrow block draws only what fits, and its highlights stop at its edge.
-        let mut clipped = Atlas::new(width, height);
+        let mut clipped = Atlas::new(width, height, ATLAS_SIZE);
         let highlight = Highlight {
             row: 0,
             start: 0,
@@ -1145,6 +1211,51 @@ mod tests {
         let corner = &clipped.quads.vertices[vertex_bytes..vertex_bytes + 4];
         assert_eq!(corner, pixel_to_ndc_x(100.0, width).to_ne_bytes());
         Ok(())
+    }
+
+    #[test]
+    fn many_different_glyphs_fit_a_larger_atlas() -> Result<(), RenderError> {
+        let image = cosmic_text::SwashImage {
+            placement: cosmic_text::Placement {
+                left: 0,
+                top: 0,
+                width: 48,
+                height: 48,
+            },
+            data: vec![255; 48 * 48],
+            ..cosmic_text::SwashImage::new()
+        };
+        let fill = |size| {
+            let mut atlas = Atlas::new(100, 100, size);
+            for glyph in 0..1_000 {
+                let (key, _, _) = CacheKey::new(
+                    cosmic_text::fontdb::ID::dummy(),
+                    glyph,
+                    24.0,
+                    (0.0, 0.0),
+                    cosmic_text::CacheKeyFlags::empty(),
+                );
+                atlas.place(key, &image)?;
+            }
+            Ok(atlas.placed.len())
+        };
+        assert!(matches!(fill(ATLAS_SIZE), Err(RenderError::AtlasFull)));
+        assert_eq!(fill(ATLAS_SIZE * 2)?, 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn text_follows_the_screen_scale() {
+        assert_eq!(text_metrics(1.0), (16.0, 21.0));
+        assert_eq!(text_metrics(1.5), (FONT_SIZE, LINE_HEIGHT));
+        assert_eq!(text_metrics(2.0), (32.0, 43.0));
+        let mut font_system = FontSystem::new();
+        let mut shaping =
+            ShapingBuffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+        let width = measure_cell(&mut shaping, &mut font_system, FONT_SIZE);
+        shaping.set_metrics(&mut font_system, Metrics::new(FONT_SIZE * 2.0, 64.0));
+        let doubled = measure_cell(&mut shaping, &mut font_system, FONT_SIZE * 2.0);
+        assert!((doubled - width * 2.0).abs() < 0.5, "{width} {doubled}");
     }
 
     #[test]
@@ -1172,7 +1283,7 @@ mod tests {
         let mut font_system = FontSystem::new();
         let mut shaping =
             ShapingBuffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
-        let cell = measure_cell(&mut shaping, &mut font_system);
+        let cell = measure_cell(&mut shaping, &mut font_system, FONT_SIZE);
         shaping.set_text(
             &mut font_system,
             "abc\n\nd",
