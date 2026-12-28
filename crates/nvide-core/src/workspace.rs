@@ -1624,7 +1624,8 @@ mod tests {
         let real = directory.join("b.rs").display().to_string();
         for run in 1..=20_u64 {
             let mut seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let state = directory.join("state");
+            // Beside the project, where the keys cannot open it.
+            let state = directory.with_extension("state");
             let mut workspace = start(&state);
             open(&mut workspace, &directory);
             open(&mut workspace, &directory.join("a.rs"));
