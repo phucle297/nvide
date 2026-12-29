@@ -388,6 +388,11 @@ impl Sent {
 
     /// Takes a list for this version or an earlier one, whose places move with the edits since.
     fn mark(&mut self, version: u64, list: Vec<Diagnostic>) {
+        // The server ended. Its problems go whatever the text is, and the next one reports anew.
+        if version == 0 && list.is_empty() {
+            self.marks.clear();
+            return;
+        }
         if version < self.oldest || version > self.version {
             return;
         }
@@ -590,6 +595,27 @@ mod tests {
         }));
         servers.poll();
         assert_eq!(servers.problems().count(), 1);
+
+        // The server of an open file ends, which takes its problems back whatever the text is.
+        let path = root.join("a.rs").display().to_string();
+        let version = servers.version(0).unwrap_or_default();
+        for (version, count) in [(version, 1), (0, 0)] {
+            let problem = Diagnostic {
+                start: 0,
+                end: 1,
+                line: 0,
+                column: 0,
+                severity: Severity::Error,
+                message: String::new(),
+            };
+            let _ = sender.send(Update::Event(LanguageEvent::Diagnostics {
+                path: path.clone(),
+                version,
+                list: vec![problem; count],
+            }));
+            servers.poll();
+            assert_eq!(servers.marks(0).len(), count);
+        }
         std::fs::remove_dir_all(root)
     }
 
@@ -643,7 +669,7 @@ mod tests {
             assert_eq!(at(&sent), [expected]);
         }
         // Lists for a text from before or after what is known change nothing.
-        for version in [0, 5, 6, 10] {
+        for version in [5, 6, 10] {
             sent.mark(version, Vec::new());
             assert_eq!(at(&sent), [10]);
         }
@@ -652,5 +678,7 @@ mod tests {
         }
         sent.mark(9, Vec::new());
         assert_eq!(at(&sent), [10 + MAX_PAST + 1], "too old to place");
+        sent.mark(0, list(1));
+        assert_eq!(at(&sent), [10 + MAX_PAST + 1], "not a list for this text");
     }
 }

@@ -122,7 +122,8 @@ pub enum LanguageEvent {
     /// Replaces every earlier diagnostic of the file.
     Diagnostics {
         path: String,
-        /// The version of the open document, or 0 for the file on the disk.
+        /// The version of the open document, or 0 for the file on the disk. An empty list with 0
+        /// also takes back what a server that ended said about an open document.
         version: u64,
         list: Vec<Diagnostic>,
     },
