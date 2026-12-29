@@ -501,7 +501,7 @@ mod tests {
         assert!(document.is_saving() && document.is_dirty());
         assert!(document.finish_save(Instant::now()).is_none());
         assert!(matches!(
-            document.save(true, soon()),
+            document.save(true, Instant::now()),
             Err(DocumentError::StillSaving)
         ));
         // Typing goes on in a step of its own, because this one is what will be saved.
@@ -525,6 +525,15 @@ mod tests {
         assert_eq!(document.buffer().text(), "a");
         assert!(!document.is_dirty());
         assert_eq!(directory.names()?, ["a.txt"]);
+
+        // Text that is safe in one file is not yet in the other.
+        let copy = directory.file("copy.txt");
+        block(&copy)?;
+        document.save_as(&copy, true, Instant::now())?;
+        assert!(document.is_dirty() && document.path() == Some(&path));
+        let _reader = fs::File::open(&copy)?;
+        assert!(matches!(document.finish_save(soon()), Some(Ok(()))));
+        assert!(!document.is_dirty() && document.path() == Some(&copy));
         Ok(())
     }
 
