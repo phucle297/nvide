@@ -4,7 +4,7 @@ Status: OPEN — IMPLEMENTATION COMPLETE, INDEPENDENT REVIEW PENDING
 
 Prepared-by principals: `agent:claude-code`
 
-On 2026-12-28 the project owner directed implementation to start before the Phase 1 exit gates close. Phase 1 stays open. No reviewer has judged anything here.
+On 2026-12-28 the project owner directed implementation to start before the Phase 1 exit gates close. Phase 1 stays open. [`docs/reviews`](../reviews) holds what the reviewers found at each commit.
 
 Everything below runs with the first command on Windows x64, macOS arm64, macOS x64, and Linux x64 in [`ci.yml`](../../.github/workflows/ci.yml), and the navigation tests with the second one on Linux x64. A row passed in the CI run that it names, which also has the date.
 
@@ -53,7 +53,7 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 | Untrusted reads | `a_repository_runs_no_program_before_it_is_trusted` in [`repository.rs`](../../crates/nvide-git/tests/repository.rs) |
 | Blocked writes and hooks; on Linux and macOS also trust that is withdrawn during a write | `the_changed_files_are_listed_and_follow_a_save` in [`git.rs`](../../crates/nvide-core/tests/git.rs) |
 | Hunks, lines, commit, push, pull, and their errors | The other tests of `repository.rs` |
-| The right repository | `writes_go_to_the_repository_that_is_shown` in `git.rs` |
+| The right repository | `writes_go_to_the_repository_that_is_shown` in `git.rs`, `nothing_is_written_to_a_repository_that_core_worktree_leads_to` in `repository.rs` |
 
 ## Exit gate `P2-E4`
 
@@ -84,6 +84,8 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 - Phase 1 has not exited. Its 14 days of use and its cold starts need a person.
 - On 2026-12-28 `no_answered_key_is_lost_whenever_the_core_is_killed` timed out twice on a development machine right after a build, at least once at the first request to a restarted core. It passed 37 times in a row after that. A disk that was still busy with the build would explain it, but that is not proven.
 - No test kills the language or Git host on Windows. Links and unreadable files are also tested only on Linux and macOS.
+- In a project that was opened through a link, a rename is refused when the server names the real path of an open file.
+- Nothing limits the time and memory for parsing a hostile file under 4 MiB. It happens on a thread of its own, so typing goes on, but the colors of other files wait.
 - No test uses a credential helper, signing, or SSH.
 - A search does not see the unsaved text of a file that was opened under a path with `..`.
 - `Cmd-Shift-P` has only been tested in code, not on a Mac.
