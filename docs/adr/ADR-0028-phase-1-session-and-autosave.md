@@ -17,10 +17,11 @@ P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe ha
 - The core stores a session: open documents, tabs, windows, the primary cursor and scroll position of each tab, the explorer, and text that was not saved. Terminals and undo history are not stored.
 - A session belongs to the directory NVide was started for, or to the single file it was started with. A directory session is restored at every start. A single-file session exists for recovery only, so a normal exit removes it.
 - The session is stored one second after the last key, at most ten seconds after the first unstored one, and when the UI disconnects. It is a snapshot, not a log: a crash can lose the text typed since the last snapshot. Unsaved text over 16 MiB is not stored. ADR-0029 replaces this rule and adds a log, so that no answered edit is lost.
-- `:q!` and `:qa!` discard text, so the session they leave behind does not contain it.
-- Storing does not wait for the disk, because a flush can take over a second while a build runs and would block typing. A power loss can therefore cost more than a crash. The system can still make the core wait when it creates or renames a file on a very busy disk.
+- `:q!` and `:qa!` discard text, so the session they leave behind does not contain it. When the disk is too busy to replace the file in two seconds, the old text stays in the file, but is not restored.
+- Storing does not wait for the disk, because a flush can take over a second while a build runs and would block typing. A power loss can therefore cost more than a crash. Creating or renaming a file can wait for a busy disk too, 7.8 seconds in one measurement, while adding to an open file took less than 0.1. So the core only adds to the session file, and another thread creates and removes files (ADR-0029).
+- When there is no session file yet, the core waits for it at most two seconds. After that the status line says that changes are not protected, and the core tries again each second.
 - Saving a file waits for the disk, but the saves of one request wait at most two seconds together, because the UI restarts a core that is silent for five. After that the new content replaces the file, the message says the disk is still writing, and a power loss in that time can cost the file. If the disk then reports an error, NVide reports it and the text counts as unsaved again.
-- Each file is written atomically with a format version and a hash. A file that fails a check is renamed to `*.damaged-<seconds>`, reported, and never used.
+- A session file has a format version, and each record in it has a hash. ADR-0029 has the format. A file without any good session is renamed to `*.damaged-<seconds>`, reported, and never used.
 - Unsaved text remembers the file content it started from. If the file changed since, the text is restored and `:w` refuses with the usual choice between `:w!` and `:e!`. A file that is gone and had no unsaved text is reported and its tab is dropped.
 - Untitled text is restored as Untitled. NVide never picks a path for it.
 - An operating-system file lock lets one editor hold a session. A second editor on the same project says so and keeps no session.
@@ -38,7 +39,7 @@ P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe ha
 
 Pros: a core crash costs about a second of typing, and no save path changes.
 
-Cons: unsaved text is on disk in plain form, and the whole snapshot is written each time.
+Cons: unsaved text is on disk in plain form, and the whole snapshot is written each time. The file holds earlier snapshots until it is replaced.
 
 ## Consequences
 
@@ -46,7 +47,7 @@ The supervisor restarts a failed core and the session brings the text back.
 
 ## Migration
 
-The format version lets a later release refuse or convert old files. P2.3 can replace the text snapshot with a log and keep the layout.
+The format version lets a later release refuse or convert old files. Sessions of the first format are read, together with their log, and replaced by the second one. An older NVide does not see sessions of the second format and starts without one.
 
 ## Scalability
 
