@@ -238,11 +238,7 @@ impl Workspace {
 
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
-        // A late session can replace the text, and this key was not meant for it. With unsaved
-        // text it replaces nothing.
-        if self.sessions.is_some() || self.documents.values().any(Document::is_dirty) {
-            self.start_session(None);
-        }
+        self.start_session(None);
         if self.palette.is_some() {
             return self.press_all(request);
         }
@@ -285,6 +281,8 @@ impl Workspace {
         self.start_session(None);
         if request.close {
             self.close_all(false);
+        } else {
+            self.receive_late_session(false);
         }
         self.answer(request.trace_id)
     }
@@ -999,20 +997,36 @@ impl Workspace {
 
     // Sessions and autosave
 
-    /// Finds the session for what the first request opens: a directory, or one file. Later requests
-    /// look whether it came after all.
+    /// Finds the session for what the first request opens: a directory, or one file.
     fn start_session(&mut self, opened: Option<&Path>) {
-        let mut until = Instant::now();
-        if let Some(directory) = self.sessions.take() {
-            until += session::PATIENCE;
-            let opened = opened.unwrap_or(Path::new("."));
-            let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
-            self.keep_session = opened.is_dir();
-            match project.and_then(|project| Store::find(directory, project)) {
-                Ok(opening) => self.opening = Some(opening),
-                Err(error) => self.report(&format!("no session: {error}")),
-            }
+        let Some(directory) = self.sessions.take() else {
+            return;
+        };
+        let opened = opened.unwrap_or(Path::new("."));
+        let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
+        self.keep_session = opened.is_dir();
+        match project.and_then(|project| Store::find(directory, project)) {
+            Ok(opening) => self.opening = Some(opening),
+            Err(error) => self.report(&format!("no session: {error}")),
         }
+        self.receive_session(Instant::now() + session::PATIENCE);
+    }
+
+    /// Takes a session that came after the start. It can replace the text, so it waits while the
+    /// user is about to type. With unsaved text it replaces nothing.
+    fn receive_late_session(&mut self, is_key: bool) {
+        if self.exit {
+            return;
+        }
+        let editor = &self.tab().editor;
+        let is_typing = editor.mode() != Mode::Normal || editor.is_mid_command();
+        let is_busy = is_key || is_typing || self.palette.is_some();
+        if !is_busy || self.documents.values().any(Document::is_dirty) {
+            self.receive_session(Instant::now());
+        }
+    }
+
+    fn receive_session(&mut self, until: Instant) {
         let Some(opening) = self.opening.as_ref() else {
             return;
         };
@@ -1290,11 +1304,11 @@ impl Workspace {
         Some(since + Duration::from_millis(wait))
     }
 
-    /// Does the work that is due and returns how long the rest can wait.
-    fn work_when_due(&mut self) -> Option<Duration> {
+    /// Does the work that is due.
+    fn work_when_due(&mut self) {
         if self.exit {
             // `:qa!` must not save what it discards.
-            return None;
+            return;
         }
         let now = Instant::now();
         let late: Vec<String> = self
@@ -1327,6 +1341,14 @@ impl Workspace {
                 self.store_session();
             }
         }
+    }
+
+    /// How long the rest of the work can wait.
+    fn next_work(&self) -> Option<Duration> {
+        if self.exit {
+            return None;
+        }
+        let now = Instant::now();
         let unconfirmed = self.documents.values().any(Document::is_unconfirmed);
         let recheck = unconfirmed.then(|| now + DISK_RECHECK);
         let next = [self.autosave_due(), self.store_due(), recheck];
@@ -2148,8 +2170,11 @@ impl Workspace {
     fn answer(&mut self, trace_id: u64) -> EditorView {
         self.hear_language();
         self.hear_git();
-        let wait = self.work_when_due();
+        // After the keys, which clear older messages.
+        self.receive_late_session(true);
+        self.work_when_due();
         self.protect();
+        let wait = self.next_work();
         if !self.is_completing() {
             self.completions = None;
         }
@@ -3398,13 +3423,12 @@ mod tests {
         Ok(())
     }
 
-    /// Runs with the lock file as a pipe, so that the session comes only when someone reads that.
+    /// Starts with the lock file as a pipe, so that the session comes only when someone reads that.
     #[cfg(target_os = "linux")]
-    fn start_late(
+    fn start_busy(
         state: &Path,
         project: &Path,
-        keys: &str,
-    ) -> Result<(Workspace, EditorView), Box<dyn std::error::Error>> {
+    ) -> Result<(Workspace, EditorView, PathBuf), Box<dyn std::error::Error>> {
         let entries = fs::read_dir(state)?.collect::<Result<Vec<_>, _>>()?;
         let mut paths = entries.iter().map(|entry| entry.path());
         let lock = paths.find(|path| path.extension().is_some_and(|name| name == "lock"));
@@ -3415,41 +3439,36 @@ mod tests {
         let mut workspace = start(state);
         let started = Instant::now();
         let view = open(&mut workspace, project);
+        assert!(started.elapsed() < Duration::from_secs(4));
         let expected = "changes are not protected: the disk is busy";
         assert!(view.message.contains(expected), "{}", view.message);
-        press(&mut workspace, KeyCode::Escape, "");
-        let mut view = press(&mut workspace, KeyCode::Text, keys);
-        if keys.starts_with(':') {
-            view = press(&mut workspace, KeyCode::Enter, "");
-            // Its colors are there, as for a file that was looked at.
-            while view.refresh_ms == REFRESH_MS {
-                view = poll(&mut workspace);
-            }
-        }
-        assert!(started.elapsed() < Duration::from_secs(4));
-        let _reader = fs::File::open(&lock)?;
-        // The session is there soon, but a key is still for the text on the screen.
+        Ok((workspace, view, lock))
+    }
+
+    /// Lets the session come, and gives its thread time to read it.
+    #[cfg(target_os = "linux")]
+    fn let_come(lock: &Path) -> TestResult {
+        let _reader = fs::File::open(lock)?;
         std::thread::sleep(Duration::from_millis(200));
-        let lines = view.panes[1].lines.clone();
-        if view.dirty {
-            press(&mut workspace, KeyCode::Text, "");
-        } else {
-            view = press(&mut workspace, KeyCode::Text, "l");
-            assert_eq!(view.panes[1].lines, lines);
-        }
-        for _ in 0..1_000 {
-            if workspace.store.is_some() && !workspace.stored.is_empty() {
+        fs::remove_file(lock)?;
+        fs::write(lock, "")?;
+        Ok(())
+    }
+
+    /// Asks for a view only when the last answer says so, as the window does, until the session
+    /// is there.
+    #[cfg(target_os = "linux")]
+    fn look(workspace: &mut Workspace, mut view: EditorView) -> EditorView {
+        for _ in 0..100 {
+            if !workspace.stored.is_empty() {
                 break;
             }
-            // No key, only what the window asks by itself.
-            assert!(view.refresh_ms > 0);
-            std::thread::sleep(Duration::from_millis(5));
-            view = poll(&mut workspace);
+            assert!(view.refresh_ms > 0, "nobody looks again: {view:?}");
+            std::thread::sleep(Duration::from_millis(view.refresh_ms.into()));
+            view = poll(workspace);
         }
         assert!(!workspace.stored.is_empty());
-        fs::remove_file(&lock)?;
-        fs::write(&lock, "")?;
-        Ok((workspace, view))
+        view
     }
 
     #[cfg(target_os = "linux")]
@@ -3464,15 +3483,36 @@ mod tests {
             }
         }
         // There was no session, so what is typed meanwhile is kept from then on.
-        let (workspace, _) = start_late(&state, &project, "ifirst")?;
+        let (mut workspace, _, lock) = start_busy(&state, &project)?;
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = press(&mut workspace, KeyCode::Text, "ifirst");
+        assert!(view.message.contains("not protected"), "{}", view.message);
+        let_come(&lock)?;
+        look(&mut workspace, view);
         drop(workspace);
         let mut workspace = start(&state);
         assert_eq!(open(&mut workspace, &project).panes[1].lines, ["first"]);
         drop(workspace);
 
-        // Nothing was typed, so the session is restored.
-        let (workspace, view) = start_late(&state, &project, "l")?;
-        assert_eq!(view.panes[1].lines, ["first"]);
+        // Nobody presses a key, and the session is restored.
+        let (mut workspace, view, lock) = start_busy(&state, &project)?;
+        let_come(&lock)?;
+        assert_eq!(look(&mut workspace, view).panes[1].lines, ["first"]);
+        drop(workspace);
+
+        // It does not come under the fingers of someone who is about to type.
+        let (mut workspace, _, lock) = start_busy(&state, &project)?;
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "i");
+        let_come(&lock)?;
+        for _ in 0..3 {
+            assert!(poll(&mut workspace).refresh_ms > 0);
+        }
+        assert!(workspace.store.is_none());
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = press(&mut workspace, KeyCode::Text, "l");
+        assert!(workspace.store.is_none(), "a key is for the text before");
+        assert_eq!(look(&mut workspace, view).panes[1].lines, ["first"]);
         drop(workspace);
 
         // Servers and colors know a document by its number and version. The restored text has
@@ -3485,7 +3525,16 @@ mod tests {
         command(&mut workspace, &line);
         press(&mut workspace, KeyCode::Text, "ddp");
         drop(workspace);
-        let (mut workspace, view) = start_late(&state, &project, &line)?;
+        let (mut workspace, _, lock) = start_busy(&state, &project)?;
+        press(&mut workspace, KeyCode::Escape, "");
+        command(&mut workspace, &line);
+        // Its colors are there, as for a file that was looked at.
+        let mut view = poll(&mut workspace);
+        while view.refresh_ms == REFRESH_MS {
+            view = poll(&mut workspace);
+        }
+        let_come(&lock)?;
+        let view = look(&mut workspace, view);
         assert_eq!(view.panes[1].lines[..2], ["// text", "fn a() {}"]);
         assert!(view.message.contains("came late"), "{}", view.message);
         let comment = |view: &EditorView| {
@@ -3506,9 +3555,15 @@ mod tests {
         drop(workspace);
 
         // Both texts stay, the one on the screen and the one that came too late.
-        let (workspace, view) = start_late(&state, &project, "isecond")?;
+        let (mut workspace, _, lock) = start_busy(&state, &project)?;
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "isecon");
+        let_come(&lock)?;
+        // The answer to the key that brings it says so.
+        let view = press(&mut workspace, KeyCode::Text, "d");
         assert_eq!(view.panes[1].lines, ["second"]);
         assert!(view.message.contains("came too late"), "{}", view.message);
+        look(&mut workspace, view.clone());
         drop(workspace);
         let kept = view.message.rsplit(" kept as ").next().ok_or("no name")?;
         let kept = kept.split(';').next().unwrap_or(kept);
