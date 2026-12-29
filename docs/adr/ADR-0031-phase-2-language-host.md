@@ -45,6 +45,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - Rename and format return edits for exact versions. The core applies all of them or none, and each document gets one undo node. Files that are not open get a tab first, so nothing is written without `:w`.
 - The host puts the last place first and names the length of the text, so the core can check that every edit fits before it applies the first.
 - A suggestion is a part of the insert session and its undo step. Suggestions with placeholders, or that need an import that the server only names later, are left out.
+- Links and `..` are resolved before a file counts as part of the workspace. Handlers for an opened file run after the edits.
 - Edits that overlap, leave the workspace, or create, rename, or delete files are refused.
 
 ### Use

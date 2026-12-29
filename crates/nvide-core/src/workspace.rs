@@ -1350,6 +1350,9 @@ impl Workspace {
             self.trusted = None;
             self.trust_explained = true;
             self.language = self.language.take().filter(|_| trust);
+            if let Some(git) = &mut self.git {
+                git.set_trusted(trust);
+            }
         }
         self.message = match result {
             Ok(path) if trust => format!("programs may run in {}", path.display()),
@@ -1486,12 +1489,28 @@ impl Workspace {
             let editor = Editor::default();
             window.tabs.push(Tab { document, editor });
         }
-        for &document in &opened {
+        let replaced = self.replace_in(files, &documents);
+        // Only now, because a handler can change the text that the edits were checked for.
+        for document in opened {
             self.raise_open(document);
         }
+        let count = replaced?;
+        Ok(match question {
+            Question::Format => "formatted".to_owned(),
+            _ if files.len() == 1 => format!("{count} changes"),
+            _ => format!("{count} changes in {} files; :wa saves them", files.len()),
+        })
+    }
+
+    /// Applies edits that were checked. Returns their number.
+    fn replace_in(
+        &mut self,
+        files: &[FileEdit],
+        documents: &[DocumentId],
+    ) -> Result<usize, String> {
         let options = self.config.options();
         let mut count = 0;
-        for (file, id) in files.iter().zip(documents) {
+        for (file, &id) in files.iter().zip(documents) {
             // The window with the cursor comes first, so its cursor moves with the text.
             let focused = self.focused;
             let mut windows: Vec<_> = self.windows.iter_mut().collect();
@@ -1508,11 +1527,7 @@ impl Workspace {
             applied.map_err(|error| format!("{}: {error}; undo the rest", file.path))?;
             count += file.edits.len();
         }
-        Ok(match question {
-            Question::Format => "formatted".to_owned(),
-            _ if files.len() == 1 => format!("{count} changes"),
-            _ => format!("{count} changes in {} files; :wa saves them", files.len()),
-        })
+        Ok(count)
     }
 
     /// Finds or opens a file and makes sure that its changes fit.
@@ -1522,8 +1537,14 @@ impl Workspace {
         opened: &mut Vec<DocumentId>,
     ) -> Result<DocumentId, String> {
         let path = Path::new(&file.path);
-        let root = std::path::absolute(&self.project).map_err(|error| error.to_string())?;
-        if !path.starts_with(root) {
+        let root = fs::canonicalize(&self.project).map_err(|error| error.to_string())?;
+        // Links and `..` can lead out of the project. A file that is new has only a directory.
+        let real =
+            fs::canonicalize(path).or_else(|error| match (path.parent(), path.file_name()) {
+                (Some(directory), Some(name)) => Ok(fs::canonicalize(directory)?.join(name)),
+                _ => Err(error),
+            });
+        if !real.is_ok_and(|real| real.starts_with(root)) {
             return Err(format!("{} is outside the project", file.path));
         }
         let Some((id, is_new)) = self.load(path) else {
@@ -1535,9 +1556,13 @@ impl Workspace {
         let same = self.documents.get(&id).is_some_and(|document| {
             let version = self.language.as_ref().and_then(|l| l.version(id));
             // A file that the servers do not have was read from the disk.
-            let same = version.map_or(file.version == 0 && !document.is_dirty(), |version| {
-                file.version == version
-            });
+            let same = match version {
+                Some(version) => file.version == version,
+                None => {
+                    let on_disk = matches!(document.changed_on_disk(), Ok(false));
+                    file.version == 0 && !document.is_dirty() && on_disk
+                }
+            };
             same && document.buffer().len_chars() as u64 == file.length
         });
         let mut next = file.length;
@@ -2703,6 +2728,71 @@ mod tests {
         assert_eq!(view.panes[1].lines, ["1 y"]);
         assert!(!command(&mut workspace, ":w").dirty);
         std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn edits_of_a_server_stay_in_the_project_and_go_before_handlers() -> TestResult {
+        let root = directory("workspace-edits")?;
+        let project = root.join("project");
+        fs::create_dir_all(&project)?;
+        fs::write(
+            root.join("init.lua"),
+            "nvide.autocmd('BufOpen', function(e) nvide.cmd('s/let/xlet/') end)",
+        )?;
+        for path in ["secret.txt", "project/a.txt", "project/b.txt"] {
+            fs::write(root.join(path), "let old = 1;\n")?;
+        }
+        let mut workspace = Workspace::new(Config::load(Some(root.clone())));
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        let rename = |path: &Path| FileEdit {
+            path: path.display().to_string(),
+            version: 0,
+            length: 13,
+            edits: vec![nvide_ipc::schema::TextEdit {
+                start: 4,
+                end: 7,
+                text: "new".to_owned(),
+            }],
+        };
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("secret.txt"), project.join("sub"))?;
+        let outside = [
+            project.join("../secret.txt"),
+            project.join("sub"),
+            project.join("sub/none"),
+        ];
+        for path in outside {
+            // All or nothing, so the file before it stays closed too.
+            let files = [rename(&project.join("a.txt")), rename(&path)];
+            let result = workspace.apply_files(Question::Rename, &files);
+            let refused = result.is_err_and(|reason| reason.contains("outside the project"));
+            assert!(refused, "{}", path.display());
+            assert_eq!(workspace.documents.len(), 1);
+        }
+
+        // Opening `a.txt` for the edits raises a handler, which changes the shown `b.txt`. That
+        // comes after the edits, which were made for the old text.
+        let path = project.join("b.txt");
+        command(&mut workspace, &format!(":e {}", path.display()));
+        press(&mut workspace, KeyCode::Text, "u");
+        let files = [rename(&path), rename(&project.join("a.txt"))];
+        workspace.apply_files(Question::Rename, &files)?;
+        let view = poll(&mut workspace);
+        assert_eq!(view.panes[1].lines[0], "xlet new = 1;");
+        command(&mut workspace, ":e!");
+        let view = press(&mut workspace, KeyCode::Text, "u");
+        assert_eq!(
+            (view.panes[1].lines[0].as_str(), view.dirty),
+            ("let old = 1;", false)
+        );
+
+        // A file without a server that changed on the disk is not what the server saw.
+        fs::write(project.join("b.txt"), "old let = 1;\n")?;
+        let files = [rename(&project.join("b.txt"))];
+        assert!(workspace.apply_files(Question::Rename, &files).is_err());
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
