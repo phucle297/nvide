@@ -304,15 +304,22 @@ pub(crate) fn write_atomically(
             "the path names no file",
         ));
     };
-    let mut temporary_name = std::ffi::OsString::from(".");
-    temporary_name.push(name);
-    temporary_name.push(format!(".nvide-{}.tmp", std::process::id()));
-    let temporary = directory.join(temporary_name);
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut attempt = 0;
+    let (temporary, mut file) = loop {
+        let mut temporary_name = std::ffi::OsString::from(".");
+        temporary_name.push(name);
+        temporary_name.push(format!(".nvide-{}-{attempt}.tmp", std::process::id()));
+        let temporary = directory.join(temporary_name);
+        let options = OpenOptions::new().write(true).create_new(true).clone();
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            // A killed core with the same number left it.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 9 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let result = (|| {
         // Before the content, so that nobody can read it who could not read the file.
         if let Some(permissions) = permissions {
@@ -568,9 +575,21 @@ mod tests {
         fs::write(&path, "one")?;
         let mut document = Document::open(&path)?;
         insert(&mut document, "x")?;
-        // Occupying the temporary name fails the save for every user, including root.
-        let blocker = directory.file(&format!(".a.txt.nvide-{}.tmp", std::process::id()));
-        fs::write(&blocker, "")?;
+        // One file that a killed editor left does not matter. Occupying every temporary name
+        // fails the save for every user, including root.
+        let blockers = (0..10).map(|number| {
+            directory.file(&format!(".a.txt.nvide-{}-{number}.tmp", std::process::id()))
+        });
+        let blockers: Vec<_> = blockers.collect();
+        let blocker = &blockers[0];
+        fs::write(blocker, "")?;
+        document.save(false, soon())?;
+        fs::write(&path, "one")?;
+        let mut document = Document::open(&path)?;
+        insert(&mut document, "x")?;
+        for blocker in &blockers {
+            fs::write(blocker, "")?;
+        }
         assert!(matches!(
             document.save(false, soon()),
             Err(DocumentError::Io { .. })
