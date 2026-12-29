@@ -282,6 +282,50 @@ fn no_answered_key_is_lost_whenever_the_core_is_killed() -> Result<(), Box<dyn E
 }
 
 #[test]
+fn a_ui_that_dies_during_a_key_loses_no_answered_text() -> Result<(), Box<dyn Error>> {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let state = directory.join(format!("state-lost-ui-{}", std::process::id()));
+    let mut kept = String::new();
+    // The core outlives the UI, or both end at about the same time.
+    for core_dies in [false, true, false, true, false] {
+        let endpoint = test_endpoint("lost-ui")?;
+        let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+        let mut child = core_command_with_state(&endpoint, directory, &state).spawn()?;
+        let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+        let view = view_until(&mut client, |_| true)?;
+        let text = view.panes[0].lines[0].clone();
+        // The key without an answer is there or not.
+        assert!(
+            [kept.clone(), format!("{kept}b")].contains(&text),
+            "{text:?} after {kept:?}"
+        );
+        press(&mut client, schema::KeyCode::Text, "Aa", false)?;
+        press(&mut client, schema::KeyCode::Escape, "", false)?;
+        kept = format!("{text}a");
+        // The deadline is over before the answer is read, and then the UI is gone.
+        let key = schema::KeyRequest {
+            trace_id: 1,
+            size: SIZE,
+            code: schema::KeyCode::Text,
+            text: "Ab".to_owned(),
+            ctrl: false,
+        };
+        let soon = std::time::Instant::now() + Duration::from_micros(200);
+        // It can also be answered in time, which `kept` must know.
+        if client.key_before(&key, soon).is_ok() {
+            kept.push('b');
+        }
+        drop(client);
+        if core_dies {
+            child.kill()?;
+        }
+        child.wait()?;
+    }
+    std::fs::remove_dir_all(state)?;
+    Ok(())
+}
+
+#[test]
 fn a_terminal_that_cannot_start_is_reported() -> Result<(), Box<dyn Error>> {
     let endpoint = test_endpoint("no-terminal")?;
     let listener = nvide_ipc::LocalListener::bind(&endpoint)?;

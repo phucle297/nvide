@@ -150,6 +150,30 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     assert_eq!(view.panes[1].lines[0], "far", "{}", view.message);
     assert!(!view.dirty);
 
+    // Losing the host costs one answer and no text, and the next request starts it again.
+    #[cfg(unix)]
+    {
+        press(&mut client, KeyCode::Text, "ofar", false)?;
+        press(&mut client, KeyCode::Escape, "", false)?;
+        let core = child.id().to_string();
+        let killed = Command::new("pkill")
+            .args(["-9", "-P", &core, "nvide-git"])
+            .status()?;
+        assert!(killed.success());
+        press(&mut client, KeyCode::Text, "w", true)?;
+        press(&mut client, KeyCode::Text, "jr", false)?;
+        let view = view_until(&mut client, |view| {
+            list(view).lines.concat().contains("no Git")
+        })?;
+        assert_eq!(view.panes[1].lines[..2], ["far", "far"]);
+        press(&mut client, KeyCode::Text, "r", false)?;
+        view_until(&mut client, |view| {
+            list(view).header.starts_with(" changes on main")
+        })?;
+        press(&mut client, KeyCode::Text, "w", true)?;
+        press(&mut client, KeyCode::Text, "ku", false)?;
+    }
+
     let view = {
         press(&mut client, KeyCode::Text, ":git", false)?;
         press(&mut client, KeyCode::Enter, "", false)?
