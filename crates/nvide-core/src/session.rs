@@ -94,9 +94,10 @@ pub struct Store {
     next: Option<Next>,
     /// How long to wait for the next file when there is no other.
     until: Instant,
-    /// Files that the current one replaces.
+    /// Files that the current one replaces, the oldest first.
     old: Vec<PathBuf>,
-    removed: Option<Receiver<io::Result<()>>>,
+    /// The end of the last removal, with what is left of it.
+    removed: Option<Receiver<Vec<PathBuf>>>,
     /// What to rename before the next file is created, because it is not to be replaced.
     aside: Vec<(PathBuf, PathBuf)>,
 }
@@ -430,25 +431,35 @@ impl Store {
         self.next.take_if(|next| matches!(next, Next::Ready(..)))
     }
 
-    /// Removes the replaced files after the current one is safe on the disk.
+    /// Removes the replaced files after the current one is safe on the disk. Older files go first,
+    /// also those of an earlier call, because the newest one that is left is the session.
     fn remove_old(&mut self) -> io::Result<()> {
         if self.old.is_empty() {
             return Ok(());
         }
         let file = self.file.as_ref().map(fs::File::try_clone).transpose()?;
-        let old = std::mem::take(&mut self.old);
-        self.removed = Some(in_background(move || {
-            if let Some(file) = file {
-                file.sync_all()?;
-            }
-            for path in old {
-                match fs::remove_file(path) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                    _ => {}
-                }
-            }
+        let before = self.removed.take();
+        let new = std::mem::take(&mut self.old);
+        let (send, removed) = mpsc::channel();
+        in_background(move || {
+            let mut old = before
+                .and_then(|before| before.recv().ok())
+                .unwrap_or_default();
+            old.extend(new);
+            let is_safe = file.map_or(Ok(()), |file| file.sync_all()).is_ok();
+            let is_gone = |path: &PathBuf| match fs::remove_file(path) {
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+                Ok(()) => true,
+            };
+            let gone = old
+                .iter()
+                .take_while(|path| is_safe && is_gone(path))
+                .count();
+            // Nobody listens after the end.
+            let _ = send.send(old.split_off(gone));
             Ok(())
-        })?);
+        })?;
+        self.removed = Some(removed);
         Ok(())
     }
 
@@ -470,15 +481,14 @@ impl Store {
                 self.write(session)?;
             }
         } else {
-            self.file = None;
             self.old.push(self.numbered_path(self.number));
             self.remove_old()?;
         }
-        // What is late is older than the file in use, or has no unsaved text.
-        let removed = self.removed.as_ref();
-        removed
-            .and_then(|removed| wait(removed, until))
-            .unwrap_or(Ok(()))
+        // What is late is older than this session, which has no discarded text.
+        if let Some(removed) = &self.removed {
+            let _ = removed.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        Ok(())
     }
 }
 
@@ -1235,6 +1245,7 @@ mod tests {
         assert!(only(&store, &store.numbered_path(100))?);
 
         // A normal end leaves one short file without what was discarded.
+        store.write(&with_text(&long))?;
         store.finish(&with_text("kept"), true)?;
         let store = directory.open()?;
         let files = store.numbered()?;
@@ -1294,6 +1305,12 @@ mod tests {
             }
             store.write(&found)?;
             assert!(only(&store, &store.numbered_path(store.number))?);
+            for _ in 0..1_000 {
+                if !store.first_log().exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             assert!(!store.first_log().exists());
             drop(store);
             assert_eq!(directory.found()?, Some(found));
@@ -1327,9 +1344,54 @@ mod tests {
                 assert_eq!(found_again(&mut store)?, Some(with_text("last")), "{begun}");
             }
             store.write(&with_text("last"))?;
+            store.append(&[(4, vec![insert(0, "e")])])?;
+            // The older one can stay for a while, and does not count any more.
             assert!(only(&store, &store.numbered_path(3))?);
+            fs::write(&store.base, &first)?;
+            thread::sleep(Duration::from_millis(20));
+            store.append(&[(4, vec![insert(0, "h")])])?;
+            assert_eq!(found_again(&mut store)?, Some(with_text("helast")));
+            store.write(&with_text("last"))?;
             assert_eq!(found_again(&mut store)?, Some(with_text("last")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_text_does_not_come_back_when_an_earlier_removal_is_late() -> TestResult {
+        for is_in_time in [false, true] {
+            let directory = Sessions::new(&format!("discard-{is_in_time}"))?;
+            let mut store = directory.open()?;
+            store.write(&with_text("discarded"))?;
+            let older = store.numbered_path(1);
+            fs::copy(&older, store.numbered_path(2))?;
+            assert_eq!(found_again(&mut store)?, Some(with_text("discarded")));
+            // The disk still works on the older file, or could not remove it.
+            store.old.clear();
+            let (send, removed) = mpsc::channel();
+            store.removed = Some(removed);
+            if is_in_time {
+                send.send(vec![older])?;
+            }
+            store.finish(&with_text("saved"), false)?;
+            let expected = (!is_in_time).then(|| with_text("saved"));
+            assert_eq!(directory.found()?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_replaced() -> TestResult {
+        let directory = Sessions::new("unwritable")?;
+        let mut store = directory.open()?;
+        store.write(&session())?;
+        store.file = Some(fs::File::open(store.numbered_path(1))?);
+        let edits = [(4, vec![insert(0, "e")])];
+        assert!(store.append(&edits).is_err());
+        assert!(store.append(&edits).is_err(), "half a record may be there");
+        store.write(&with_text("all"))?;
+        store.append(&edits)?;
+        assert_eq!(found_again(&mut store)?, Some(with_text("eall")));
         Ok(())
     }
 

@@ -3339,6 +3339,50 @@ mod tests {
         Ok(())
     }
 
+    /// Looks as the window does without a key, for longer than two timed snapshots.
+    #[cfg(unix)]
+    fn wait_and_poll(workspace: &mut Workspace) {
+        let started = Instant::now();
+        while started.elapsed() < 2 * STORE_AFTER_IDLE + Duration::from_millis(300) {
+            assert!(poll(workspace).refresh_ms > 0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_snapshots_wait_while_the_disk_creates_no_file() -> TestResult {
+        let (state, project) = project("session-growth")?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        let entries = fs::read_dir(&state)?.collect::<Result<Vec<_>, _>>()?;
+        let mut paths = entries.iter().map(|entry| entry.path());
+        let file = paths.find(|path| path.extension().is_some_and(|name| name == "1"));
+        let file = file.ok_or("no session file")?;
+        let next = file.with_extension("2");
+        let made = std::process::Command::new("mkfifo").arg(next).status()?;
+        assert!(made.success());
+        press(&mut workspace, KeyCode::Text, "ix");
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "xuu");
+        // Long enough to be replaced, which the pipe holds up.
+        while !workspace.store.as_mut().is_some_and(Store::is_waiting) {
+            press(&mut workspace, KeyCode::Text, "99999p");
+            press(&mut workspace, KeyCode::Text, "u");
+        }
+        press(&mut workspace, KeyCode::Text, "99999p");
+        press(&mut workspace, KeyCode::Text, "0iz");
+        let before = fs::metadata(&file)?.len();
+        wait_and_poll(&mut workspace);
+        assert_eq!(fs::metadata(&file)?.len(), before);
+        drop(workspace);
+        let view = open(&mut start(&state), &project);
+        assert!(view.dirty, "{view:?}");
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
     /// Runs with the lock file as a pipe, so that the session comes only when someone reads that.
     #[cfg(target_os = "linux")]
     fn start_late(
@@ -3449,6 +3493,7 @@ mod tests {
 
         // The disk goes on, and the next look stores the session without a key.
         assert!(workspace.stored.is_empty());
+        wait_and_poll(&mut workspace);
         let reader = fs::File::open(&file)?;
         for _ in 0..1_000 {
             if !workspace.stored.is_empty() {
