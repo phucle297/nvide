@@ -1,6 +1,6 @@
 # ADR-0029: Phase 2 recovery log
 
-- Status: PROPOSED — IMPLEMENTATION AUTHORIZED BY OWNER, INDEPENDENT REVIEW PENDING
+- Status: Accepted
 - Owner: Core owner
 - Approval required: ADR acceptance rule: tech lead plus one reviewer
 - Prepared-by principals: `agent:claude-code`
@@ -66,5 +66,5 @@ The work for a key is proportional to its edit. Recovery reads at most the unsav
 
 | Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
 | --- | --- | --- | --- | --- | --- |
-| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
-| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Tech lead | `agent:claude-code/phase2-lead-review` | AGREE | 2026-12-29 | `d73a565b95d6713ce9d0fbb4cde23f71dc52e23e` | [`docs/reviews/d73a565-phase2-lead.md`](../reviews/d73a565-phase2-lead.md) |
+| Independent reviewer | `agent:claude-code/phase2-independent-review` | AGREE | 2026-12-29 | `d73a565b95d6713ce9d0fbb4cde23f71dc52e23e` | [`docs/reviews/d73a565-phase2-independent.md`](../reviews/d73a565-phase2-independent.md) |
