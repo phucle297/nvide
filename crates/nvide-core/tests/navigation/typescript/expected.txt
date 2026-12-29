@@ -92,6 +92,7 @@ rename renamed: a field in every file
 at src/square.ts: ^side: number;
 line src/main.ts: const side = second.renamed;
 line src/square.ts: renamed: number;
+line src/square.ts: this.renamed = side;
 line src/square.ts: return this.renamed * this.renamed;
 
 format: a file

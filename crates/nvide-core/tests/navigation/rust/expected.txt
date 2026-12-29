@@ -99,6 +99,7 @@ rename renamed: a field in every file
 at src/shapes/square.rs: pub ^side
 line src/main.rs: let side = second.renamed;
 line src/shapes/square.rs: pub renamed: u32,
+line src/shapes/square.rs: Self { renamed }
 line src/shapes/square.rs: self.renamed * self.renamed
 
 format: a file
