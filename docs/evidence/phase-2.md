@@ -6,6 +6,21 @@ Prepared-by principals: `agent:claude-code`
 
 On 2026-12-28 the project owner directed implementation to start before the Phase 1 exit gates close. Phase 1 stays open. No reviewer has judged anything here.
 
+Everything below runs with the first command on Windows x64, macOS arm64, macOS x64, and Linux x64 in [`ci.yml`](../../.github/workflows/ci.yml), and the navigation tests with the second one on Linux x64. A row passed in the CI run that it names, which also has the date.
+
+```bash
+cargo test --workspace --all-targets --all-features --locked
+cargo test --locked -p nvide-core --test navigation -- --ignored
+```
+
+| Work package | Requirements |
+| --- | --- |
+| `P2-A1` | `P2-R7` and the marks of `P2-R3` |
+| `P2-A2` | `P2-R1`, `P2-R2`, `P2-R3` |
+| `P2-A3` | `P2-R4`, `P2-R5` |
+| `P2-A4` | `P2-R6` and the palette of `P2-R3` |
+| `P2-A5` | `P2-E2`, `P2-E5` |
+
 | Requirement | Evidence | Commit | CI run | Reviewer |
 | --- | --- | --- | --- | --- |
 | `P2-R1` | [`host.rs`](../../crates/nvide-lang/tests/host.rs) runs the host against a server process that crashes, hangs, sends garbage, and never starts, and checks the text it knows after a restart. [`language.rs`](../../crates/nvide-core/tests/language.rs) does the same through a core and kills the host. `questions_get_one_answer_or_a_reason` covers cancellation. Contract: [ADR-0031](../adr/ADR-0031-phase-2-language-host.md) | `f47d9f4` | [52246177529](https://github.com/phucle297/nvide/actions/runs/52246177529) | PENDING |
@@ -24,17 +39,51 @@ On 2026-12-28 the project owner directed implementation to start before the Phas
 | Case | Evidence |
 | --- | --- |
 | Forced restart, full resync | `a_restarted_server_knows_the_current_text` in [`host.rs`](../../crates/nvide-lang/tests/host.rs); [`language.rs`](../../crates/nvide-core/tests/language.rs) for a server and for the host |
-| Budget exhaustion | `a_server_that_keeps_ending_stays_off` |
+| Budget exhaustion | `a_server_that_keeps_ending_stays_off` for a server, `a_language_host_that_keeps_ending_stays_off` for the host |
 | Cancellation | `questions_get_one_answer_or_a_reason` |
 | Version mismatch | `core_process_enforces_version_handshake` in [`lifecycle.rs`](../../crates/nvide-core/tests/lifecycle.rs) |
-| Stale results | `late_diagnostics_land_in_the_current_text` in [`language.rs`](../../crates/nvide-core/src/language.rs) |
+| Stale results | `old_answers_are_dropped_and_a_server_that_ends_keeps_the_problems_of_others` and `late_diagnostics_land_in_the_current_text` in [`language.rs`](../../crates/nvide-core/src/language.rs) |
 | Malformed results | `messages_survive_the_wire_and_a_bad_body_does_not_end_the_stream` in [`message.rs`](../../crates/nvide-lang/src/message.rs), `edits_fit_together_or_are_refused` |
-| Several servers | Cannot conflict: ADR-0031 allows one server for each language |
+| Several servers | ADR-0031 allows one server for each language. `a_server_that_ends_takes_back_only_its_own_problems` in [`host.rs`](../../crates/nvide-lang/tests/host.rs) runs two |
+
+## Exit gate `P2-E3`
+
+| Case | Evidence |
+| --- | --- |
+| Untrusted reads | `a_repository_runs_no_program_before_it_is_trusted` in [`repository.rs`](../../crates/nvide-git/tests/repository.rs) |
+| Blocked writes and hooks; on Linux and macOS also trust that is withdrawn during a write | `the_changed_files_are_listed_and_follow_a_save` in [`git.rs`](../../crates/nvide-core/tests/git.rs) |
+| Hunks, lines, commit, push, pull, and their errors | The other tests of `repository.rs` |
+| The right repository | `writes_go_to_the_repository_that_is_shown` in `git.rs` |
+
+## Exit gate `P2-E4`
+
+| Case | Evidence |
+| --- | --- |
+| Eight grammars | `rust_matches_its_golden_styles`, `lua_matches_its_golden_styles`, and `samples_match_their_golden_styles` in [`nvide-syntax`](../../crates/nvide-syntax/src/lib.rs) |
+| Hostile text | `hostile_text_gets_no_more_time_than_allowed` |
+| Ignores, links, binaries | `matches_come_in_order_and_ignored_binary_and_linked_files_are_left_out` in [`nvide-search`](../../crates/nvide-search/src/lib.rs) |
+| Permissions | `unreadable_files_do_not_stop_the_search` |
+| Cancellation | `a_search_stops_at_its_limit_and_when_nobody_listens` |
+| Streaming | `matches_arrive_while_the_search_still_reads` |
+
+## Exit gate `P2-E5`
+
+| Case | Evidence |
+| --- | --- |
+| Core killed before and after answers | `no_answered_key_is_lost_whenever_the_core_is_killed` in [`lifecycle.rs`](../../crates/nvide-core/tests/lifecycle.rs) |
+| UI lost before and after an answer, alone and with the core | `a_ui_that_dies_during_a_key_loses_no_answered_text` |
+| Terminal host | `losing_the_terminal_host_leaves_the_editor_usable` |
+| Language host, idle and with a question open | [`language.rs`](../../crates/nvide-core/tests/language.rs), Linux and macOS |
+| Git host, idle and during a commit | [`git.rs`](../../crates/nvide-core/tests/git.rs), Linux and macOS |
+| Damaged log and the report | `a_log_gives_back_every_whole_record_and_no_damage_goes_unnoticed` and `one_editor_holds_a_session_and_a_damaged_file_is_kept` in [`session.rs`](../../crates/nvide-core/src/session.rs), `a_damaged_log_is_reported_and_text_that_reached_the_file_is_saved` in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs) |
+| External conflicts | `unsaved_text_survives_a_crash_and_never_overwrites_a_newer_file` in `workspace.rs` |
 
 ## Open points for reviewers
 
 - P2.1, P2.2, and ADR-0029 to ADR-0032 are PROPOSED. The owner authorized implementation before review; that is not a verdict.
 - Phase 1 has not exited. Its 14 days of use and its cold starts need a person.
 - On 2026-12-28 `no_answered_key_is_lost_whenever_the_core_is_killed` timed out twice on a development machine right after a build, at least once at the first request to a restarted core. It passed 37 times in a row after that. A disk that was still busy with the build would explain it, but that is not proven.
-- No test kills the language or Git host on Windows.
+- No test kills the language or Git host on Windows. Links and unreadable files are also tested only on Linux and macOS.
+- No test uses a credential helper, signing, or SSH.
+- A search does not see the unsaved text of a file that was opened under a path with `..`.
 - `Cmd-Shift-P` has only been tested in code, not on a Mac.
