@@ -494,12 +494,12 @@ impl Store {
 }
 
 /// Does `work` on another thread, which can take as long as the disk wants.
-fn in_background<T: Send + 'static>(
+pub fn in_background<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<Receiver<io::Result<T>>> {
     let (send, answer) = mpsc::channel();
     thread::Builder::new()
-        .name("nvide-session".to_owned())
+        .name("nvide-disk".to_owned())
         .spawn(move || {
             // Nobody listens once it does not matter any more.
             let _ = send.send(work());

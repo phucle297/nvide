@@ -323,6 +323,11 @@ impl Editor {
         self.pending.operator.is_some() || self.pending.g
     }
 
+    /// Whether the keys so far, also a count, wait for more.
+    pub fn is_begun(&self) -> bool {
+        !self.pending.keys.is_empty()
+    }
+
     /// The primary cursor's line and column in the document, from 1.
     pub fn position(&self) -> (usize, usize) {
         let head = self.cursors[0].head;

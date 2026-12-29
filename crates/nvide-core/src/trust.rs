@@ -1,7 +1,7 @@
 //! Which directories the user lets run programs (ADR-0031).
 
 use crate::{
-    document::write_atomically,
+    document::Replacement,
     session::{create_private, put, Values},
 };
 use nvide_ipc::FileLock;
@@ -49,7 +49,7 @@ pub fn set(state: &Path, project: &Path, trust: bool) -> io::Result<PathBuf> {
             path.ok_or_else(|| io::Error::other("the path is not UTF-8"))?,
         );
     }
-    write_atomically(&state.join(FILE), text.as_bytes(), None)?;
+    Replacement::write(&state.join(FILE), text.as_bytes())?.replace()?;
     Ok(project)
 }
 

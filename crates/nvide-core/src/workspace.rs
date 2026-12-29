@@ -152,6 +152,8 @@ pub struct Workspace {
     area: Rect,
     /// When this request stops waiting for the disk.
     disk_deadline: Instant,
+    /// Documents that were saved late, until their `BufWritePost`.
+    saved: Vec<DocumentId>,
     next_id: usize,
     exit: bool,
     /// Where sessions are kept, until the first request tells which one is ours.
@@ -207,6 +209,7 @@ impl Default for Workspace {
             message: String::new(),
             area: Rect::default(),
             disk_deadline: Instant::now(),
+            saved: Vec::new(),
             next_id: 1,
             exit: false,
             sessions: None,
@@ -485,16 +488,20 @@ impl Workspace {
                 force,
                 then_close,
             } => match self.save(path.as_deref(), force) {
+                Ok(()) if self.is_saving() => {
+                    let id = self.tab().document;
+                    let path = self.documents.get(&id).and_then(Document::being_saved);
+                    let path = path.map(|(path, ..)| path.display().to_string());
+                    let path = path.unwrap_or_default();
+                    self.report(&format!("the disk is slow and still writing {path}"));
+                }
                 Ok(()) if then_close => self.close_tab(false),
                 Ok(()) => {
                     let id = self.tab().document;
                     let document = self.documents.get(&id);
                     let path = document.and_then(Document::path);
                     let path = path.map(|path| path.display().to_string());
-                    let mut message = format!("saved {}", path.unwrap_or_default());
-                    if document.is_some_and(Document::is_unconfirmed) {
-                        message.push_str("; the disk is slow and still writing");
-                    }
+                    let message = format!("saved {}", path.unwrap_or_default());
                     self.edit(|editor, _| editor.set_message(message));
                 }
                 Err(problem) => self.report(&format!("not saved: {problem}")),
@@ -779,7 +786,14 @@ impl Workspace {
 
     /// Discards changes and reads the file again.
     fn reload(&mut self) {
+        if !self.hear_saves() {
+            return;
+        }
         let id = self.tab().document;
+        if self.is_saving() {
+            self.report(&DocumentError::StillSaving.to_string());
+            return;
+        }
         let path = self.documents.get(&id).and_then(Document::path);
         match path.map(Path::to_owned) {
             Some(path) => self.reload_from(id, &path),
@@ -862,16 +876,26 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, force: bool) {
+        // Who discards text must know that it was not saved.
+        if !self.hear_saves() {
+            return;
+        }
         let document = self.tab().document;
+        let is_last = self.windows.len() == 1 && self.window().tabs.len() == 1;
+        if self.is_saving() && self.uses(document) == 1 && !(force && is_last) {
+            let leave = if is_last { ":q!" } else { ":qa!" };
+            self.report_saving(leave);
+            return;
+        }
         let dirty = self
             .documents
             .get(&document)
             .is_some_and(Document::is_dirty);
         if dirty && !force && self.uses(document) == 1 {
-            self.message = "unsaved changes; :w saves, :q! discards".to_owned();
+            self.report("unsaved changes; :w saves, :q! discards");
             return;
         }
-        if self.windows.len() == 1 && self.window().tabs.len() == 1 {
+        if is_last {
             self.leave_session();
         }
         let window = self.window_mut();
@@ -902,13 +926,20 @@ impl Workspace {
     }
 
     fn close_all(&mut self, force: bool) {
+        if !self.hear_saves() {
+            return;
+        }
+        if !force && self.documents.values().any(Document::is_saving) {
+            self.report_saving(":qa!");
+            return;
+        }
         let dirty = self.documents.values().find(|d| d.is_dirty());
         match dirty {
             Some(document) if !force => {
-                self.message = format!(
+                self.report(&format!(
                     "unsaved changes in {}; :wa saves, :qa! discards",
                     title(document)
-                );
+                ));
             }
             _ => {
                 self.leave_session();
@@ -925,8 +956,94 @@ impl Workspace {
         }
     }
 
-    /// Saves the focused document with its events.
+    fn is_saving(&self) -> bool {
+        let document = self.documents.get(&self.tab().document);
+        document.is_some_and(Document::is_saving)
+    }
+
+    /// Says why NVide stays, and what the command `leave` would do now.
+    fn report_saving(&mut self, leave: &str) {
+        let what = if self.store.is_some() {
+            "leaves and keeps the text for the next start"
+        } else {
+            "leaves and can lose the text"
+        };
+        let problem = DocumentError::StillSaving;
+        self.report(&format!("{problem}; {leave} {what}"));
+    }
+
+    /// Looks whether the disk finished the saves that nobody waits for. Returns whether none of
+    /// them failed.
+    fn hear_saves(&mut self) -> bool {
+        let mut reports = Vec::new();
+        let mut all_saved = true;
+        for (id, document) in &mut self.documents {
+            match document.finish_save(Instant::now()) {
+                Some(Ok(())) => {
+                    self.saved.push(*id);
+                    let path = document.path().map(|path| path.display().to_string());
+                    reports.push(format!("saved {}", path.unwrap_or_default()));
+                }
+                Some(Err(error)) => {
+                    all_saved = false;
+                    reports.push(format!("not saved: {}: {error}", title(document)));
+                }
+                None => {}
+            }
+        }
+        for report in &reports {
+            self.report(report);
+            self.note_changes();
+        }
+        if !self.is_between_commands() {
+            return all_saved;
+        }
+        for id in std::mem::take(&mut self.saved) {
+            let path = self.documents.get(&id).and_then(Document::path);
+            let path = path.map(Path::to_owned);
+            self.show_for(id, |workspace| workspace.after_save(id, path));
+        }
+        all_saved
+    }
+
+    fn after_save(&mut self, id: DocumentId, path: Option<PathBuf>) {
+        self.raise_for(Event::BufWritePost, id, path);
+        if self.places_shown && self.git_listed {
+            self.reread_git();
+        }
+    }
+
+    /// Handlers act on the focused file, so this shows the document while `work` runs.
+    fn show_for<T>(&mut self, id: DocumentId, work: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let (focused, focus) = (self.focused, self.focus);
+        let (window, tab, active) = self.windows.iter().find_map(|(window, content)| {
+            let tab = content.tabs.iter().position(|tab| tab.document == id)?;
+            Some((*window, tab, content.active))
+        })?;
+        self.focused = window;
+        self.window_mut().active = tab;
+        let result = work(self);
+        if let Some(content) = self.windows.get_mut(&window) {
+            content.active = active.min(content.tabs.len() - 1);
+        }
+        if self.windows.contains_key(&focused) {
+            self.focused = focused;
+        }
+        self.focus = focus;
+        Some(result)
+    }
+
+    /// Whether the next key begins something new, so what comes from outside splits nothing.
+    fn is_between_commands(&self) -> bool {
+        let editor = &self.tab().editor;
+        let has_begun = editor.mode() != Mode::Normal || editor.is_begun();
+        !has_begun && !self.choosing_window && self.held.is_empty() && self.palette.is_none()
+    }
+
+    /// Saves the focused document with its events. `is_saving` tells whether the disk is late.
     fn save(&mut self, path: Option<&Path>, force: bool) -> Result<(), String> {
+        // It can have finished the last one.
+        self.hear_saves();
         let id = self.tab().document;
         let own = self.documents.get(&id).and_then(Document::path);
         let target = path.or(own).map(Path::to_owned);
@@ -942,9 +1059,8 @@ impl Workspace {
         let until = self.disk_deadline;
         self.edit(|editor, _| editor.save(path, force, until))
             .map_err(|error| error.to_string())?;
-        self.raise_for(Event::BufWritePost, id, target);
-        if self.places_shown && self.git_listed {
-            self.reread_git();
+        if !self.is_saving() {
+            self.after_save(id, target);
         }
         Ok(())
     }
@@ -953,6 +1069,12 @@ impl Workspace {
         let (saved, failures) = self.save_documents(|_| true);
         if failures.is_empty() {
             self.report(&format!("saved {saved} files"));
+            let saving = self.documents.values().filter(|d| d.is_saving());
+            let saving: Vec<_> = saving.map(title).collect();
+            if !saving.is_empty() {
+                let names = saving.join(", ");
+                self.report(&format!("the disk is slow and still writing {names}"));
+            }
         } else {
             self.report(&format!("not saved: {}", failures.join("; ")));
         }
@@ -961,7 +1083,6 @@ impl Workspace {
     /// Saves the changed documents that `wanted` accepts. Returns the number and the failures.
     fn save_documents(&mut self, wanted: impl Fn(&Document) -> bool) -> (usize, Vec<String>) {
         let (mut saved, mut failures) = (0, Vec::new());
-        let (focused, focus) = (self.focused, self.focus);
         let dirty: Vec<DocumentId> = self
             .documents
             .iter()
@@ -969,31 +1090,18 @@ impl Workspace {
             .map(|(id, _)| *id)
             .collect();
         for id in dirty {
-            // Handlers act on the focused file, so show each one while it is saved.
-            let shown = self.windows.iter().find_map(|(window, content)| {
-                let tab = content.tabs.iter().position(|tab| tab.document == id)?;
-                Some((*window, tab, content.active))
-            });
-            let Some((window, tab, active)) = shown else {
-                continue;
-            };
-            self.focused = window;
-            self.window_mut().active = tab;
-            match self.save(None, false) {
-                Ok(()) => saved += 1,
-                Err(problem) => {
+            match self.show_for(id, |workspace| {
+                let result = workspace.save(None, false);
+                (result, workspace.is_saving())
+            }) {
+                Some((Ok(()), is_saving)) => saved += usize::from(!is_saving),
+                Some((Err(problem), _)) => {
                     let name = self.documents.get(&id).map(title).unwrap_or_default();
                     failures.push(format!("{name}: {problem}"));
                 }
-            }
-            if let Some(content) = self.windows.get_mut(&window) {
-                content.active = active.min(content.tabs.len() - 1);
+                None => {}
             }
         }
-        if self.windows.contains_key(&focused) {
-            self.focused = focused;
-        }
-        self.focus = focus;
         (saved, failures)
     }
 
@@ -1155,9 +1263,18 @@ impl Workspace {
         }
     }
 
-    /// Describes the workspace. `discard` leaves out text that was never saved.
+    /// Describes the workspace. `discard` leaves out text that nobody saved.
     fn session(&self, discard: bool) -> Session {
         let documents = self.documents.iter().map(|(id, document)| {
+            if let Some((path, text, on_disk)) = document.being_saved().filter(|_| discard) {
+                // `:w` asked to keep this text, and the disk has not taken it yet.
+                let text = text.to_owned();
+                let saved = SavedDocument {
+                    path: Some(path.to_owned()),
+                    unsaved: Some(Unsaved { text, on_disk }),
+                };
+                return (*id, saved);
+            }
             let keep = document.is_dirty() && !discard;
             let saved = SavedDocument {
                 path: document.path().map(Path::to_owned),
@@ -1277,8 +1394,9 @@ impl Workspace {
     fn leave_session(&mut self) {
         self.unstored = None;
         let session = self.session(true);
+        let keep = self.keep_session || self.documents.values().any(Document::is_saving);
         let store = self.store.take();
-        let result = store.map(|store| store.finish(&session, self.keep_session));
+        let result = store.map(|store| store.finish(&session, keep));
         if let Some(Err(error)) = result {
             eprintln!("nvide-core: session not stored: {error}");
         }
@@ -1308,7 +1426,9 @@ impl Workspace {
     fn autosave_due(&self) -> Option<Instant> {
         let (wait, editor) = (self.config.options().autosave, &self.tab().editor);
         let ready = wait > 0 && editor.mode() == Mode::Normal && !editor.is_mid_command();
-        let since = self.unsaved_since.filter(|_| ready)?;
+        // A save that still runs would refuse the next one.
+        let is_saving = self.documents.values().any(Document::is_saving);
+        let since = self.unsaved_since.filter(|_| ready && !is_saving)?;
         Some(since + Duration::from_millis(wait))
     }
 
@@ -1319,18 +1439,7 @@ impl Workspace {
             return;
         }
         let now = Instant::now();
-        let late: Vec<String> = self
-            .documents
-            .values_mut()
-            .filter_map(|document| {
-                let error = document.late_failure()?;
-                Some(format!("{}: {error}", title(document)))
-            })
-            .collect();
-        if !late.is_empty() {
-            self.report(&format!("not saved: {}", late.join("; ")));
-            self.note_changes();
-        }
+        self.hear_saves();
         if self.autosave_due().is_some_and(|due| due <= now) {
             // One try for each change. A file that changed on disk is reported, not overwritten.
             self.unsaved_since = None;
@@ -1357,8 +1466,8 @@ impl Workspace {
             return None;
         }
         let now = Instant::now();
-        let unconfirmed = self.documents.values().any(Document::is_unconfirmed);
-        let recheck = unconfirmed.then(|| now + DISK_RECHECK);
+        let is_saving = self.documents.values().any(Document::is_saving);
+        let recheck = is_saving.then(|| now + DISK_RECHECK);
         let next = [self.autosave_due(), self.store_due(), recheck];
         let next = next.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(now))
@@ -3679,6 +3788,143 @@ mod tests {
             (view.line, view.dirty, view.message.as_str()),
             (1, false, "")
         );
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    /// Replaces a file by a pipe, which holds a forced save up until someone reads it.
+    #[cfg(unix)]
+    fn block(path: &Path) -> TestResult {
+        let _ = fs::remove_file(path);
+        let made = std::process::Command::new("mkfifo").arg(path).status()?;
+        assert!(made.success());
+        Ok(())
+    }
+
+    /// Asks for views as the window does until no document is being saved.
+    #[cfg(unix)]
+    fn wait_for_save(workspace: &mut Workspace, mut view: EditorView) -> EditorView {
+        for _ in 0..100 {
+            if !workspace.documents.values().any(Document::is_saving) {
+                break;
+            }
+            assert!(view.refresh_ms > 0, "nobody looks again: {view:?}");
+            std::thread::sleep(Duration::from_millis(view.refresh_ms.into()));
+            view = poll(workspace);
+        }
+        assert!(!workspace.documents.values().any(Document::is_saving));
+        view
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_save_is_reported_and_finished_later() -> TestResult {
+        let (state, project) = project("slow-save")?;
+        let config = state.with_file_name("config");
+        fs::create_dir_all(&config)?;
+        let handler = "nvide.autocmd('BufWritePost', function(e) print('wrote it') end)";
+        fs::write(config.join("init.lua"), handler)?;
+        let path = project.join("a.txt");
+        let mut workspace = Workspace::new(Config::load(Some(config)));
+        open(&mut workspace, &path);
+        press(&mut workspace, KeyCode::Text, "x");
+        block(&path)?;
+        let started = Instant::now();
+        // `:wq`, which has no form that overwrites a pipe.
+        workspace.disk_deadline = started + DISK_PATIENCE;
+        workspace.run(Effect::Save {
+            path: None,
+            force: true,
+            then_close: true,
+        });
+        let view = poll(&mut workspace);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(view.dirty && !view.exit, "{view:?}");
+        assert!(view.message.contains("slow"), "{}", view.message);
+        assert!(!view.message.contains("saved") && !view.message.contains("wrote"));
+
+        // Nothing gives the text up or lets an old one win.
+        for line in [":w!", ":e!", ":q", ":qa"] {
+            let view = command(&mut workspace, line);
+            assert!(!view.exit && view.dirty);
+            assert!(view.message.contains("still writing"), "{line}: {view:?}");
+        }
+        assert!(!close_window(&mut workspace).exit);
+        command(
+            &mut workspace,
+            &format!(":e {}", project.join("b.txt").display()),
+        );
+
+        // Its event waits until the insertion is over, and nobody else gets its tab.
+        let view = press(&mut workspace, KeyCode::Text, "i");
+        let reader = fs::File::open(&path)?;
+        let view = wait_for_save(&mut workspace, view);
+        assert!(view.message.contains("saved") && !view.message.contains("wrote"));
+        let view = press(&mut workspace, KeyCode::Escape, "");
+        assert!(view.message.contains("wrote it"), "{}", view.message);
+        assert_eq!(view.title, "b.txt");
+        drop(reader);
+        assert_eq!(fs::read_to_string(&path)?, "ne\ntwo\nthree\n");
+        assert!(command(&mut workspace, ":qa").exit);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaving_during_a_slow_save_keeps_its_text() -> TestResult {
+        let (state, project) = project("slow-save-leave")?;
+        let path = project.join("a.txt");
+        // A single file has no session after a normal end, except now.
+        let mut workspace = start(&state);
+        open(&mut workspace, &path);
+        press(&mut workspace, KeyCode::Text, "x");
+        block(&path)?;
+        command(&mut workspace, ":w!");
+        press(&mut workspace, KeyCode::Text, "x");
+        assert!(command(&mut workspace, ":q!").exit);
+        drop(workspace);
+        let reader = fs::File::open(&path)?;
+        for _ in 0..1_000 {
+            if fs::symlink_metadata(&path)?.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(reader);
+        // As if the disk had never written it.
+        fs::write(&path, "one\ntwo\nthree\n")?;
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &path);
+        assert_eq!((view.panes[0].lines[0].as_str(), view.dirty), ("ne", true));
+        assert!(command(&mut workspace, ":w").message.contains("saved"));
+        assert!(command(&mut workspace, ":q").exit);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn who_discards_text_hears_first_that_its_save_failed() -> TestResult {
+        let (state, project) = project("slow-save-fails")?;
+        let path = project.join("a.txt");
+        let mut workspace = start(&state);
+        open(&mut workspace, &path);
+        press(&mut workspace, KeyCode::Text, "x");
+        block(&path)?;
+        command(&mut workspace, ":w!");
+        // Every name for the new content is taken.
+        for number in 0..10 {
+            let name = format!(".a.txt.nvide-{}-{number}.tmp", std::process::id());
+            fs::write(project.join(name), "")?;
+        }
+        press(&mut workspace, KeyCode::Text, ":q!");
+        let _reader = fs::File::open(&path)?;
+        std::thread::sleep(Duration::from_millis(200));
+        let view = press(&mut workspace, KeyCode::Enter, "");
+        assert!(!view.exit && view.dirty);
+        assert!(view.message.contains("not saved"), "{}", view.message);
+        assert!(command(&mut workspace, ":q!").exit);
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
