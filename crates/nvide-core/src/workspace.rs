@@ -40,6 +40,8 @@ const MAX_ROWS: u16 = 1_000;
 const MAX_COLUMNS: u16 = 2_000;
 /// How long one answer may wait for highlighting before it goes out without colors.
 const HIGHLIGHT_PATIENCE: Duration = Duration::from_millis(8);
+/// How long finding the colors of one window may take. Only hostile text needs more.
+const STYLE_PATIENCE: Duration = Duration::from_millis(50);
 /// How far one request can go through events that raise more events (P1.2).
 const MAX_EVENT_DEPTH: usize = 8;
 const MAX_EVENTS: usize = 64;
@@ -2059,7 +2061,7 @@ impl Workspace {
         tab.editor.with_document(document, |editor| {
             let visible = editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
                 Some(syntax) => styler
-                    .styles(syntax, bytes)
+                    .styles(syntax, bytes, STYLE_PATIENCE)
                     .into_iter()
                     .map(|(range, style)| (range, wire_style(style)))
                     .collect(),

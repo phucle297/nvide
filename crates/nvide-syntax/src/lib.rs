@@ -2,13 +2,16 @@
 
 use std::{
     collections::HashMap,
-    ops::Range,
+    ops::{ControlFlow, Range},
     path::Path,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
-use tree_sitter::{InputEdit, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{
+    InputEdit, ParseOptions, Parser, Point, Query, QueryCursor, QueryCursorOptions,
+    StreamingIterator, Tree,
+};
 
 /// Larger files are shown without colors, because every edit copies the text to the parser.
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -218,16 +221,29 @@ fn styled_query(grammar: &tree_sitter::Language, query: &str) -> Option<StyledQu
 /// A captured range with what decides which capture wins.
 type Captured = (usize, std::cmp::Reverse<usize>, bool, usize, Option<Style>);
 
+/// Tells Tree-sitter to stop at a deadline.
+fn until(deadline: Instant) -> ControlFlow<()> {
+    if Instant::now() < deadline {
+        ControlFlow::Continue(())
+    } else {
+        ControlFlow::Break(())
+    }
+}
+
 fn capture(
     (query, styles): &StyledQuery,
     tree: &Tree,
     text: &str,
     range: Range<usize>,
+    deadline: Instant,
     found: &mut Vec<Captured>,
 ) {
     let mut cursor = QueryCursor::new();
     cursor.set_byte_range(range);
-    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+    let mut progress = |_: &_| until(deadline);
+    let options = QueryCursorOptions::new().progress_callback(&mut progress);
+    let mut matches =
+        cursor.matches_with_options(query, tree.root_node(), text.as_bytes(), options);
     while let Some(matched) = matches.next() {
         for capture in matched.captures {
             let bytes = capture.node.byte_range();
@@ -244,8 +260,8 @@ fn capture(
 }
 
 /// Parses the text inside Markdown blocks, which has a grammar of its own. Only blocks inside
-/// `range` are parsed.
-fn inline_trees(syntax: &Syntax, range: &Range<usize>) -> Vec<Tree> {
+/// `range` are parsed, and none after the deadline.
+fn inline_trees(syntax: &Syntax, range: &Range<usize>, deadline: Instant) -> Vec<Tree> {
     let mut parser = Parser::new();
     let language = tree_sitter_md::INLINE_LANGUAGE.into();
     let mut trees = Vec::new();
@@ -254,6 +270,9 @@ fn inline_trees(syntax: &Syntax, range: &Range<usize>) -> Vec<Tree> {
     }
     let mut waiting = vec![syntax.tree.root_node()];
     while let Some(node) = waiting.pop() {
+        if until(deadline).is_break() {
+            break;
+        }
         if node.end_byte() <= range.start || node.start_byte() >= range.end {
             continue;
         }
@@ -274,7 +293,13 @@ fn inline_trees(syntax: &Syntax, range: &Range<usize>) -> Vec<Tree> {
         ranges.push(open);
         ranges.retain(|range| range.start_byte < range.end_byte);
         if !ranges.is_empty() && parser.set_included_ranges(&ranges).is_ok() {
-            trees.extend(parser.parse(&syntax.text, None));
+            let text = syntax.text.as_bytes();
+            let mut progress = |_: &_| until(deadline);
+            let options = ParseOptions::new().progress_callback(&mut progress);
+            let parsed = parser.parse_with_options(&mut |at, _| &text[at..], None, Some(options));
+            // A parse that was stopped would go on with the next text.
+            parser.reset();
+            trees.extend(parsed);
         }
     }
     trees
@@ -288,8 +313,14 @@ pub struct Styler {
 }
 
 impl Styler {
-    /// Styled, sorted, non-overlapping ranges inside `range`.
-    pub fn styles(&mut self, syntax: &Syntax, range: Range<usize>) -> Vec<(Range<usize>, Style)> {
+    /// Styled, sorted, non-overlapping ranges inside `range`. Deeply nested text takes time in
+    /// proportion to the square of its depth, so what is not found within `patience` has no style.
+    pub fn styles(
+        &mut self,
+        syntax: &Syntax,
+        range: Range<usize>,
+        patience: Duration,
+    ) -> Vec<(Range<usize>, Style)> {
         let language = syntax.language;
         let query = self
             .queries
@@ -298,19 +329,24 @@ impl Styler {
         let Some(query) = query else {
             return Vec::new();
         };
+        if language == Language::Markdown && self.inline.is_none() {
+            self.inline = styled_query(
+                &tree_sitter_md::INLINE_LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
+            );
+        }
+        // Compiling the queries happens once and does not count.
+        let deadline = Instant::now() + patience;
         let mut found = Vec::new();
-        capture(query, &syntax.tree, &syntax.text, range.clone(), &mut found);
-        if language == Language::Markdown {
-            if self.inline.is_none() {
-                self.inline = styled_query(
-                    &tree_sitter_md::INLINE_LANGUAGE.into(),
-                    tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
-                );
-            }
-            if let Some(query) = &self.inline {
-                for tree in inline_trees(syntax, &range) {
-                    capture(query, &tree, &syntax.text, range.clone(), &mut found);
-                }
+        let (tree, text) = (&syntax.tree, &syntax.text);
+        capture(query, tree, text, range.clone(), deadline, &mut found);
+        if let Some(query) = self
+            .inline
+            .as_ref()
+            .filter(|_| language == Language::Markdown)
+        {
+            for tree in inline_trees(syntax, &range, deadline) {
+                capture(query, &tree, text, range.clone(), deadline, &mut found);
             }
         }
         // Inner nodes paint over outer ones. For one node a style wins over none, because some
@@ -324,6 +360,9 @@ impl Styler {
         }
         let mut painted = vec![None; range.len()];
         for (start, std::cmp::Reverse(end), _, _, style) in found {
+            if until(deadline).is_break() {
+                break;
+            }
             let start = start.clamp(range.start, range.end) - range.start;
             let end = end.clamp(range.start, range.end) - range.start;
             painted[start..end.max(start)].fill(style);
@@ -487,12 +526,14 @@ fn parse_jobs(jobs: &Receiver<Job>, results: &Sender<Parsed>) {
 mod tests {
     use super::*;
 
+    const LONG: Duration = Duration::from_secs(60);
+
     fn styled(language: Language, text: &str) -> Vec<(String, Style)> {
         let Some(syntax) = Syntax::parse(language, text.to_owned(), None) else {
             return Vec::new();
         };
         Styler::default()
-            .styles(&syntax, 0..text.len())
+            .styles(&syntax, 0..text.len(), LONG)
             .into_iter()
             .map(|(range, style)| (text[range].to_owned(), style))
             .collect()
@@ -719,10 +760,33 @@ mod tests {
             unreachable!("the Rust grammar loads");
         };
         assert_eq!(
-            Styler::default().styles(&syntax, 8..21),
+            Styler::default().styles(&syntax, 8..21, LONG),
             [(8..18, Style::Comment), (19..21, Style::Keyword)]
         );
-        assert!(Styler::default().styles(&syntax, 3..3).is_empty());
+        assert!(Styler::default().styles(&syntax, 3..3, LONG).is_empty());
+    }
+
+    #[test]
+    fn hostile_text_gets_no_more_time_than_allowed() {
+        for (language, part, count) in [
+            (Language::Markdown, "**a *b ", 5_000),
+            (Language::Json, "[", 40_000),
+            (Language::Rust, "(", 40_000),
+        ] {
+            let text = part.repeat(count);
+            let range = 0..text.len();
+            let small = Syntax::parse(language, part.to_owned(), None);
+            let (Some(small), Some(syntax)) = (small, Syntax::parse(language, text, None)) else {
+                unreachable!("the grammar loads");
+            };
+            let mut styler = Styler::default();
+            // Compiles the queries.
+            styler.styles(&small, 0..1, LONG);
+            let started = Instant::now();
+            styler.styles(&syntax, range, Duration::from_millis(50));
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{language:?} took {took:?}");
+        }
     }
 
     #[test]
