@@ -2660,6 +2660,26 @@ mod tests {
     }
 
     #[test]
+    fn hostile_text_does_not_hold_up_an_answer() -> TestResult {
+        let directory = directory("workspace-hostile")?;
+        let path = directory.join("a.md");
+        std::fs::write(&path, "**a *b ".repeat(5_000))?;
+        let mut workspace = Workspace::default();
+        command(&mut workspace, &format!(":e {}", path.display()));
+        loop {
+            let started = Instant::now();
+            let view = poll(&mut workspace);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            if view.refresh_ms == 0 {
+                break;
+            }
+        }
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn configuration_maps_keys_and_reacts_to_events() -> TestResult {
         let directory = directory("workspace-config")?;
         std::fs::write(

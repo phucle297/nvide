@@ -200,7 +200,7 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
 
         // Lost in the middle of a commit: Git goes on alone, and NVide does not ask it again.
         std::fs::remove_file(root.join("hooks"))?;
-        hook("pre-commit", "sleep 1; exit 1")?;
+        hook("pre-commit", "sleep 3; exit 1")?;
         press(&mut client, KeyCode::Text, ":commit lost", false)?;
         press(&mut client, KeyCode::Enter, "", false)?;
         view_until(&mut client, |_| root.join("hooks").exists())?;
@@ -214,7 +214,7 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
         view_until(&mut client, |view| {
             view.refresh_ms == 0 && list(view).header.starts_with(" changes on main")
         })?;
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        std::thread::sleep(std::time::Duration::from_millis(3_200));
         assert_eq!(std::fs::read_to_string(root.join("hooks"))?, "pre-commit\n");
 
         // What waits behind a commit when the trust is withdrawn runs no program any more.
