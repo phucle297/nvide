@@ -20,6 +20,16 @@ fn git(directory: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
     }
 }
 
+#[cfg(unix)]
+fn kill_host(core: &std::process::Child) -> Result<(), Box<dyn Error>> {
+    let core = core.id().to_string();
+    let killed = Command::new("pkill")
+        .args(["-9", "-P", &core, "nvide-git"])
+        .status()?;
+    assert!(killed.success());
+    Ok(())
+}
+
 #[test]
 fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>> {
     // `cargo test --workspace` builds the host. A single-package run does not.
@@ -77,6 +87,27 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     // Nothing is written before the project is trusted.
     press(&mut client, KeyCode::Text, "jjs", false)?;
     view_until(&mut client, |view| view.message.contains(":trust"))?;
+    // No hook runs either.
+    let hook = |name: &str, script: &str| -> std::io::Result<()> {
+        let path = project.join(".git/hooks").join(name);
+        std::fs::create_dir_all(project.join(".git/hooks"))?;
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> ../hooks\n{script}\n"),
+        )?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(())
+    };
+    hook("pre-commit", "")?;
+    for write in [":commit -untrusted", ":push", ":pull"] {
+        press(&mut client, KeyCode::Text, write, false)?;
+        let view = press(&mut client, KeyCode::Enter, "", false)?;
+        assert_eq!(view.message, "git is working", "{write}");
+        let view = view_until(&mut client, |view| view.message != "git is working")?;
+        assert!(view.message.contains(":trust"), "{write}: {}", view.message);
+    }
+    assert!(!root.join("hooks").exists());
     press(&mut client, KeyCode::Text, ":trust", false)?;
     press(&mut client, KeyCode::Enter, "", false)?;
     press(&mut client, KeyCode::Text, "w", true)?;
@@ -155,11 +186,7 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
     {
         press(&mut client, KeyCode::Text, "ofar", false)?;
         press(&mut client, KeyCode::Escape, "", false)?;
-        let core = child.id().to_string();
-        let killed = Command::new("pkill")
-            .args(["-9", "-P", &core, "nvide-git"])
-            .status()?;
-        assert!(killed.success());
+        kill_host(&child)?;
         press(&mut client, KeyCode::Text, "w", true)?;
         press(&mut client, KeyCode::Text, "jr", false)?;
         let view = view_until(&mut client, |view| {
@@ -170,6 +197,23 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
         view_until(&mut client, |view| {
             list(view).header.starts_with(" changes on main")
         })?;
+
+        // Lost in the middle of a commit: Git goes on alone, and NVide does not ask it again.
+        std::fs::remove_file(root.join("hooks"))?;
+        hook("pre-commit", "sleep 1; exit 1")?;
+        press(&mut client, KeyCode::Text, ":commit lost", false)?;
+        press(&mut client, KeyCode::Enter, "", false)?;
+        view_until(&mut client, |_| root.join("hooks").exists())?;
+        kill_host(&child)?;
+        let view = view_until(&mut client, |view| view.message != "git is working")?;
+        assert!(view.message.contains("no Git"), "{}", view.message);
+        assert_eq!(view.panes[1].lines[..2], ["far", "far"]);
+        press(&mut client, KeyCode::Text, "r", false)?;
+        view_until(&mut client, |view| {
+            view.refresh_ms == 0 && list(view).header.starts_with(" changes on main")
+        })?;
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        assert_eq!(std::fs::read_to_string(root.join("hooks"))?, "pre-commit\n");
         press(&mut client, KeyCode::Text, "w", true)?;
         press(&mut client, KeyCode::Text, "ku", false)?;
     }
