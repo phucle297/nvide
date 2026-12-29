@@ -81,6 +81,31 @@ jobs:
       - run: git diff --exit-code
       - run: cargo xtask evidence check --phase 0
 
+  navigation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.82.0
+        with:
+          components: rustfmt, rust-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the pinned language servers
+        run: |
+          mkdir "$RUNNER_TEMP/servers"
+          cd "$RUNNER_TEMP/servers"
+          curl -fsSL -o rust-analyzer.gz https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-21/rust-analyzer-x86_64-unknown-linux-gnu.gz
+          echo "bd94a6cf8f3487179a19b5d3f398670ea21054b0e27c75ca69fae6f2dbd6c84c  rust-analyzer.gz" | sha256sum -c
+          gunzip rust-analyzer.gz
+          chmod +x rust-analyzer
+          cp "$GITHUB_WORKSPACE"/crates/nvide-core/tests/navigation/servers/package*.json .
+          npm ci --ignore-scripts --no-audit --no-fund
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: cargo build --locked -p nvide-lang
+      - run: cargo test --locked -p nvide-core --test navigation -- --ignored
+
   fuzz:
     runs-on: ubuntu-24.04
     steps:
