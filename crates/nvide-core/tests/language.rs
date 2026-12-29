@@ -33,8 +33,8 @@ fn end_at_once(starts: &Path) -> Result<(), Box<dyn Error>> {
         .append(true)
         .open(starts)?;
     starts.write_all(b".")?;
-    let endpoint = std::env::args().skip_while(|name| name != "--endpoint");
-    let endpoint = endpoint.skip(1).next().ok_or("no endpoint")?;
+    let mut arguments = std::env::args().skip_while(|name| name != "--endpoint");
+    let endpoint = arguments.nth(1).ok_or("no endpoint")?;
     let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
     nvide_ipc::serve(stream, schema::Role::Language, |_| std::process::exit(1))?;
     Ok(())
@@ -65,6 +65,10 @@ fn a_language_host_that_keeps_ending_stays_off() -> Result<(), Box<dyn Error>> {
     let view = view_until(&mut client, |view| view.message.contains(off))?;
     assert_eq!(view.panes[1].lines[0], "xone");
     assert_eq!(std::fs::read_to_string(root.join("starts"))?, ".....");
+    // Nobody would answer a question now.
+    press(&mut client, schema::KeyCode::Escape, "", false)?;
+    let view = press(&mut client, schema::KeyCode::Text, "gd", false)?;
+    assert_eq!(view.message, "this file has no language server");
     child.kill()?;
     child.wait()?;
     std::fs::remove_dir_all(&root)?;

@@ -101,6 +101,8 @@ pub struct Servers {
     /// The question that waits for an answer. A new one or any key gives up on it.
     asked: Option<Asked>,
     questions: u64,
+    /// The host stays off, so nobody would answer.
+    off: bool,
 }
 
 /// Whether a file gets a language server in the project at `root`.
@@ -130,6 +132,7 @@ impl Servers {
             busy_until: Instant::now() + BUSY,
             asked: None,
             questions: 0,
+            off: false,
         })
     }
 
@@ -139,6 +142,9 @@ impl Servers {
         documents: &BTreeMap<usize, Document>,
         edits: &BTreeMap<usize, Vec<Edit>>,
     ) {
+        if self.off {
+            return;
+        }
         let root = &self.root;
         let served = |document: &Document| {
             let path = document.path().filter(|path| serves(path, root))?;
@@ -334,6 +340,7 @@ impl Servers {
                     });
                 }
                 Update::Off(reason) => {
+                    self.off = true;
                     self.sent.clear();
                     self.problems.clear();
                     news.push(News::Problems);
@@ -533,6 +540,7 @@ mod tests {
             busy_until: Instant::now(),
             asked: None,
             questions: 0,
+            off: false,
         };
         let root = std::env::temp_dir().join(format!("nvide-old-answers-{}", std::process::id()));
         servers.root.clone_from(&root);
