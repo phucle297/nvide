@@ -73,6 +73,13 @@ struct Sent {
     marks: Vec<Mark>,
 }
 
+struct Asked {
+    id: u64,
+    question: Question,
+    /// What `Servers::version` was. Any later one means that some text changed.
+    version: u64,
+}
+
 enum Update {
     Event(LanguageEvent),
     /// A new host runs and knows no document.
@@ -92,7 +99,7 @@ pub struct Servers {
     version: u64,
     busy_until: Instant,
     /// The question that waits for an answer. A new one or any key gives up on it.
-    asked: Option<(u64, Question)>,
+    asked: Option<Asked>,
     questions: u64,
 }
 
@@ -209,7 +216,11 @@ impl Servers {
             return false;
         };
         self.questions += 1;
-        self.asked = Some((self.questions, question));
+        self.asked = Some(Asked {
+            id: self.questions,
+            question,
+            version: self.version,
+        });
         self.busy_until = Instant::now() + BUSY;
         let ask = LanguageAction::Ask {
             id: self.questions,
@@ -228,9 +239,9 @@ impl Servers {
 
     /// Stops waiting for an answer.
     pub fn cancel(&mut self) -> Option<Question> {
-        let (id, question) = self.asked.take()?;
-        self.send(0, 0, LanguageAction::Cancel(id));
-        Some(question)
+        let asked = self.asked.take()?;
+        self.send(0, 0, LanguageAction::Cancel(asked.id));
+        Some(asked.question)
     }
 
     /// The diagnostics of files that are not open. Those of open ones are in `marks`.
@@ -242,10 +253,14 @@ impl Servers {
             .filter(move |(path, _)| !open(path))
     }
 
-    /// Whether this answers the question that waits, which it then no longer does.
-    fn answered(&mut self, id: u64) -> Option<Question> {
-        let (_, question) = self.asked.take_if(|(asked, _)| *asked == id)?;
-        Some(question)
+    /// What an answer tells the user. `None` when nobody waits for it any more.
+    fn answered(&mut self, id: u64, news: impl FnOnce(Question) -> News) -> Option<News> {
+        let asked = self.asked.take_if(|asked| asked.id == id)?;
+        // Its places are those of a text that is gone.
+        if asked.version != self.version {
+            return Some(News::NoAnswer("the text changed meanwhile".to_owned()));
+        }
+        Some(news(asked.question))
     }
 
     /// Takes in what the host said, and returns what the user should know.
@@ -282,11 +297,6 @@ impl Servers {
                     state,
                     reason,
                 }) => {
-                    if state != ServerState::Ready {
-                        // A new server says nothing about a file that became fine meanwhile.
-                        self.problems.clear();
-                        news.push(News::Problems);
-                    }
                     news.push(News::Message(match state {
                         ServerState::Ready => format!("{name} is ready"),
                         ServerState::Restarting => format!("{name} starts again: {reason}"),
@@ -294,26 +304,24 @@ impl Servers {
                     }));
                 }
                 Update::Event(LanguageEvent::Places { id, places }) => {
-                    let question = self.answered(id);
-                    news.extend(question.map(|question| News::Places(question, places)));
+                    news.extend(self.answered(id, |question| News::Places(question, places)));
                 }
                 Update::Event(LanguageEvent::Text { id, text }) => {
-                    news.extend(self.answered(id).map(|_| News::Text(text)));
+                    news.extend(self.answered(id, |_| News::Text(text)));
                 }
                 Update::Event(LanguageEvent::Edits { id, files }) => {
-                    let question = self.answered(id);
-                    news.extend(question.map(|question| News::Edits(question, files)));
+                    news.extend(self.answered(id, |question| News::Edits(question, files)));
                 }
                 Update::Event(LanguageEvent::Completions {
                     id,
                     incomplete,
                     items,
                 }) => {
-                    let answered = self.answered(id);
-                    news.extend(answered.map(|_| News::Completions { incomplete, items }));
+                    let list = |_| News::Completions { incomplete, items };
+                    news.extend(self.answered(id, list));
                 }
                 Update::Event(LanguageEvent::Failure { id, reason }) => {
-                    news.extend(self.answered(id).map(|_| News::NoAnswer(reason)));
+                    news.extend(self.answered(id, |_| News::NoAnswer(reason)));
                 }
                 Update::Restarted(reason) => {
                     self.sent.clear();
@@ -508,6 +516,73 @@ mod tests {
             end,
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn old_answers_are_dropped_and_a_server_that_ends_keeps_the_problems_of_others(
+    ) -> std::io::Result<()> {
+        let (commands, _received) = mpsc::channel();
+        let (sender, updates) = mpsc::channel();
+        let mut servers = Servers {
+            root: PathBuf::new(),
+            commands,
+            updates,
+            sent: BTreeMap::new(),
+            problems: BTreeMap::new(),
+            version: 0,
+            busy_until: Instant::now(),
+            asked: None,
+            questions: 0,
+        };
+        let root = std::env::temp_dir().join(format!("nvide-old-answers-{}", std::process::id()));
+        servers.root.clone_from(&root);
+        std::fs::create_dir_all(&root)?;
+        let mut documents = BTreeMap::new();
+        for (id, name) in ["a.rs", "b.rs"].iter().enumerate() {
+            std::fs::write(root.join(name), "text")?;
+            let document = Document::open(&root.join(name)).map_err(std::io::Error::other)?;
+            documents.insert(id, document);
+        }
+        servers.sync(&documents, &BTreeMap::new());
+        let insert = Edit::Insert {
+            at: 0,
+            text: "x".to_owned(),
+        };
+        // The text asked about, another one, and none of them changes before the answer.
+        for changed in [Some(0), Some(1), None] {
+            assert!(servers.ask(0, Question::Definition, 0, String::new()));
+            let edits = changed.map(|id| (id, vec![insert.clone()]));
+            servers.sync(&documents, &edits.into_iter().collect());
+            let _ = sender.send(Update::Event(LanguageEvent::Places {
+                id: servers.questions,
+                places: Vec::new(),
+            }));
+            let news = servers.poll();
+            let dropped = matches!(&news[..], [News::NoAnswer(_)]);
+            let taken = matches!(&news[..], [News::Places(..)]);
+            assert_eq!((dropped, taken), (changed.is_some(), changed.is_none()));
+        }
+
+        let _ = sender.send(Update::Event(LanguageEvent::Diagnostics {
+            path: "/c.rs".to_owned(),
+            version: 0,
+            list: vec![Diagnostic {
+                start: 0,
+                end: 1,
+                line: 0,
+                column: 0,
+                severity: Severity::Error,
+                message: String::new(),
+            }],
+        }));
+        let _ = sender.send(Update::Event(LanguageEvent::Server {
+            name: "another".to_owned(),
+            state: ServerState::Off,
+            reason: String::new(),
+        }));
+        servers.poll();
+        assert_eq!(servers.problems().count(), 1);
+        std::fs::remove_dir_all(root)
     }
 
     #[test]

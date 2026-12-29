@@ -26,6 +26,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - The host owns the servers: `rust-analyzer` for Rust, and `typescript-language-server --stdio` for TypeScript and JavaScript. The user installs them. Only absolute directories in `PATH` are searched, so a project cannot supply a server.
 - One server runs for each language and starts with the first document of that language.
 - A server that ends is started again after a backoff that doubles from 200 ms. After five ends in 60 seconds it stays off and the status line says so. The core treats a lost host the same way.
+- When a server ends, the host takes back the diagnostics that this server reported for files, because the next one says nothing about a file that became fine meanwhile. Those of other servers stay.
 - After a restart of a server the host opens every document again with its current text and version. After a restart of the host the core does.
 
 ### Messages
@@ -33,7 +34,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - NRPC 1.2 adds one request and one reply between the core and the host. A peer with NRPC 1.1 keeps working without them.
 - The request carries commands: open, change, and close a document; ask; and cancel. The reply carries events: answers, diagnostics, and server states. The host never waits for a server before it replies.
 - Documents have a number and a version. Changes are the edits that the buffer reports, in characters. The host keeps the text and converts between characters and the UTF-16 positions of the protocol.
-- An answer and a list of diagnostics name the version they were made for. The core drops answers when the document has another version. Diagnostics for one of the last 256 versions move with the edits since then, because `rust-analyzer` does not send a list again that did not change. They stay on screen until newer ones come.
+- The core drops an answer when the text of any document changed after the question. Edits and a list of diagnostics name the versions they were made for. Diagnostics for one of the last 256 versions move with the edits since then, because `rust-analyzer` does not send a list again that did not change. They stay on screen until newer ones come.
 - `refreshMs` is 50 while something happens and 500 otherwise, so no message is pushed to the UI. Errors and warnings use the background colors that panes already have, for the text and for the line number when numbers are shown, and the status line shows the problem of the cursor line.
 - Files over 4 MiB, files outside the project, and files with a lone carriage return get no server.
 - One question waits at a time. Any key cancels it, so a late answer never moves the cursor. At most 5,000 places are listed.

@@ -11,6 +11,7 @@ use std::{
 pub fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut texts: HashMap<String, Vec<u16>> = HashMap::new();
+    let mut canceled = 0;
     if std::env::args().any(|argument| argument == "--never-start") {
         return Ok(());
     }
@@ -81,6 +82,10 @@ pub fn run() -> io::Result<()> {
                 };
                 send(&json!({"id": message["id"], "result": result}))?;
             }
+            Some("textDocument/hover") if parameters["position"]["character"] == 5 => {
+                let contents = format!("{canceled} canceled");
+                send(&json!({"id": message["id"], "result": {"contents": contents}}))?;
+            }
             Some("textDocument/hover") if parameters["position"]["character"] != 1 => {
                 let contents = json!(["```x\nfn é\n```", {"language": "x", "value": "second"}]);
                 send(&json!({"id": message["id"], "result": {"contents": contents}}))?;
@@ -136,6 +141,7 @@ pub fn run() -> io::Result<()> {
                 send(&json!({"id": message["id"], "result": [edit]}))?;
             }
             Some("$/cancelRequest") => {
+                canceled += 1;
                 let error = json!({"code": -32800, "message": "canceled"});
                 send(&json!({"id": parameters["id"], "error": error}))?;
             }

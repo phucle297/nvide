@@ -26,14 +26,19 @@ fn main() -> TestResult {
     edits_fit_together_or_are_refused()?;
     suggestions_that_make_sense_are_kept()?;
     a_restarted_server_knows_the_current_text()?;
+    a_server_that_ends_takes_back_only_its_own_problems()?;
     a_server_that_keeps_ending_stays_off()?;
     a_missing_server_is_named_once_and_a_hung_one_never_blocks()
 }
 
-fn host(arguments: &[&str]) -> io::Result<Host> {
-    let program = Program {
-        name: "fake",
-        languages: &[("txt", "text")],
+fn fake(
+    name: &'static str,
+    languages: &'static [(&'static str, &'static str)],
+    arguments: &[&str],
+) -> io::Result<Program> {
+    Ok(Program {
+        name,
+        languages,
         path: Ok(env::current_exe()?),
         arguments: ["--fake-server"]
             .iter()
@@ -41,7 +46,11 @@ fn host(arguments: &[&str]) -> io::Result<Host> {
             .map(Into::into)
             .collect(),
         options: Value::Null,
-    };
+    })
+}
+
+fn host(arguments: &[&str]) -> io::Result<Host> {
+    let program = fake("fake", &[("txt", "text")], arguments)?;
     Ok(Host::new(env::temp_dir(), vec![program]))
 }
 
@@ -76,6 +85,15 @@ fn knows(name: &str, version: u64, text: &str, end: u64) -> LanguageEvent {
             severity: Severity::Warning,
             message: text.to_owned(),
         }],
+    }
+}
+
+/// What the host says for a server that ended and had reported this file.
+fn fine(name: &str) -> LanguageEvent {
+    LanguageEvent::Diagnostics {
+        path: file(name).display().to_string(),
+        version: 0,
+        list: Vec::new(),
     }
 }
 
@@ -178,12 +196,20 @@ fn questions_get_one_answer_or_a_reason() -> TestResult {
     host.ask(9, 1, Question::Hover, 2, "");
     let text = "fn é\nsecond".to_owned();
     assert_eq!(events(&mut host, 1)?, [LanguageEvent::Text { id: 9, text }]);
+    // Column 5 of a line tells how many questions the server knows to be canceled.
+    host.ask(11, 1, Question::Hover, 8, "");
+    let text = "1 canceled".to_owned();
+    assert_eq!(
+        events(&mut host, 1)?,
+        [LanguageEvent::Text { id: 11, text }]
+    );
 
     host.ask(10, 1, Question::Hover, 1, "");
     host.change(1, 2, &[insert(0, "crash")]);
-    let events = events(&mut host, 2)?;
-    assert!(is(&events[0], ServerState::Restarting), "{events:?}");
-    assert_eq!(events[1], failed(10, "the language server ended"));
+    let events = events(&mut host, 3)?;
+    assert_eq!(events[0], fine("a.txt"));
+    assert!(is(&events[1], ServerState::Restarting), "{events:?}");
+    assert_eq!(events[2], failed(10, "the language server ended"));
     Ok(())
 }
 
@@ -266,8 +292,9 @@ fn a_restarted_server_knows_the_current_text() -> TestResult {
     host.open(2, &file("b.txt"), 1, "cd");
     assert_eq!(events(&mut host, 3)?.len(), 3);
     host.change(1, 2, &[insert(0, "crash")]);
-    let ended = events(&mut host, 1)?;
-    assert!(is(&ended[0], ServerState::Restarting), "{ended:?}");
+    let ended = events(&mut host, 3)?;
+    assert_eq!(ended[..2], [fine("a.txt"), fine("b.txt")]);
+    assert!(is(&ended[2], ServerState::Restarting), "{ended:?}");
     // The user goes on while the server is away.
     host.change(
         1,
@@ -285,6 +312,31 @@ fn a_restarted_server_knows_the_current_text() -> TestResult {
             knows("a.txt", 3, "xab", 2),
             knows("b.txt", 1, "cd", 2)
         ]
+    );
+    Ok(())
+}
+
+fn a_server_that_ends_takes_back_only_its_own_problems() -> TestResult {
+    let programs = vec![
+        fake("one", &[("one", "text")], &[])?,
+        fake("two", &[("two", "text")], &[])?,
+    ];
+    let mut host = Host::new(env::temp_dir(), programs);
+    host.open(1, &file("a.one"), 1, "ab");
+    host.open(2, &file("b.two"), 1, "cd");
+    assert_eq!(events(&mut host, 4)?.len(), 4);
+    host.change(2, 2, &[insert(0, "crash")]);
+    let ended = events(&mut host, 2)?;
+    assert_eq!(ended[0], fine("b.two"));
+    let restarting = matches!(&ended[1], LanguageEvent::Server { name, state, .. }
+        if name == "two" && *state == ServerState::Restarting);
+    assert!(restarting && ended.len() == 2, "{ended:?}");
+    // The other one still answers.
+    host.ask(1, 1, Question::Hover, 2, "");
+    let answer = events(&mut host, 1)?;
+    assert!(
+        matches!(&answer[0], LanguageEvent::Text { id: 1, .. }),
+        "{answer:?}"
     );
     Ok(())
 }

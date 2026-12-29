@@ -6,7 +6,7 @@ use nvide_ipc::schema::{
 use ropey::Rope;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
     fs, io,
@@ -161,6 +161,7 @@ impl Host {
             program,
             state: State::Idle,
             ends: VecDeque::new(),
+            reported: BTreeSet::new(),
         });
         Self {
             root,
@@ -381,7 +382,16 @@ impl Host {
         match (message["method"].as_str(), message.get("id")) {
             (Some(method), Some(id)) => server.send(answer(method, id, &message["params"])),
             (Some("textDocument/publishDiagnostics"), None) => {
-                events.extend(self.diagnostics(&message["params"]));
+                let event = self.diagnostics(&message["params"]);
+                if let Some(LanguageEvent::Diagnostics { path, list, .. }) = &event {
+                    let reported = &mut self.servers[at].reported;
+                    if list.is_empty() {
+                        reported.remove(path);
+                    } else {
+                        reported.insert(path.clone());
+                    }
+                }
+                events.extend(event);
             }
             (None, Some(id)) if id.as_u64() == Some(INITIALIZE) => {
                 if message.get("result").is_none() {
@@ -812,6 +822,8 @@ struct Server {
     state: State,
     /// When the server ended lately.
     ends: VecDeque<Instant>,
+    /// The files that it reported problems for.
+    reported: BTreeSet<String>,
 }
 
 impl Server {
@@ -839,6 +851,13 @@ impl Server {
 
     /// Plans the next start, or gives up when the server ended too often.
     fn ended(&mut self, reason: &str, events: &mut Vec<LanguageEvent>) {
+        // The next one says nothing about a file that became fine meanwhile.
+        let reported = std::mem::take(&mut self.reported).into_iter();
+        events.extend(reported.map(|path| LanguageEvent::Diagnostics {
+            path,
+            version: 0,
+            list: Vec::new(),
+        }));
         let now = Instant::now();
         self.ends.push_back(now);
         while self
