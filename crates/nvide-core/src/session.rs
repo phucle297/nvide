@@ -10,7 +10,7 @@ use nvide_ipc::FileLock;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
@@ -208,11 +208,13 @@ impl Store {
             }
         }
         if let Some((number, path, session, len, size)) = last {
-            let file = fs::OpenOptions::new().append(true).open(&path)?;
+            // Windows neither cuts nor flushes a file that is open for appending only.
+            let mut file = fs::OpenOptions::new().write(true).open(&path)?;
             // Nothing may follow half a record.
             if len < size {
                 file.set_len(len as u64)?;
             }
+            file.seek(io::SeekFrom::End(0))?;
             (self.file, self.number, self.len) = (Some(file), number, len);
             return Ok(Found::Session { session, damaged });
         }
