@@ -51,6 +51,8 @@ const REFRESH_MS: u16 = 16;
 /// The session is stored after this long without a key, or this long after the first unstored one.
 const STORE_AFTER_IDLE: Duration = Duration::from_secs(1);
 const STORE_AT_LATEST: Duration = Duration::from_secs(10);
+/// The status line says this as long as edits are not in the session.
+const UNPROTECTED: &str = "changes are not protected";
 /// How long the saves of one request may wait for the disk. The UI gives up on a request after five
 /// seconds (ADR-0020).
 const DISK_PATIENCE: Duration = Duration::from_secs(2);
@@ -1235,9 +1237,15 @@ impl Workspace {
             None => self.opening.as_ref().map(|_| Err(session::busy())),
         };
         match written {
-            Some(Ok(())) => self.stored = self.basis(),
+            Some(Ok(())) => {
+                self.stored = self.basis();
+                // No longer true.
+                let parts = self.message.split("; ");
+                let parts: Vec<_> = parts.filter(|p| !p.starts_with(UNPROTECTED)).collect();
+                self.message = parts.join("; ");
+            }
             Some(Err(error)) => {
-                let problem = format!("changes are not protected: {error}");
+                let problem = format!("{UNPROTECTED}: {error}");
                 if !self.message.contains(&problem) {
                     self.report(&problem);
                 }
@@ -3468,12 +3476,13 @@ mod tests {
             view = poll(workspace);
         }
         assert!(!workspace.stored.is_empty());
+        assert!(!view.message.contains(UNPROTECTED), "{}", view.message);
         view
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_session_that_opens_late_protects_the_text_and_replaces_none() -> TestResult {
+    fn a_session_that_opens_late_is_taken_when_nobody_types() -> TestResult {
         let (state, project) = project("session-late")?;
         drop(open(&mut start(&state), &project));
         for entry in fs::read_dir(&state)? {
@@ -3497,7 +3506,9 @@ mod tests {
         // Nobody presses a key, and the session is restored.
         let (mut workspace, view, lock) = start_busy(&state, &project)?;
         let_come(&lock)?;
+        workspace.focus = Focus::Terminal;
         assert_eq!(look(&mut workspace, view).panes[1].lines, ["first"]);
+        assert_eq!(workspace.focus, Focus::Terminal);
         drop(workspace);
 
         // It does not come under the fingers of someone who is about to type.
@@ -3513,6 +3524,20 @@ mod tests {
         let view = press(&mut workspace, KeyCode::Text, "l");
         assert!(workspace.store.is_none(), "a key is for the text before");
         assert_eq!(look(&mut workspace, view).panes[1].lines, ["first"]);
+        drop(workspace);
+
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_session_mixes_with_no_other_text() -> TestResult {
+        let (state, project) = project("session-late-text")?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        press(&mut workspace, KeyCode::Text, "ifirst");
         drop(workspace);
 
         // Servers and colors know a document by its number and version. The restored text has

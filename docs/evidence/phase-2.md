@@ -72,7 +72,7 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 | --- | --- |
 | Core killed before and after answers | `no_answered_key_is_lost_whenever_the_core_is_killed` in [`lifecycle.rs`](../../crates/nvide-core/tests/lifecycle.rs) |
 | Core killed while the session file is replaced | `no_answered_text_is_lost_while_the_session_file_is_replaced`; `a_long_file_is_replaced_and_every_step_can_be_the_last` in [`session.rs`](../../crates/nvide-core/src/session.rs) |
-| A disk that creates no file, simulated on Linux and macOS | `a_disk_that_creates_nothing_stops_neither_edits_nor_snapshots` in `session.rs`, `a_busy_disk_is_reported_at_the_start_and_does_not_stop_typing` in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs); on Linux `a_session_that_opens_late_protects_the_text_and_replaces_none` there |
+| A disk that creates no file, simulated on Linux and macOS | `a_disk_that_creates_nothing_stops_neither_edits_nor_snapshots` in `session.rs`, `a_busy_disk_is_reported_at_the_start_and_does_not_stop_typing` in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs); on Linux `a_session_that_opens_late_is_taken_when_nobody_types` and `a_late_session_mixes_with_no_other_text` there |
 | Sessions of the first format | `a_session_of_the_first_format_is_read_and_replaced` and `a_file_that_was_just_begun_hides_no_session_of_the_first_format` in `session.rs` |
 | Discarded text stays away on a slow disk | `discarded_text_does_not_come_back_when_an_earlier_removal_is_late` in `session.rs` |
 | UI lost before and after an answer, alone and with the core | `a_ui_that_dies_during_a_key_loses_no_answered_text` |
