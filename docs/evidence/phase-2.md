@@ -90,6 +90,9 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 - `:w` and the list of trusted projects still create and rename a file before the answer. On a very busy disk that can take longer than the UI waits. The UI then restarts the core, and allows three restarts in 60 seconds. Answered text stays in the session.
 - When the system never lets the core create the next session file, the core goes on in the current one. Nothing is lost, but the file grows and nobody is told.
 - A late session that is set aside is named in the status line before its file has that name. When the core ends in between, the next start does not mention the kept file.
+- ADR-0028 says that no key hits a text it was not meant for when a late session comes. A count, `Ctrl-W`, and the begun keys of a mapping do not hold the session back yet, so the next key goes to the restored text. Undo brings it back.
+- While someone stays in insert mode without typing, a late session that is ready still counts as a busy disk in the status line.
+- No test covers the palette, a begun command, and the end as reasons not to take a late session, or the report about a damaged file when a session of the first format is used instead.
 - Adding to an open file can also wait when the system has no room left for unwritten data. In the measurement above it took less than 0.1 seconds.
 - ADR-0032 says that a write is refused when Git finds another repository. It is refused also when Git finds none there. The schema file does not say that an empty list with version 0 takes back the problems of an open file; the Rust type does.
 - No test kills the language or Git host on Windows. Links and unreadable files are also tested only on Linux and macOS.
