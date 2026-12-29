@@ -60,7 +60,7 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 | Case | Evidence |
 | --- | --- |
 | Eight grammars | `rust_matches_its_golden_styles`, `lua_matches_its_golden_styles`, and `samples_match_their_golden_styles` in [`nvide-syntax`](../../crates/nvide-syntax/src/lib.rs) |
-| Hostile text | `hostile_text_gets_no_more_time_than_allowed` |
+| Hostile text | `hostile_text_gets_no_more_time_than_allowed`, and `hostile_text_does_not_hold_up_an_answer` in `workspace.rs` |
 | Ignores, links, binaries | `matches_come_in_order_and_ignored_binary_and_linked_files_are_left_out` in [`nvide-search`](../../crates/nvide-search/src/lib.rs) |
 | Permissions | `unreadable_files_do_not_stop_the_search` |
 | Cancellation | `a_search_stops_at_its_limit_and_when_nobody_listens` |
@@ -82,10 +82,11 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 
 - P2.1, P2.2, and ADR-0029 to ADR-0032 are PROPOSED. The owner authorized implementation before review; that is not a verdict.
 - Phase 1 has not exited. Its 14 days of use and its cold starts need a person.
-- On 2026-12-28 `no_answered_key_is_lost_whenever_the_core_is_killed` timed out twice on a development machine right after a build, at least once at the first request to a restarted core. It passed 37 times in a row after that. A disk that was still busy with the build would explain it, but that is not proven.
+- Two tests of `lifecycle.rs`, `no_answered_key_is_lost_whenever_the_core_is_killed` and `a_ui_that_dies_during_a_key_loses_no_answered_text`, sometimes time out on a development machine right after a build: twice on 2026-12-28 and once on 2026-12-29. No text was lost in those runs as far as the tests got. Measured on that machine while other programs wrote to the disk: creating or renaming a file, which the core does to store a session, took up to 7.8 seconds with 700 MB of writes and longer with more, although nobody asked it to flush. The UI gives up on a request after five. That fits, but the failure did not come back in 10 runs under such a load, so it is not proven.
 - No test kills the language or Git host on Windows. Links and unreadable files are also tested only on Linux and macOS.
 - In a project that was opened through a link, a rename is refused when the server names the real path of an open file.
 - Nothing limits the time and memory for parsing a hostile file under 4 MiB. It happens on a thread of its own, so typing goes on, but the colors of other files wait.
+- A file that is opened as `project/../x.rs` gets a language server although it is outside the project. Edits to it are refused.
 - No test uses a credential helper, signing, or SSH.
 - A search does not see the unsaved text of a file that was opened under a path with `..`.
 - `Cmd-Shift-P` has only been tested in code, not on a Mac.
