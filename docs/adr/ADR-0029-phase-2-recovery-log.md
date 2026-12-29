@@ -19,7 +19,8 @@ ADR-0028 stores a snapshot about one second after the last key, so a crash can l
 - One file is the log. Its records are snapshots, which are the session of ADR-0028, and the edits of one request. Each has a length and hashes. A snapshot replaces everything before it, and edits belong to the snapshot before them. Undo and redo are logged as the edits they make.
 - A request that opens, closes, or saves a document, or makes one changed or unchanged, adds a snapshot before the answer. The edits after it are then only those of changed documents.
 - The core answers after it added to the open file. It waits at most two seconds for a file to be created, renamed, or removed: at the start, at the end, and when the file in use failed or is gone.
-- When old records make the file larger than four times the last snapshot and 1 MiB, another thread creates a file with the next number. The core goes on with the old file until the new one exists. Then it writes a snapshot there and uses only that file. The thread flushes the new file to the disk and removes the old one after that. So a file with a whole snapshot exists at every moment, also after a power loss.
+- When old records make the file larger than four times the last snapshot and 1 MiB, another thread creates a file with the next number. The core goes on with the old file until the new one exists. Then it writes a snapshot there and uses only that file. The thread flushes the new file to the disk and removes the old ones after that, the oldest first. So a process that ends leaves a file with a whole snapshot at every moment, and replacing a file adds no loss when the power fails. A session file that was never flushed can still be lost then.
+- A normal end writes a snapshot without discarded text first. Its file is the last one to go, so discarded text does not come back when the disk is late.
 - While the disk does not create the new file, the timed snapshots wait, so that the old file does not grow by all unsaved text each second.
 - The snapshot is also renewed as in ADR-0028. When the unsaved text is over 16 MiB, it is renewed only for the reasons above and when the log passes 16 MiB. The rule that text over 16 MiB is not stored is withdrawn.
 - If a change cannot be logged, the core tries a snapshot. If that fails too, the status line says that changes are not protected.
@@ -27,7 +28,7 @@ ADR-0028 stores a snapshot about one second after the last key, so a crash can l
 ### Recovery
 
 - The core takes the file with the highest number that has a whole snapshot, reads its last snapshot, applies the edits after it, and goes on in the same file. A newer file without a whole snapshot was just begun and is ignored.
-- An incomplete last record belongs to a request that was never answered, so it is dropped. A complete record that fails its hash or does not fit the text is damage. The records before it are used, a copy of the file is kept as `*.damaged-<seconds>`, and the report says so.
+- An incomplete last record belongs to a request that was never answered, so it is dropped. A complete record that fails its hash or does not fit the text is damage. The records before it are used, a copy of the file is kept as `*.damaged-<seconds>`, and the report says so. That holds also for damage in an old part of the file: what follows it is only in the copy.
 - Recovered text that equals the file is not unsaved, which covers a crash between saving and the next snapshot. A file whose content hash changed otherwise is a conflict, and `:w` refuses as in ADR-0028. Modification times are not compared, because equal content with a new time is no conflict.
 - The status line reports which files got text back, which conflict, and which log was damaged.
 
