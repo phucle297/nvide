@@ -3,7 +3,7 @@
 use crate::{
     completion::{self, Completions},
     config::{Action, Config, Event, Lookup, Output, Raised},
-    document::{Document, DocumentError, Fingerprint},
+    document::{Document, DocumentError, Fingerprint, STILL_WRITING},
     editor::{Editor, Effect, Key, Register, Visible},
     explorer::{Choice, Explorer},
     git::{self, Git},
@@ -156,6 +156,10 @@ pub struct Workspace {
     disk_deadline: Instant,
     /// Documents that were saved late, until their `BufWritePost`.
     saved: Vec<DocumentId>,
+    /// Those that were saved again by that event, which must not go on forever.
+    quiet: Vec<DocumentId>,
+    /// Late failures that nobody has seen, because a command covers the status line.
+    failed: Vec<(DocumentId, String)>,
     next_id: usize,
     exit: bool,
     /// Where sessions are kept, until the first request tells which one is ours.
@@ -213,6 +217,8 @@ impl Default for Workspace {
             area: Rect::default(),
             disk_deadline: Instant::now(),
             saved: Vec::new(),
+            quiet: Vec::new(),
+            failed: Vec::new(),
             next_id: 1,
             exit: false,
             sessions: None,
@@ -496,7 +502,7 @@ impl Workspace {
                     let path = self.documents.get(&id).and_then(Document::being_saved);
                     let path = path.map(|(path, ..)| path.display().to_string());
                     let path = path.unwrap_or_default();
-                    self.report(&format!("the disk is slow and still writing {path}"));
+                    self.report(&format!("{STILL_WRITING} {path}"));
                 }
                 Ok(()) if then_close => self.close_tab(false),
                 Ok(()) => {
@@ -594,6 +600,13 @@ impl Workspace {
             self.message.push_str("; ");
         }
         self.message.push_str(message);
+    }
+
+    /// Removes the reports that begin so, because they are no longer true.
+    fn withdraw(&mut self, beginning: &str) {
+        let parts = self.message.split("; ");
+        let parts: Vec<_> = parts.filter(|p| !p.starts_with(beginning)).collect();
+        self.message = parts.join("; ");
     }
 
     /// Counts work that configuration started, and reports once when there is too much.
@@ -712,7 +725,8 @@ impl Workspace {
         let absolute = std::path::absolute(path).ok();
         let real = fs::canonicalize(path).ok();
         let open = self.documents.iter().find(|(_, document)| {
-            document.path().is_some_and(|open| {
+            let being_saved = document.being_saved().map(|(path, ..)| path);
+            document.path().into_iter().chain(being_saved).any(|open| {
                 Some(open) == absolute.as_deref()
                     || (real.is_some() && fs::canonicalize(open).ok() == real)
             })
@@ -789,10 +803,11 @@ impl Workspace {
 
     /// Discards changes and reads the file again.
     fn reload(&mut self) {
-        if !self.hear_saves() {
+        let id = self.tab().document;
+        self.hear_saves();
+        if self.report_failures(Some(id)) {
             return;
         }
-        let id = self.tab().document;
         if self.is_saving() {
             self.report(&DocumentError::StillSaving.to_string());
             return;
@@ -879,11 +894,11 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, force: bool) {
-        // Who discards text must know that it was not saved.
-        if !self.hear_saves() {
+        self.hear_saves();
+        let document = self.tab().document;
+        if self.report_failures(Some(document)) {
             return;
         }
-        let document = self.tab().document;
         let is_last = self.windows.len() == 1 && self.window().tabs.len() == 1;
         if self.is_saving() && self.uses(document) == 1 && !(force && is_last) {
             let leave = if is_last { ":q!" } else { ":qa!" };
@@ -896,6 +911,9 @@ impl Workspace {
             .is_some_and(Document::is_dirty);
         if dirty && !force && self.uses(document) == 1 {
             self.report("unsaved changes; :w saves, :q! discards");
+            return;
+        }
+        if is_last && !force && self.is_trust_late(":q!") {
             return;
         }
         if is_last {
@@ -929,7 +947,8 @@ impl Workspace {
     }
 
     fn close_all(&mut self, force: bool) {
-        if !self.hear_saves() {
+        self.hear_saves();
+        if self.report_failures(None) || (!force && self.is_trust_late(":qa!")) {
             return;
         }
         if !force && self.documents.values().any(Document::is_saving) {
@@ -972,14 +991,12 @@ impl Workspace {
             "leaves and can lose the text"
         };
         let problem = DocumentError::StillSaving;
-        self.report(&format!("{problem}; {leave} {what}"));
+        self.report(&format!("{problem}, and {leave} {what}"));
     }
 
-    /// Looks whether the disk finished the saves that nobody waits for. Returns whether none of
-    /// them failed.
-    fn hear_saves(&mut self) -> bool {
+    /// Looks whether the disk finished the saves that nobody waits for.
+    fn hear_saves(&mut self) {
         let mut reports = Vec::new();
-        let mut all_saved = true;
         for (id, document) in &mut self.documents {
             match document.finish_save(Instant::now()) {
                 Some(Ok(())) => {
@@ -988,29 +1005,55 @@ impl Workspace {
                     reports.push(format!("saved {}", path.unwrap_or_default()));
                 }
                 Some(Err(error)) => {
-                    all_saved = false;
-                    reports.push(format!("not saved: {}: {error}", title(document)));
+                    let report = format!("not saved: {}: {error}", title(document));
+                    self.failed.push((*id, report.clone()));
+                    reports.push(report);
                 }
                 None => {}
             }
         }
-        for report in &reports {
-            self.report(report);
+        if !reports.is_empty() {
+            if !self.documents.values().any(Document::is_saving) {
+                self.withdraw(STILL_WRITING);
+            }
+            self.report(&reports.join("; "));
             self.note_changes();
         }
         if !self.is_between_commands() {
-            return all_saved;
+            return;
         }
         for id in std::mem::take(&mut self.saved) {
+            if let Some(at) = self.quiet.iter().position(|quiet| *quiet == id) {
+                self.quiet.remove(at);
+                continue;
+            }
             let path = self.documents.get(&id).and_then(Document::path);
             let path = path.map(Path::to_owned);
             self.show_for(id, |workspace| workspace.after_save(id, path));
         }
-        all_saved
+    }
+
+    /// Reports the late failures that were not seen, of one document or of all. Returns whether
+    /// there were any. Who discards text must know that it was not saved.
+    fn report_failures(&mut self, only: Option<DocumentId>) -> bool {
+        let failed = std::mem::take(&mut self.failed);
+        let (reported, kept): (Vec<_>, _) = failed
+            .into_iter()
+            .partition(|(id, _)| only.map_or(true, |only| only == *id));
+        self.failed = kept;
+        for (_, report) in &reported {
+            if !self.message.contains(report) {
+                self.report(report);
+            }
+        }
+        !reported.is_empty()
     }
 
     fn after_save(&mut self, id: DocumentId, path: Option<PathBuf>) {
         self.raise_for(Event::BufWritePost, id, path);
+        if self.documents.get(&id).is_some_and(Document::is_saving) {
+            self.quiet.push(id);
+        }
         if self.places_shown && self.git_listed {
             self.reread_git();
         }
@@ -1045,8 +1088,10 @@ impl Workspace {
 
     /// Saves the focused document with its events. `is_saving` tells whether the disk is late.
     fn save(&mut self, path: Option<&Path>, force: bool) -> Result<(), String> {
-        // It can have finished the last one.
+        // It can have finished the last one, and this one makes up for a failure.
         self.hear_saves();
+        let id = self.tab().document;
+        self.failed.retain(|(failed, _)| *failed != id);
         let id = self.tab().document;
         let own = self.documents.get(&id).and_then(Document::path);
         let target = path.or(own).map(Path::to_owned);
@@ -1076,7 +1121,7 @@ impl Workspace {
             let saving: Vec<_> = saving.map(title).collect();
             if !saving.is_empty() {
                 let names = saving.join(", ");
-                self.report(&format!("the disk is slow and still writing {names}"));
+                self.report(&format!("{STILL_WRITING} {names}"));
             }
         } else {
             self.report(&format!("not saved: {}", failures.join("; ")));
@@ -1357,10 +1402,7 @@ impl Workspace {
         match written {
             Some(Ok(())) => {
                 self.stored = self.basis();
-                // No longer true.
-                let parts = self.message.split("; ");
-                let parts: Vec<_> = parts.filter(|p| !p.starts_with(UNPROTECTED)).collect();
-                self.message = parts.join("; ");
+                self.withdraw(UNPROTECTED);
             }
             Some(Err(error)) => {
                 let problem = format!("{UNPROTECTED}: {error}");
@@ -1523,6 +1565,10 @@ impl Workspace {
     // Trust
 
     fn is_trusted(&mut self) -> bool {
+        // Who withdraws trust does not want programs to run until a slow disk has stored it.
+        if matches!(self.trusting, Some((false, _))) {
+            return false;
+        }
         let known = self.trusted.unwrap_or_else(|| {
             let state = self.state.as_ref();
             state.is_some_and(|state| trust::is_trusted(state, &self.project))
@@ -1534,7 +1580,7 @@ impl Workspace {
         let now = Instant::now();
         self.hear_trust(now);
         if self.trusting.is_some() {
-            self.report("the disk is still writing the last change of trust");
+            self.report("the last change of trust is still being written");
             return;
         }
         let project = self.project.clone();
@@ -1548,11 +1594,41 @@ impl Workspace {
         }
         self.hear_trust(self.disk_deadline);
         if self.trusting.is_some() {
-            self.report("trust is unchanged until the slow disk has written it");
+            if !trust {
+                self.use_trust();
+            }
+            self.report(if trust {
+                "trust is unchanged until the slow disk has written it"
+            } else {
+                "no programs run here now, and the slow disk is still writing that"
+            });
         }
     }
 
-    /// Lets a change of trust count once the list is stored.
+    /// Says that the last change of trust would be lost, and what the command `leave` would do.
+    fn is_trust_late(&mut self, leave: &str) -> bool {
+        self.hear_trust(Instant::now());
+        let is_late = self.trusting.is_some();
+        if is_late {
+            let problem = "the last change of trust is still being written";
+            self.report(&format!("{problem}, and {leave} can lose it"));
+        }
+        is_late
+    }
+
+    /// Lets programs run or stops them.
+    fn use_trust(&mut self) {
+        self.trusted = None;
+        self.trust_explained = true;
+        // Another project can be open by now.
+        let is_trusted = self.is_trusted();
+        self.language = self.language.take().filter(|_| is_trusted);
+        if let Some(git) = &mut self.git {
+            git.set_trusted(is_trusted);
+        }
+    }
+
+    /// Lets a change of trust count once the list is stored, or forgets it when that failed.
     fn hear_trust(&mut self, until: Instant) {
         let Some((trust, answer)) = &self.trusting else {
             return;
@@ -1562,16 +1638,7 @@ impl Workspace {
         };
         let trust = *trust;
         self.trusting = None;
-        if result.is_ok() {
-            self.trusted = None;
-            self.trust_explained = true;
-            // Another project can be open by now.
-            let is_trusted = self.is_trusted();
-            self.language = self.language.take().filter(|_| is_trusted);
-            if let Some(git) = &mut self.git {
-                git.set_trusted(is_trusted);
-            }
-        }
+        self.use_trust();
         self.report(&match result {
             Ok(path) if trust => format!("programs may run in {}", path.display()),
             Ok(path) => format!("no programs run in {}", path.display()),
@@ -2321,6 +2388,9 @@ impl Workspace {
         // After the keys, which clear older messages.
         self.receive_late_session(true);
         self.work_when_due();
+        if self.is_between_commands() {
+            self.report_failures(None);
+        }
         self.protect();
         let wait = self.next_work();
         if !self.is_completing() {
@@ -3877,7 +3947,7 @@ mod tests {
         let view = poll(&mut workspace);
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(view.dirty && !view.exit, "{view:?}");
-        assert!(view.message.contains("slow"), "{}", view.message);
+        assert!(view.message.contains(STILL_WRITING), "{}", view.message);
         assert!(!view.message.contains("saved") && !view.message.contains("wrote"));
 
         // Nothing gives the text up or lets an old one win.
@@ -3945,23 +4015,66 @@ mod tests {
     fn who_discards_text_hears_first_that_its_save_failed() -> TestResult {
         let (state, project) = project("slow-save-fails")?;
         let path = project.join("a.txt");
-        let mut workspace = start(&state);
-        open(&mut workspace, &path);
-        press(&mut workspace, KeyCode::Text, "x");
-        block(&path)?;
-        command(&mut workspace, ":w!");
-        // Every name for the new content is taken.
-        for number in 0..10 {
-            let name = format!(".a.txt.nvide-{}-{number}.tmp", std::process::id());
-            fs::write(project.join(name), "")?;
+        // How much is typed when the failure comes.
+        for typed in 0..=4 {
+            let line = if typed % 2 == 0 { ":qa!" } else { ":q!" };
+            let typed = typed.min(line.len());
+            let mut workspace = start(&state);
+            let _ = fs::remove_file(&path);
+            fs::write(&path, "one")?;
+            open(&mut workspace, &path);
+            press(&mut workspace, KeyCode::Text, "x");
+            block(&path)?;
+            command(&mut workspace, ":w!");
+            // Every name for the new content is taken.
+            for number in 0..10 {
+                let name = format!(".a.txt.nvide-{}-{number}.tmp", std::process::id());
+                fs::write(project.join(name), "")?;
+            }
+            press(&mut workspace, KeyCode::Text, &line[..typed]);
+            let _reader = fs::File::open(&path)?;
+            std::thread::sleep(Duration::from_millis(200));
+            if typed > 0 {
+                // The command line covers this message.
+                assert!(poll(&mut workspace).message.contains("not saved"));
+            }
+            press(&mut workspace, KeyCode::Text, &line[typed..]);
+            let view = press(&mut workspace, KeyCode::Enter, "");
+            assert!(!view.exit && view.dirty, "{line} after {typed}");
+            assert!(view.message.contains("not saved"), "{}", view.message);
+            assert!(command(&mut workspace, line).exit);
         }
-        press(&mut workspace, KeyCode::Text, ":q!");
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handler_that_saves_again_ends_also_on_a_slow_disk() -> TestResult {
+        let (state, project) = project("slow-save-loop")?;
+        let config = state.with_file_name("config");
+        fs::create_dir_all(&config)?;
+        let handler = "nvide.autocmd('BufWritePost', function(e) print('wrote it') end)";
+        fs::write(config.join("init.lua"), handler)?;
+        let path = project.join("a.txt");
+        let mut workspace = Workspace::new(Config::load(Some(config)));
+        open(&mut workspace, &path);
+        let id = workspace.tab().document;
+        block(&path)?;
+        let view = command(&mut workspace, ":w!");
+        assert!(view.message.contains(STILL_WRITING));
+        // As if the handler of this event had begun the save that runs.
+        workspace.after_save(id, Some(path.clone()));
+        workspace.message.clear();
+        // The same file under the name that it will have.
+        let shown = command(&mut workspace, &format!(":e {}", path.display()));
+        assert_eq!(shown.panes[0].header, view.panes[0].header);
         let _reader = fs::File::open(&path)?;
-        std::thread::sleep(Duration::from_millis(200));
-        let view = press(&mut workspace, KeyCode::Enter, "");
-        assert!(!view.exit && view.dirty);
-        assert!(view.message.contains("not saved"), "{}", view.message);
-        assert!(command(&mut workspace, ":q!").exit);
+        let view = wait_for_save(&mut workspace, shown);
+        assert!(view.message.contains("saved") && !view.message.contains("wrote"));
+        assert!(!view.message.contains(STILL_WRITING), "{}", view.message);
+        assert!(workspace.quiet.is_empty() && workspace.saved.is_empty());
+        assert!(command(&mut workspace, ":w").message.contains("wrote it"));
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
@@ -4000,6 +4113,26 @@ mod tests {
             view.message
         );
         assert!(workspace.is_trusted());
+
+        // Withdrawing it counts at once.
+        let stored = fs::read(&list)?;
+        block(&list)?;
+        let view = command(&mut workspace, ":trust off");
+        assert!(view.message.contains("no programs run"), "{}", view.message);
+        assert!(!workspace.is_trusted());
+        let view = command(&mut workspace, ":qa");
+        assert!(!view.exit && view.message.contains("can lose it"));
+        fs::write(&list, stored)?;
+        let _reader = fs::File::open(&list)?;
+        for _ in 0..100 {
+            if workspace.trusting.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            poll(&mut workspace);
+        }
+        assert!(workspace.trusting.is_none() && !workspace.is_trusted());
+        assert!(command(&mut workspace, ":qa").exit);
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }

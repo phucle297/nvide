@@ -3,14 +3,18 @@
 use crate::session::{in_background, wait};
 use nvide_buffer::{Buffer, BufferError, Edit, EditBatch, EditOutcome, RopeBuffer, UndoNodeId};
 use std::{
+    collections::BTreeSet,
     fmt,
     fs::{self, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{mpsc::Receiver, Arc},
+    sync::{mpsc::Receiver, Arc, Mutex, PoisonError},
     time::Instant,
 };
+
+/// How messages begin that are true only while a save runs.
+pub const STILL_WRITING: &str = "the disk is still writing";
 
 #[derive(Debug)]
 pub enum DocumentError {
@@ -21,6 +25,7 @@ pub enum DocumentError {
     AlreadyExists(PathBuf),
     NoPath,
     StillSaving,
+    AlreadySaving(PathBuf),
 }
 
 impl fmt::Display for DocumentError {
@@ -38,7 +43,12 @@ impl fmt::Display for DocumentError {
                 path.display()
             ),
             Self::NoPath => formatter.write_str("no file name; use :w path"),
-            Self::StillSaving => formatter.write_str("the disk is still writing the last save"),
+            Self::StillSaving => write!(formatter, "{STILL_WRITING} the last save"),
+            Self::AlreadySaving(path) => write!(
+                formatter,
+                "another file is just being saved as {}",
+                path.display()
+            ),
         }
     }
 }
@@ -277,7 +287,8 @@ impl Document {
         let text = Arc::new(self.buffer.text());
         let (target, content) = (path.clone(), Arc::clone(&text));
         let answer = in_background(move || {
-            Ok(check(&target).and_then(|()| {
+            Ok(Claim::new(&target).and_then(|_claim| {
+                check(&target)?;
                 let failed = |error| io_error(&target, error);
                 let new = Replacement::write(&target, content.as_bytes()).map_err(failed)?;
                 // The disk can have taken long.
@@ -317,6 +328,36 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, DocumentError> {
 
 fn fingerprint(path: &Path) -> Result<Option<Fingerprint>, DocumentError> {
     Ok(read_file(path)?.map(|bytes| Fingerprint::of(&bytes)))
+}
+
+/// The only save of this process that may write to a file now. Without it, two documents could both
+/// find that a new file does not exist, and the later one would replace the other's text.
+struct Claim(PathBuf);
+
+static CLAIMED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+impl Claim {
+    fn new(path: &Path) -> Result<Self, DocumentError> {
+        // One file can have several names. That of a new one is in a directory that exists.
+        let real =
+            fs::canonicalize(path).or_else(|error| match (path.parent(), path.file_name()) {
+                (Some(directory), Some(name)) => Ok(fs::canonicalize(directory)?.join(name)),
+                _ => Err(error),
+            });
+        let real = real.map_err(|error| io_error(path, error))?;
+        let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !claimed.insert(real.clone()) {
+            return Err(DocumentError::AlreadySaving(path.to_owned()));
+        }
+        Ok(Self(real))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+        claimed.remove(&self.0);
+    }
 }
 
 /// New content that is on the disk beside the file it will replace. Without `replace` it goes away.
@@ -534,6 +575,39 @@ mod tests {
         let _reader = fs::File::open(&copy)?;
         assert!(matches!(document.finish_save(soon()), Some(Ok(()))));
         assert!(!document.is_dirty() && document.path() == Some(&copy));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_documents_are_not_saved_to_one_file_at_once() -> TestResult {
+        let directory = TestDirectory::new()?;
+        let path = directory.file("a.txt");
+        block(&path)?;
+        let (mut first, mut second) = (Document::default(), Document::default());
+        insert(&mut first, "first")?;
+        insert(&mut second, "second")?;
+        first.save_as(&path, true, Instant::now())?;
+        while CLAIMED
+            .lock()
+            .map_err(|_| "poisoned")?
+            .iter()
+            .all(|p| !p.ends_with("a.txt"))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let other_name = directory.file(".").join("a.txt");
+        assert!(matches!(
+            second.save_as(&other_name, true, soon()),
+            Err(DocumentError::AlreadySaving(_))
+        ));
+        assert!(second.is_dirty());
+        let _reader = fs::File::open(&path)?;
+        assert!(matches!(first.finish_save(soon()), Some(Ok(()))));
+        assert!(second.save_as(&path, false, soon()).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "first");
+        second.save_as(&path, true, soon())?;
+        assert_eq!(fs::read_to_string(&path)?, "second");
         Ok(())
     }
 
