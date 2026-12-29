@@ -18,7 +18,7 @@ ADR-0028 stores a snapshot about one second after the last key, so a crash can l
 - It does not promise to survive a power loss or a system crash. Waiting for the disk took 0.2 to 1.4 seconds in measurements, which is too slow for each key.
 - One file is the log. Its records are snapshots, which are the session of ADR-0028, and the edits of one request. Each has a length and hashes. A snapshot replaces everything before it, and edits belong to the snapshot before them. Undo and redo are logged as the edits they make.
 - A request that opens, closes, or saves a document, or makes one changed or unchanged, adds a snapshot before the answer. The edits after it are then only those of changed documents.
-- The core answers after it added to the open file. It never waits for a file to be created, renamed, or removed, except at the start and the end, and then at most two seconds.
+- The core answers after it added to the open file. It waits at most two seconds for a file to be created, renamed, or removed: at the start, at the end, and when the file in use failed or is gone.
 - When old records make the file larger than four times the last snapshot and 1 MiB, another thread creates a file with the next number. The core goes on with the old file until the new one exists. Then it writes a snapshot there and uses only that file. The thread flushes the new file to the disk and removes the old one after that. So a file with a whole snapshot exists at every moment, also after a power loss.
 - While the disk does not create the new file, the timed snapshots wait, so that the old file does not grow by all unsaved text each second.
 - The snapshot is also renewed as in ADR-0028. When the unsaved text is over 16 MiB, it is renewed only for the reasons above and when the log passes 16 MiB. The rule that text over 16 MiB is not stored is withdrawn.
@@ -60,7 +60,7 @@ The buffer reports the edits of each change. Extmarks and language servers can u
 
 ## Migration
 
-This is the second format of the session. The first one, with its separate log, is read and then replaced. When it is newer than a file of the second format, an older NVide wrote it, and it is used.
+This is the second format of the session. The first one, with its separate log, is read and then replaced. When it is newer than the last whole snapshot of the second format, an older NVide wrote it, and it is used. It is removed only after a snapshot replaces it.
 
 ## Scalability
 

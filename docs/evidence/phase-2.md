@@ -72,8 +72,8 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 | --- | --- |
 | Core killed before and after answers | `no_answered_key_is_lost_whenever_the_core_is_killed` in [`lifecycle.rs`](../../crates/nvide-core/tests/lifecycle.rs) |
 | Core killed while the session file is replaced | `no_answered_text_is_lost_while_the_session_file_is_replaced`; `a_long_file_is_replaced_and_every_step_can_be_the_last` in [`session.rs`](../../crates/nvide-core/src/session.rs) |
-| A disk that creates no file, simulated on Linux and macOS | `a_disk_that_creates_nothing_stops_neither_edits_nor_snapshots` in `session.rs`, `a_busy_disk_is_reported_at_the_start_and_does_not_stop_typing` in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs) |
-| Sessions of the first format | `a_session_of_the_first_format_is_read_and_replaced` in `session.rs` |
+| A disk that creates no file, simulated on Linux and macOS | `a_disk_that_creates_nothing_stops_neither_edits_nor_snapshots` in `session.rs`, `a_busy_disk_is_reported_at_the_start_and_does_not_stop_typing` in [`workspace.rs`](../../crates/nvide-core/src/workspace.rs); on Linux `a_session_that_opens_late_protects_the_text_and_replaces_none` there |
+| Sessions of the first format | `a_session_of_the_first_format_is_read_and_replaced` and `a_file_that_was_just_begun_hides_no_session_of_the_first_format` in `session.rs` |
 | UI lost before and after an answer, alone and with the core | `a_ui_that_dies_during_a_key_loses_no_answered_text` |
 | Terminal host | `losing_the_terminal_host_leaves_the_editor_usable` |
 | Language host, idle and with a question open | [`language.rs`](../../crates/nvide-core/tests/language.rs), Linux and macOS |
@@ -85,8 +85,9 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 
 - Both reviewers are agents. Their agreement covers the implementation and the documents, not the exit of Phase 2.
 - Phase 1 has not exited. Its 14 days of use and its cold starts need a person.
-- Before the session was one file, two tests of `lifecycle.rs`, `no_answered_key_is_lost_whenever_the_core_is_killed` and `a_ui_that_dies_during_a_key_loses_no_answered_text`, sometimes timed out on a development machine right after a build: twice on 2026-12-28 and once on 2026-12-29. Creating or renaming a file took up to 7.8 seconds on that machine while other programs wrote to the disk, and the UI gives up on a request after five. That fits, but the failure did not come back in 10 runs under such a load, so it is not proven. The core now waits at most two seconds for a session file, and only at the start and the end.
+- Before the session was one file, two tests of `lifecycle.rs`, `no_answered_key_is_lost_whenever_the_core_is_killed` and `a_ui_that_dies_during_a_key_loses_no_answered_text`, sometimes timed out on a development machine right after a build: twice on 2026-12-28 and once on 2026-12-29. Creating or renaming a file took up to 7.8 seconds on that machine while other programs wrote to the disk, and the UI gives up on a request after five. That fits, but the failure did not come back in 10 runs under such a load, so it is not proven. The core now waits at most two seconds for a session file, and only at the start, at the end, and when the file in use failed.
 - `:w` and the list of trusted projects still create and rename a file before the answer. On a very busy disk that can take longer than the UI waits. The UI then restarts the core, and allows three restarts in 60 seconds. Answered text stays in the session.
+- When the system never lets the core create the next session file, the core goes on in the current one. Nothing is lost, but the file grows and nobody is told.
 - Adding to an open file can also wait when the system has no room left for unwritten data. In the measurement above it took less than 0.1 seconds.
 - ADR-0032 says that a write is refused when Git finds another repository. It is refused also when Git finds none there. The schema file does not say that an empty list with version 0 takes back the problems of an open file; the Rust type does.
 - No test kills the language or Git host on Windows. Links and unreadable files are also tested only on Linux and macOS.
