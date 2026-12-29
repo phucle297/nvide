@@ -1128,10 +1128,8 @@ impl Workspace {
         if self.exit {
             return;
         }
-        let editor = &self.tab().editor;
-        let is_typing = editor.mode() != Mode::Normal || editor.is_mid_command();
-        let is_busy = is_key || is_typing || self.palette.is_some();
-        if !is_busy || self.documents.values().any(Document::is_dirty) {
+        let is_free = !is_key && self.is_between_commands();
+        if is_free || self.documents.values().any(Document::is_dirty) {
             self.receive_session(Instant::now());
         }
     }
@@ -3623,13 +3621,19 @@ mod tests {
         // It does not come under the fingers of someone who is about to type.
         let (mut workspace, _, lock) = start_busy(&state, &project)?;
         press(&mut workspace, KeyCode::Escape, "");
-        press(&mut workspace, KeyCode::Text, "i");
         let_come(&lock)?;
-        for _ in 0..3 {
+        for (code, keys, ctrl) in [
+            (KeyCode::Text, "i", false),
+            (KeyCode::Text, "2", false),
+            (KeyCode::Text, "d", false),
+            (KeyCode::Text, "w", true),
+            (KeyCode::Text, "P", true),
+        ] {
+            send(&mut workspace, code, keys, ctrl);
             assert!(poll(&mut workspace).refresh_ms > 0);
+            assert!(workspace.store.is_none(), "{keys}");
+            press(&mut workspace, KeyCode::Escape, "");
         }
-        assert!(workspace.store.is_none());
-        press(&mut workspace, KeyCode::Escape, "");
         let view = press(&mut workspace, KeyCode::Text, "l");
         assert!(workspace.store.is_none(), "a key is for the text before");
         assert_eq!(look(&mut workspace, view).panes[1].lines, ["first"]);
