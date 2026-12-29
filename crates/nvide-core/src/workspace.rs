@@ -1044,7 +1044,16 @@ impl Workspace {
     /// Restores a session, unless it came so late that this would replace new text.
     fn take_session(&mut self, session: Session) {
         if !self.documents.values().any(Document::is_dirty) {
-            return self.restore(session);
+            let focus = self.focus;
+            if self.documents.values().any(|d| d.path().is_some()) {
+                self.report("the last session came late and replaced the open files");
+            }
+            self.restore(session);
+            if focus == Focus::Terminal {
+                // What is typed there must not go into a document.
+                self.focus = focus;
+            }
+            return;
         }
         if let Some(store) = &mut self.store {
             let kept = store.set_aside();
@@ -1059,9 +1068,13 @@ impl Workspace {
         let mut opened = Vec::new();
         let mut restored = Vec::new();
         let mut documents = BTreeMap::new();
-        for (id, saved) in session.documents {
+        let mut numbers = BTreeMap::new();
+        for (old, saved) in session.documents {
             match open_saved(saved) {
                 Ok(document) => {
+                    // A number of this run may stand for another text with the servers and colors.
+                    let id = self.new_id();
+                    numbers.insert(old, id);
                     if document.is_dirty() {
                         restored.push(title(&document));
                     }
@@ -1081,17 +1094,15 @@ impl Workspace {
         let mut windows = BTreeMap::new();
         for (id, saved) in session.windows {
             // Tabs of files that are gone disappear, and so do windows without tabs.
-            let gone = |tab: &&SavedTab| !documents.contains_key(&tab.document);
+            let gone = |tab: &&SavedTab| !numbers.contains_key(&tab.document);
             let before = saved.tabs[..saved.active].iter().filter(gone).count();
-            let tabs: Vec<Tab> = saved
-                .tabs
-                .iter()
-                .filter(|tab| !gone(tab))
-                .map(|tab| Tab {
-                    document: tab.document,
+            let tabs = saved.tabs.iter().filter_map(|tab| {
+                Some(Tab {
+                    document: *numbers.get(&tab.document)?,
                     editor: Editor::at(tab.offset, tab.top),
                 })
-                .collect();
+            });
+            let tabs: Vec<Tab> = tabs.collect();
             if tabs.is_empty() {
                 layout = layout.and_then(|layout| layout.without(id));
             } else {
@@ -3403,11 +3414,16 @@ mod tests {
         let expected = "changes are not protected: the disk is busy";
         assert!(view.message.contains(expected), "{}", view.message);
         press(&mut workspace, KeyCode::Escape, "");
-        let view = press(&mut workspace, KeyCode::Text, keys);
-        assert!(view.message.contains(expected), "{}", view.message);
+        let mut view = press(&mut workspace, KeyCode::Text, keys);
+        if keys.starts_with(':') {
+            view = press(&mut workspace, KeyCode::Enter, "");
+            // Its colors are there, as for a file that was looked at.
+            while view.refresh_ms == REFRESH_MS {
+                view = poll(&mut workspace);
+            }
+        }
         assert!(started.elapsed() < Duration::from_secs(4));
         let _reader = fs::File::open(&lock)?;
-        let mut view = view;
         for _ in 0..1_000 {
             if workspace.store.is_some() && !workspace.stored.is_empty() {
                 break;
@@ -3444,6 +3460,36 @@ mod tests {
         // Nothing was typed, so the session is restored.
         let (workspace, view) = start_late(&state, &project, "l")?;
         assert_eq!(view.panes[1].lines, ["first"]);
+        drop(workspace);
+
+        // Servers and colors know a document by its number and version. The restored text has
+        // both of the file that was opened meanwhile, unless it gets a number of its own.
+        let path = project.join("a.rs");
+        fs::write(&path, "fn a() {}\n// text\n")?;
+        let line = format!(":e {}", path.display());
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        command(&mut workspace, &line);
+        press(&mut workspace, KeyCode::Text, "ddp");
+        drop(workspace);
+        let (mut workspace, view) = start_late(&state, &project, &line)?;
+        assert_eq!(view.panes[1].lines[..2], ["// text", "fn a() {}"]);
+        assert!(view.message.contains("came late"), "{}", view.message);
+        let comment = |view: &EditorView| {
+            let first = view.panes[1].styles.first();
+            first.is_some_and(|(span, style)| span.row == 0 && *style == Style::Comment)
+        };
+        let mut view = view;
+        for _ in 0..1_000 {
+            if comment(&view) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            view = poll(&mut workspace);
+        }
+        assert!(comment(&view), "{:?}", view.panes[1].styles);
+        press(&mut workspace, KeyCode::Text, "u");
+        command(&mut workspace, ":w");
         drop(workspace);
 
         // Both texts stay, the one on the screen and the one that came too late.
