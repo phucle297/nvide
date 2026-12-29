@@ -136,6 +136,8 @@ pub struct Workspace {
     completing: bool,
     /// Whether programs may run in the project. `None` until something needs to know.
     trusted: Option<bool>,
+    /// A change of trust that is not stored yet.
+    trusting: Option<(bool, Receiver<std::io::Result<PathBuf>>)>,
     /// The user was told how to trust the project.
     trust_explained: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
@@ -197,6 +199,7 @@ impl Default for Workspace {
             completions: None,
             completing: false,
             trusted: None,
+            trusting: None,
             trust_explained: false,
             choosing_window: false,
             register: Register::default(),
@@ -1438,6 +1441,7 @@ impl Workspace {
         }
         let now = Instant::now();
         self.hear_saves();
+        self.hear_trust(now);
         if self.autosave_due().is_some_and(|due| due <= now) {
             // One try for each change. A file that changed on disk is reported, not overwritten.
             self.unsaved_since = None;
@@ -1465,7 +1469,7 @@ impl Workspace {
         }
         let now = Instant::now();
         let is_saving = self.documents.values().any(Document::is_saving);
-        let recheck = is_saving.then(|| now + DISK_RECHECK);
+        let recheck = (is_saving || self.trusting.is_some()).then(|| now + DISK_RECHECK);
         let next = [self.autosave_due(), self.store_due(), recheck];
         let next = next.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(now))
@@ -1527,23 +1531,52 @@ impl Workspace {
     }
 
     fn trust(&mut self, trust: bool) {
-        let result = match &self.state {
-            Some(state) => trust::set(state, &self.project, trust),
+        let now = Instant::now();
+        self.hear_trust(now);
+        if self.trusting.is_some() {
+            self.report("the disk is still writing the last change of trust");
+            return;
+        }
+        let project = self.project.clone();
+        let started = match self.state.clone() {
+            Some(state) => session::in_background(move || trust::set(&state, &project, trust)),
             None => Err(std::io::Error::other("there is no place to remember it")),
         };
+        match started {
+            Ok(answer) => self.trusting = Some((trust, answer)),
+            Err(error) => self.report(&format!("trust is unchanged: {error}")),
+        }
+        self.hear_trust(self.disk_deadline);
+        if self.trusting.is_some() {
+            self.report("trust is unchanged until the slow disk has written it");
+        }
+    }
+
+    /// Lets a change of trust count once the list is stored.
+    fn hear_trust(&mut self, until: Instant) {
+        let Some((trust, answer)) = &self.trusting else {
+            return;
+        };
+        let Some(result) = session::wait(answer, until) else {
+            return;
+        };
+        let trust = *trust;
+        self.trusting = None;
         if result.is_ok() {
             self.trusted = None;
             self.trust_explained = true;
-            self.language = self.language.take().filter(|_| trust);
+            // Another project can be open by now.
+            let is_trusted = self.is_trusted();
+            self.language = self.language.take().filter(|_| is_trusted);
             if let Some(git) = &mut self.git {
-                git.set_trusted(trust);
+                git.set_trusted(is_trusted);
             }
         }
-        self.message = match result {
+        self.report(&match result {
             Ok(path) if trust => format!("programs may run in {}", path.display()),
             Ok(path) => format!("no programs run in {}", path.display()),
             Err(error) => format!("trust is unchanged: {error}"),
-        };
+        });
     }
 
     // Language servers
@@ -3929,6 +3962,44 @@ mod tests {
         assert!(!view.exit && view.dirty);
         assert!(view.message.contains("not saved"), "{}", view.message);
         assert!(command(&mut workspace, ":q!").exit);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_counts_when_a_slow_disk_has_stored_it() -> TestResult {
+        let (state, project) = project("slow-trust")?;
+        fs::create_dir_all(&state)?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        let list = state.join("trusted");
+        block(&list)?;
+        let started = Instant::now();
+        let mut view = command(&mut workspace, ":trust");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(view.message.contains("unchanged until"), "{}", view.message);
+        assert!(command(&mut workspace, ":trust")
+            .message
+            .contains("last change"));
+        // The old list is read, then the new one waits for the pipe again.
+        fs::write(&list, "")?;
+        let _reader = fs::File::open(&list)?;
+        for _ in 0..100 {
+            if workspace.trusting.is_none() {
+                break;
+            }
+            assert!(view.refresh_ms > 0);
+            std::thread::sleep(Duration::from_millis(50));
+            view = poll(&mut workspace);
+        }
+        assert!(
+            view.message.contains("programs may run"),
+            "{}",
+            view.message
+        );
+        assert!(workspace.is_trusted());
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
