@@ -6,7 +6,7 @@ mod fake_server;
 
 use common::*;
 use nvide_ipc::schema;
-use std::{error::Error, path::Path, time::Duration};
+use std::{error::Error, io::Write, path::Path, time::Duration};
 
 const ASKING: &str = "asking the language server";
 
@@ -16,7 +16,59 @@ fn main() -> Result<(), Box<dyn Error>> {
     if name.file_stem().is_some_and(|name| name == "rust-analyzer") {
         return Ok(fake_server::run()?);
     }
+    if let Some(starts) = std::env::var_os(ENDING_HOST) {
+        return end_at_once(Path::new(&starts));
+    }
+    a_language_host_that_keeps_ending_stays_off()?;
     a_trusted_project_shows_problems_and_survives_losing_the_language_host()
+}
+
+/// Makes this program a language host that ends at its first request. Names the file that counts
+/// the starts.
+const ENDING_HOST: &str = "NVIDE_TEST_ENDING_HOST";
+
+fn end_at_once(starts: &Path) -> Result<(), Box<dyn Error>> {
+    let mut starts = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(starts)?;
+    starts.write_all(b".")?;
+    let endpoint = std::env::args().skip_while(|name| name != "--endpoint");
+    let endpoint = endpoint.skip(1).next().ok_or("no endpoint")?;
+    let stream = nvide_ipc::LocalStream::connect(&endpoint)?;
+    nvide_ipc::serve(stream, schema::Role::Language, |_| std::process::exit(1))?;
+    Ok(())
+}
+
+fn a_language_host_that_keeps_ending_stays_off() -> Result<(), Box<dyn Error>> {
+    let root = std::env::temp_dir().join(format!("nvide-ending-host-{}", std::process::id()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(project.join("a.rs"), "one\n")?;
+    let endpoint = test_endpoint("ending-host")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let mut child = core_command(&endpoint, &root.join("state"))
+        .env("NVIDE_LANG_BIN", std::env::current_exe()?)
+        .env(ENDING_HOST, root.join("starts"))
+        .spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+    client.open(&schema::OpenRequest {
+        trace_id: 1,
+        size: SIZE,
+        path: project.display().to_string(),
+    })?;
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    press(&mut client, schema::KeyCode::Text, ":trust", false)?;
+    press(&mut client, schema::KeyCode::Enter, "", false)?;
+    press(&mut client, schema::KeyCode::Text, "ix", false)?;
+    let off = "language servers are off";
+    let view = view_until(&mut client, |view| view.message.contains(off))?;
+    assert_eq!(view.panes[1].lines[0], "xone");
+    assert_eq!(std::fs::read_to_string(root.join("starts"))?, ".....");
+    child.kill()?;
+    child.wait()?;
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
 }
 
 fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
@@ -193,18 +245,36 @@ fn a_trusted_project_shows_problems_and_survives_losing_the_language_host(
     #[cfg(unix)]
     {
         use std::process::Command;
-        let found = Command::new("pgrep")
-            .args(["-P", &child.id().to_string(), "nvide-lang"])
-            .output()?;
-        let host = String::from_utf8(found.stdout)?;
-        assert!(Command::new("kill")
-            .args(["-9", host.trim()])
-            .status()?
-            .success());
+        let kill = || -> Result<(), Box<dyn Error>> {
+            let found = Command::new("pgrep")
+                .args(["-P", &child.id().to_string(), "nvide-lang"])
+                .output()?;
+            let host = String::from_utf8(found.stdout)?;
+            assert!(Command::new("kill")
+                .args(["-9", host.trim()])
+                .status()?
+                .success());
+            Ok(())
+        };
+        kill()?;
         view_until(&mut client, |view| {
             view.message.contains("language servers start again")
         })?;
         press(&mut client, schema::KeyCode::Text, "x", false)?;
+        view_until(&mut client, |view| view.message.contains("is ready"))?;
+        press(&mut client, schema::KeyCode::Text, "h", false)?;
+        view_until(&mut client, knows("one\n"))?;
+
+        // The same while a question waits for its answer. The text of the last key stays.
+        press(&mut client, schema::KeyCode::Text, "x", false)?;
+        let view = ask(&mut client, "lgd")?;
+        assert_eq!(view.message, ASKING);
+        kill()?;
+        let view = view_until(&mut client, |view| view.message != ASKING)?;
+        let again = "language servers start again";
+        assert!(view.message.contains(again), "{}", view.message);
+        assert_eq!(view.panes[1].lines[0], "ne");
+        press(&mut client, schema::KeyCode::Text, "u", false)?;
         view_until(&mut client, |view| view.message.contains("is ready"))?;
         press(&mut client, schema::KeyCode::Text, "h", false)?;
         view_until(&mut client, knows("one\n"))?;
