@@ -713,6 +713,20 @@ mod tests {
             store.read()?,
             Found::Session { session: found, damaged_log: None } if found == session()
         ));
+        // A damaged log is kept beside the session and named.
+        let whole = fs::read(store.log_file())?;
+        let damaged = [
+            &whole[..],
+            b"junk that is longer than the start of a record",
+        ]
+        .concat();
+        fs::write(store.log_file(), &damaged)?;
+        let Found::Session { damaged_log, .. } = store.read()? else {
+            return Err("the session was not found".into());
+        };
+        let kept = damaged_log.ok_or("the damage went unnoticed")?;
+        assert_eq!(fs::read(kept)?, damaged);
+        assert!(!store.log_file().exists());
         fs::write(&store.file, "nvide-session 1 junk")?;
         let Found::Damaged(kept) = store.read()? else {
             return Err("a damaged session was accepted".into());

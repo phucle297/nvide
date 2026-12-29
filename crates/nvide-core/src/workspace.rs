@@ -3150,6 +3150,50 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_log_is_reported_and_text_that_reached_the_file_is_saved() -> TestResult {
+        let (state, project) = project("session-log")?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project.join("a.txt"));
+        press(&mut workspace, KeyCode::Text, "x");
+        press(&mut workspace, KeyCode::Text, "x");
+        // Killed without a word, so the last edit is only in the log.
+        drop(workspace);
+        let entries = fs::read_dir(&state)?.collect::<Result<Vec<_>, _>>()?;
+        let mut paths = entries.iter().map(|entry| entry.path());
+        let is_log = |path: &PathBuf| path.extension().is_some_and(|name| name == "log");
+        let log = paths.find(is_log).ok_or("no log")?;
+        let mut bytes = fs::read(&log)?;
+        *bytes.last_mut().ok_or("an empty log")? ^= 1;
+        fs::write(&log, bytes)?;
+
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &project.join("a.txt"));
+        assert_eq!((view.panes[0].lines[0].as_str(), view.dirty), ("ne", true));
+        let expected = "the last changes could not be read and are kept in";
+        assert!(view.message.contains(expected), "{}", view.message);
+        crash(workspace);
+
+        // As after a crash between saving and storing that it is saved.
+        fs::write(project.join("a.txt"), "ne\ntwo\nthree\n")?;
+        let mut workspace = start(&state);
+        let view = open(&mut workspace, &project.join("a.txt"));
+        assert_eq!((view.panes[0].lines[0].as_str(), view.dirty), ("ne", false));
+
+        // Unix removes a directory that is in use, and then nothing can be stored.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&state)?;
+            let path = project.join("b.txt");
+            let view = command(&mut workspace, &format!(":e {}", path.display()));
+            let expected = "changes are not protected";
+            assert!(view.message.contains(expected), "{}", view.message);
+        }
+        drop(workspace);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[test]
     fn a_single_file_keeps_a_session_only_after_a_crash() -> TestResult {
         let (state, project) = project("session-file")?;
         let path = project.join("a.txt");
