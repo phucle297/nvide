@@ -281,6 +281,85 @@ fn no_answered_key_is_lost_whenever_the_core_is_killed() -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// Much text makes the session file long, so that it is replaced again and again.
+#[test]
+fn no_answered_text_is_lost_while_the_session_file_is_replaced() -> Result<(), Box<dyn Error>> {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let state = directory.join(format!("state-replaced-{}", std::process::id()));
+    let size = schema::ViewSize {
+        rows: 5,
+        columns: 9,
+    };
+    let mut allowed = vec![String::new()];
+    let mut number = 100;
+    let mut replaced = 0;
+    for round in 0..12_u64 {
+        let endpoint = test_endpoint(&format!("replaced-{round}"))?;
+        let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+        let mut child = core_command_with_state(&endpoint, directory, &state).spawn()?;
+        let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+        let mut key = |code, text: String| {
+            client.key(&schema::KeyRequest {
+                trace_id: 1,
+                size,
+                code,
+                text,
+                ctrl: false,
+            })
+        };
+        let view = key(schema::KeyCode::Text, "0".to_owned())?;
+        let shown = view.panes[0].lines[0].clone();
+        assert!(allowed.contains(&shown), "{shown:?} is not in {allowed:?}");
+        if !shown.is_empty() {
+            key(schema::KeyCode::Text, "dd".to_owned())?;
+        }
+        // Cuts a letter, and takes that back.
+        key(schema::KeyCode::Text, "ix".to_owned())?;
+        key(schema::KeyCode::Escape, String::new())?;
+        key(schema::KeyCode::Text, "xuu".to_owned())?;
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(round * 40));
+            child.kill().and_then(|()| child.wait())
+        });
+        let mut last = String::new();
+        'typing: loop {
+            number += 1;
+            // Much text goes into the file, and a snapshot without it follows.
+            for (code, text, next) in [
+                (
+                    schema::KeyCode::Text,
+                    format!("i{number}"),
+                    format!("{number}"),
+                ),
+                (schema::KeyCode::Escape, String::new(), format!("{number}")),
+                (
+                    schema::KeyCode::Text,
+                    "99999p".to_owned(),
+                    format!("{number}xxxxxx"),
+                ),
+                (schema::KeyCode::Text, "u".to_owned(), format!("{number}")),
+                (schema::KeyCode::Text, "u".to_owned(), String::new()),
+            ] {
+                allowed = vec![last.clone(), next.clone()];
+                if key(code, text).is_err() {
+                    break 'typing;
+                }
+                last = next;
+            }
+        }
+        killer.join().map_err(|_| "the killer failed")??;
+        for entry in std::fs::read_dir(state.join("nvide/sessions"))? {
+            let path = entry?.path();
+            let extension = path.extension().and_then(|extension| extension.to_str());
+            let number = extension.and_then(|extension| extension.parse().ok());
+            replaced = replaced.max(number.unwrap_or(0));
+        }
+    }
+    assert!(replaced > 3, "the file was replaced only {replaced} times");
+    std::fs::remove_dir_all(state)?;
+    Ok(())
+}
+
 #[test]
 fn a_ui_that_dies_during_a_key_loses_no_answered_text() -> Result<(), Box<dyn Error>> {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"));
