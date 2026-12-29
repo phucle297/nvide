@@ -381,3 +381,35 @@ fn a_repository_runs_no_program_before_it_is_trusted() -> TestResult {
     assert!(ran.exists());
     Ok(())
 }
+
+#[test]
+fn nothing_is_written_to_a_repository_that_core_worktree_leads_to() -> TestResult {
+    let (project, other) = (Directory::new("project")?, Directory::new("other")?);
+    for directory in [&project, &other] {
+        directory.git(&["init", "-q"])?;
+        directory.write("a", "1\n")?;
+    }
+    let place = other.0.display().to_string().replace('\\', "/");
+    project.git(&["config", "core.worktree", &place])?;
+    assert!(nvide_git::stage(&project.0, "a", false, None).is_err());
+    assert!(nvide_git::commit(&project.0, "one").is_err());
+    assert!(!other.0.join(".git/index").exists());
+
+    // A directory of the project itself is fine, and so is a linked worktree.
+    fs::create_dir(project.0.join("src"))?;
+    project.write("src/b", "1\n")?;
+    let place = project.0.join("src").display().to_string();
+    project.git(&["config", "core.worktree", &place.replace('\\', "/")])?;
+    nvide_git::stage(&project.0, "b", false, None)?;
+    assert!(project.0.join(".git/index").exists());
+
+    other.git(&["add", "a"])?;
+    other.git(&["commit", "-qm", "one"])?;
+    other.git(&["worktree", "add", "-q", "linked"])?;
+    other.write("linked/a", "2\n")?;
+    let linked = other.0.join("linked");
+    nvide_git::stage(&linked, "a", false, None)?;
+    let staged = file("a", FileState::Modified, FileState::Unchanged);
+    assert_eq!(files(&linked, true)?.1, [staged]);
+    Ok(())
+}

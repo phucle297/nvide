@@ -116,6 +116,11 @@ fn quoted(prefix: &str, path: &str) -> String {
 fn git(directory: &Path, arguments: &[&str], input: &str) -> Result<GitReply, Box<dyn Error>> {
     let repository = open(directory, true)?;
     let root = repository.workdir().ok_or("the repository has no files")?;
+    // Git searches again from there, and `core.worktree` can name the files of another repository.
+    let found = open(root, true).and_then(|found| Ok(found.git_dir().canonicalize()?));
+    if found.ok() != Some(repository.git_dir().canonicalize()?) {
+        return Err("the files of this repository are in another place; use Git there".into());
+    }
     let mut command = Command::new("git");
     command
         .args(arguments)

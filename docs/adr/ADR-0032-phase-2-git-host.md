@@ -20,7 +20,7 @@ The Architecture fixes a hybrid: gitoxide reads, and the Git command line writes
 - NRPC 1.3 adds one request and one reply between the core and the host. The host does one thing at a time and answers when it is done.
 - The core names the repository's directory and says with every request whether the project is trusted. The host refuses a write without that, so one missed check in the core runs nothing. `:trust off` also counts for requests that still wait. A write that already runs goes on to its end.
 - The project is the directory NVide was opened for, and its repository can begin above it. Trusting the project allows the hooks and settings of that repository.
-- The host drops variables such as `GIT_DIR` that choose a repository, so that reads and writes go to the one the project is in.
+- The host drops variables such as `GIT_DIR` that choose a repository, so that reads and writes go to the one the project is in. It refuses to write when `core.worktree` puts the files where Git finds another repository.
 
 ### Reads
 
