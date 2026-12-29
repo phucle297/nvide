@@ -2,7 +2,7 @@
 //! (ADR-0029).
 
 use crate::{
-    document::{write_atomically, Fingerprint},
+    document::Fingerprint,
     layout::{Layout, WindowId},
 };
 use nvide_buffer::{Buffer, CursorSnapshot, Edit, EditBatch, RopeBuffer};
@@ -12,12 +12,17 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const HEADER: &str = "nvide-session 1";
-const LOG_HEADER: &str = "nvide-log 1";
+const HEADER: &str = "nvide-session 2\n";
+/// The first format had one snapshot in a file and its edits in another.
+const FIRST_HEADER: &str = "nvide-session 1";
+const FIRST_LOG_HEADER: &str = "nvide-log 1";
+/// How the record of a snapshot starts. That of edits starts with a number.
+const SNAPSHOT: &str = "7:session";
 /// A record starts with its length and a hash of that, in 16 digits each.
 const PREFIX: usize = 32;
 const HASH: usize = 16;
@@ -26,6 +31,11 @@ const MAX_DEPTH: usize = 64;
 /// How often and how long to wait for an editor that is just closing.
 const LOCK_RETRIES: u32 = 10;
 const LOCK_WAIT: Duration = Duration::from_millis(30);
+/// The UI restarts a core that is silent for five seconds, so a busy disk gets less.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// A file is replaced when it has this many times the last snapshot, and `SPARE` bytes.
+const MAX_GROWTH: usize = 4;
+const SPARE: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unsaved {
@@ -64,23 +74,42 @@ pub struct Session {
     pub in_explorer: bool,
 }
 
-/// The session file of one project. Only one editor at a time can hold it.
+/// The session file of one project. Only one editor at a time can hold it. The caller never waits
+/// for a file to be created or removed, because a busy disk can take seconds for that. It only adds
+/// to an open file.
 pub struct Store {
-    file: PathBuf,
+    /// The files are this path with a number as extension. The highest one is in use.
+    base: PathBuf,
     _lock: FileLock,
-    /// The content last written, so an unchanged session is not written again.
-    written: Option<u64>,
-    /// Continues the session last written. Without it nothing can be logged.
-    log: Option<fs::File>,
+    /// Without it nothing can be logged.
+    file: Option<fs::File>,
+    number: u64,
+    /// The highest number so far. None is used twice, because removing a file can take long.
+    highest: u64,
+    len: usize,
+    /// How much of the file is edits after the last snapshot.
     logged: usize,
+    /// The hash of the last snapshot, so an unchanged session is not written again.
+    written: Option<u64>,
+    next: Option<Next>,
+    /// How long to wait for the next file when there is no other.
+    until: Instant,
+    /// Files that the current one replaces.
+    old: Vec<PathBuf>,
+    removed: Option<Receiver<io::Result<()>>>,
+}
+
+enum Next {
+    Creating(u64, Receiver<io::Result<fs::File>>),
+    Ready(u64, fs::File),
 }
 
 pub enum Found {
     Nothing,
     Session {
         session: Session,
-        /// Where a log is kept that could be read only in part.
-        damaged_log: Option<PathBuf>,
+        /// Where a file is kept that could be read only in part.
+        damaged: Option<PathBuf>,
     },
     /// The file cannot be used and is kept at this path.
     Damaged(PathBuf),
@@ -89,89 +118,237 @@ pub enum Found {
 impl Store {
     /// Returns `None` when another editor holds the session of `project`.
     pub fn open(directory: &Path, project: &Path) -> io::Result<Option<Self>> {
-        create_private(directory)?;
+        let until = Instant::now() + PATIENCE;
         let name = format!("{:016x}", hash(project.as_os_str().as_encoded_bytes()));
-        let lock = directory.join(format!("{name}.lock"));
-        for _ in 0..LOCK_RETRIES {
-            if let Some(lock) = FileLock::try_lock(&lock)? {
-                return Ok(Some(Self {
-                    file: directory.join(name),
-                    _lock: lock,
-                    written: None,
-                    log: None,
-                    logged: 0,
-                }));
+        let base = directory.join(name);
+        let (directory, path) = (directory.to_owned(), base.with_extension("lock"));
+        let lock = in_background(move || {
+            create_private(&directory)?;
+            for _ in 0..LOCK_RETRIES {
+                if let Some(lock) = FileLock::try_lock(&path)? {
+                    return Ok(Some(lock));
+                }
+                thread::sleep(LOCK_WAIT);
             }
-            thread::sleep(LOCK_WAIT);
-        }
-        Ok(None)
+            Ok(None)
+        })?;
+        let lock = wait(&lock, until).unwrap_or_else(|| Err(busy()))?;
+        Ok(lock.map(|lock| Self {
+            base,
+            _lock: lock,
+            file: None,
+            number: 0,
+            highest: 0,
+            len: 0,
+            logged: 0,
+            written: None,
+            next: None,
+            until,
+            old: Vec::new(),
+            removed: None,
+        }))
     }
 
-    pub fn read(&self) -> io::Result<Found> {
-        let bytes = match fs::read(&self.file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
-            Err(error) => return Err(error),
-        };
-        let log = match fs::read(self.log_file()) {
+    /// Finds the last session, and goes on in its file.
+    pub fn read(&mut self) -> io::Result<Found> {
+        self.file = None;
+        self.old.clear();
+        let mut files = self.numbered()?;
+        // An older NVide knows only the first format, so the newer file is the last session.
+        let first = modified(&self.base)?;
+        let last = files.last().map(|(_, path)| modified(path)).transpose()?;
+        self.highest = files.last().map_or(0, |(number, _)| *number);
+        let mut damaged = None;
+        if first.is_some() && last.flatten() < first {
+            match self.read_first_format()? {
+                Found::Damaged(kept) => damaged = Some(kept),
+                found => {
+                    self.old.extend(files.into_iter().map(|(_, path)| path));
+                    return Ok(found);
+                }
+            }
+        } else if first.is_some() {
+            self.old.extend([self.base.clone(), self.first_log()]);
+        }
+        let mut begun = None;
+        while let Some((number, path)) = files.pop() {
+            let bytes = fs::read(&path)?;
+            let read = read_records(&bytes);
+            let Some(session) = read.session else {
+                if read.is_damaged {
+                    damaged = Some(self.keep(&path, false)?);
+                } else {
+                    begun = begun.or((bytes.len() > HEADER.len()).then(|| path.clone()));
+                    self.old.push(path);
+                }
+                continue;
+            };
+            if read.is_damaged {
+                damaged = Some(self.keep(&path, true)?);
+            }
+            let file = fs::OpenOptions::new().append(true).open(&path)?;
+            // Nothing may follow half a record.
+            if read.len < bytes.len() {
+                file.set_len(read.len as u64)?;
+            }
+            self.file = Some(file);
+            self.number = number;
+            self.len = read.len;
+            self.old.extend(files.into_iter().map(|(_, path)| path));
+            return Ok(Found::Session { session, damaged });
+        }
+        // Only the disk can have lost the rest of the only file.
+        if let (None, Some(path)) = (&damaged, begun) {
+            damaged = Some(self.keep(&path, false)?);
+        }
+        Ok(damaged.map_or(Found::Nothing, Found::Damaged))
+    }
+
+    /// The files of the second format, in order.
+    fn numbered(&self) -> io::Result<Vec<(u64, PathBuf)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(self.base.with_file_name(""))? {
+            let entry = entry?;
+            let path = entry.path();
+            let extension = path.extension().and_then(|extension| extension.to_str());
+            let number = extension.and_then(|extension| extension.parse().ok());
+            if let Some(number) = number.filter(|_| path.file_stem() == self.base.file_name()) {
+                if entry.file_type()?.is_file() {
+                    files.push((number, path));
+                }
+            }
+        }
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    fn numbered_path(&self, number: u64) -> PathBuf {
+        self.base.with_extension(number.to_string())
+    }
+
+    fn first_log(&self) -> PathBuf {
+        self.base.with_extension("log")
+    }
+
+    fn read_first_format(&mut self) -> io::Result<Found> {
+        let bytes = fs::read(&self.base)?;
+        let log = match fs::read(self.first_log()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             log => log?,
         };
-        if let Some(mut session) = std::str::from_utf8(&bytes).ok().and_then(decode) {
-            let damaged = replay(&mut session, hash(&bytes), &log).is_err();
-            return Ok(Found::Session {
-                session,
-                damaged_log: damaged.then(|| self.keep_damaged_log()).transpose()?,
-            });
-        }
-        if !log.is_empty() {
-            self.keep_damaged_log()?;
-        }
-        let kept = self.file.with_extension(damaged_name());
-        fs::rename(&self.file, &kept)?;
-        Ok(Found::Damaged(kept))
+        let text = std::str::from_utf8(&bytes).ok();
+        let mut session = text.and_then(decode_first_format);
+        let is_read = session.is_some();
+        let is_damaged = match edits_of(hash(&bytes), &log) {
+            Ok(edits) if is_read => replay(&mut session, edits).1,
+            Ok(_) => !log.is_empty(),
+            Err(DamagedLog) => true,
+        };
+        let damaged = is_damaged
+            .then(|| self.keep(&self.first_log(), false))
+            .transpose()?;
+        let Some(session) = session else {
+            return Ok(Found::Damaged(self.keep(&self.base, false)?));
+        };
+        self.old.extend([self.base.clone(), self.first_log()]);
+        Ok(Found::Session { session, damaged })
     }
 
-    fn log_file(&self) -> PathBuf {
-        self.file.with_extension("log")
-    }
-
-    fn keep_damaged_log(&self) -> io::Result<PathBuf> {
-        let kept = self.file.with_extension(format!("log.{}", damaged_name()));
-        fs::rename(self.log_file(), &kept)?;
+    /// Keeps a damaged file, or a copy of it when its good part is still used.
+    fn keep(&self, path: &Path, copy: bool) -> io::Result<PathBuf> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let mut kept = path.as_os_str().to_owned();
+        kept.push(format!(".damaged-{}", now.unwrap_or_default().as_secs()));
+        let kept = PathBuf::from(kept);
+        if copy {
+            fs::copy(path, &kept)?;
+        } else {
+            fs::rename(path, &kept)?;
+        }
         Ok(kept)
     }
 
-    /// Stores a session and starts an empty log after it.
+    /// Adds a snapshot. Everything before it is then of no use.
     pub fn write(&mut self, session: &Session) -> io::Result<()> {
-        let text = encode(session)?;
-        let content = hash(text.as_bytes());
-        if self.written == Some(content) && self.log.is_some() && self.logged == 0 {
+        // Whoever removed the file would not find what goes on in it.
+        if self.file.is_some() && !self.numbered_path(self.number).exists() {
+            self.file = None;
+        }
+        let record = encode_snapshot(session)?;
+        if self.file.is_none() && self.next.is_none() {
+            // The first file shares the time with what the start already took.
+            if self.highest > 0 || self.written.is_some() {
+                self.until = Instant::now() + PATIENCE;
+            }
+            self.create()?;
+        }
+        let until = match self.file {
+            Some(_) => Instant::now(),
+            None => self.until,
+        };
+        let settled = self.settle(until);
+        if let Some(Next::Ready(number, mut file)) = self.take_ready() {
+            let begun = file
+                .write_all(HEADER.as_bytes())
+                .and_then(|()| file.write_all(record.as_bytes()));
+            if begun.is_ok() {
+                if self.number > 0 {
+                    self.old.push(self.numbered_path(self.number));
+                }
+                (self.file, self.number, self.len) = (Some(file), number, HEADER.len());
+                self.took(&record);
+                return Ok(());
+            }
+            self.old.push(self.numbered_path(number));
+            if self.file.is_none() {
+                return begun;
+            }
+        }
+        if self.file.is_none() {
+            return settled.and_then(|()| Err(busy()));
+        }
+        let content = hash(record.as_bytes());
+        if self.written == Some(content) && self.logged == 0 {
             return Ok(());
         }
-        self.log = None;
-        // Typing must not wait for a busy disk. A crash of the editor does not need it either.
-        write_atomically(&self.file, text.as_bytes(), None)?;
-        self.written = Some(content);
-        // Until here the old log continues another session, so a crash in between ignores it.
-        let mut log = fs::File::create(self.log_file())?;
-        log.write_all(log_header(content).as_bytes())?;
-        self.log = Some(log);
-        self.logged = 0;
+        self.add(&record)?;
+        self.took(&record);
+        if self.next.is_none() && self.len > MAX_GROWTH * record.len() + SPARE {
+            // The current file still works, so the next snapshot can try again.
+            let _ = self.create();
+        }
         Ok(())
+    }
+
+    /// Notes that the file ends with this snapshot, and removes the files before it.
+    fn took(&mut self, record: &str) {
+        self.written = Some(hash(record.as_bytes()));
+        self.len += record.len();
+        self.logged = 0;
+        // What stays is older than this file, so the next start ignores and removes it.
+        let _ = self.remove_old();
     }
 
     /// Hands the edits of one request to the operating system, so they outlive this process.
     pub fn append(&mut self, edits: &[(usize, Vec<Edit>)]) -> io::Result<()> {
+        let record = encode_edits(edits);
+        self.add(&record)?;
+        self.len += record.len();
+        self.logged += record.len();
+        Ok(())
+    }
+
+    fn add(&mut self, record: &str) -> io::Result<()> {
         // Taken away unless all of the record is written, because nothing may follow half of one.
-        let mut log = self
-            .log
+        let mut file = self
+            .file
             .take()
             .ok_or_else(|| io::Error::other("no session"))?;
-        let record = encode_record(edits);
-        log.write_all(record.as_bytes())?;
-        self.logged += record.len();
-        self.log = Some(log);
+        if let Err(error) = file.write_all(record.as_bytes()) {
+            self.old.push(self.numbered_path(self.number));
+            return Err(error);
+        }
+        self.file = Some(file);
         Ok(())
     }
 
@@ -179,53 +356,158 @@ impl Store {
         self.logged
     }
 
-    pub fn remove(mut self) -> io::Result<()> {
-        self.log = None;
-        // The log means nothing without its session, so the session goes first.
-        for file in [self.file.clone(), self.log_file()] {
-            match fs::remove_file(file) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+    /// Whether the disk has not created the next file yet.
+    pub fn is_waiting(&mut self) -> bool {
+        // An error comes again, and is reported, when a snapshot needs the file.
+        let _ = self.settle(Instant::now());
+        matches!(self.next, Some(Next::Creating(..)))
+    }
+
+    fn create(&mut self) -> io::Result<()> {
+        self.highest += 1;
+        let path = self.numbered_path(self.highest);
+        let created = in_background(move || fs::File::create(path))?;
+        self.next = Some(Next::Creating(self.highest, created));
+        Ok(())
+    }
+
+    /// Takes in what the disk said about the next file until then.
+    fn settle(&mut self, until: Instant) -> io::Result<()> {
+        if let Some(Next::Creating(number, answer)) = &self.next {
+            if let Some(created) = wait(answer, until) {
+                let number = *number;
+                self.next = None;
+                self.next = Some(Next::Ready(number, created?));
             }
         }
         Ok(())
     }
+
+    fn take_ready(&mut self) -> Option<Next> {
+        self.next.take_if(|next| matches!(next, Next::Ready(..)))
+    }
+
+    /// Removes the replaced files after the current one is safe on the disk.
+    fn remove_old(&mut self) -> io::Result<()> {
+        if self.old.is_empty() {
+            return Ok(());
+        }
+        let file = self.file.as_ref().map(fs::File::try_clone).transpose()?;
+        let old = std::mem::take(&mut self.old);
+        self.removed = Some(in_background(move || {
+            if let Some(file) = file {
+                file.sync_all()?;
+            }
+            for path in old {
+                match fs::remove_file(path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })?);
+        Ok(())
+    }
+
+    /// Leaves only this session behind, or nothing when it is not to be kept.
+    pub fn finish(mut self, session: &Session, keep: bool) -> io::Result<()> {
+        let until = Instant::now() + PATIENCE;
+        // First, because the disk may not do the rest in time.
+        let written = match self.file {
+            None if !keep => Ok(()),
+            _ => self.write(session),
+        };
+        if keep {
+            written?;
+            if self.len > HEADER.len() + encode_snapshot(session)?.len() {
+                if self.next.is_none() {
+                    self.create()?;
+                }
+                self.settle(until)?;
+                self.write(session)?;
+            }
+        } else {
+            self.file = None;
+            self.old.push(self.numbered_path(self.number));
+            self.remove_old()?;
+        }
+        // What is late is older than the file in use, or has no unsaved text.
+        let removed = self.removed.as_ref();
+        removed
+            .and_then(|removed| wait(removed, until))
+            .unwrap_or(Ok(()))
+    }
 }
 
-fn damaged_name() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    format!("damaged-{}", now.unwrap_or_default().as_secs())
+/// Does `work` on another thread, which can take as long as the disk wants.
+fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<Receiver<io::Result<T>>> {
+    let (send, answer) = mpsc::channel();
+    thread::Builder::new()
+        .name("nvide-session".to_owned())
+        .spawn(move || {
+            // Nobody listens once it does not matter any more.
+            let _ = send.send(work());
+        })?;
+    Ok(answer)
+}
+
+/// The answer, unless there is none until then.
+fn wait<T>(answer: &Receiver<io::Result<T>>, until: Instant) -> Option<io::Result<T>> {
+    match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(answer) => Some(answer),
+        Err(RecvTimeoutError::Timeout) => None,
+        Err(RecvTimeoutError::Disconnected) => Some(Err(io::Error::other("no answer"))),
+    }
+}
+
+fn busy() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the disk is busy")
+}
+
+fn modified(path: &Path) -> io::Result<Option<SystemTime>> {
+    match fs::metadata(path) {
+        Ok(file) => file.modified().map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 struct DamagedLog;
 
-/// Applies the log to the unsaved text of the session whose hash is `content`.
-fn replay(session: &mut Session, content: u64, log: &[u8]) -> Result<(), DamagedLog> {
-    let expected = log_header(content);
-    let Some((header, mut rest)) = log.split_at_checked(expected.len()) else {
-        // A crash can leave a log that was just begun.
-        return if expected.as_bytes().starts_with(log) {
-            Ok(())
-        } else {
-            Err(DamagedLog)
-        };
-    };
-    if header != expected.as_bytes() {
-        // A crash can also leave the log of the session before.
-        let other = header
-            .strip_prefix(LOG_HEADER.as_bytes())
-            .and_then(|rest| std::str::from_utf8(rest.get(1..=HASH)?).ok())
-            .and_then(|other| u64::from_str_radix(other, 16).ok());
-        let is_whole = other.is_some_and(|other| header == log_header(other).as_bytes());
-        return if is_whole { Ok(()) } else { Err(DamagedLog) };
+/// What the records of a file say.
+#[derive(Default)]
+struct Records {
+    session: Option<Session>,
+    /// How many bytes are whole and good. Less than all is what a crash or damage leaves.
+    len: usize,
+    is_damaged: bool,
+}
+
+fn read_records(bytes: &[u8]) -> Records {
+    let header = HEADER.as_bytes();
+    let mut read = Records::default();
+    match bytes.strip_prefix(header) {
+        Some(records) => {
+            let (len, is_damaged) = replay(&mut read.session, records);
+            (read.len, read.is_damaged) = (header.len() + len, is_damaged);
+        }
+        None => read.is_damaged = !header.starts_with(bytes),
     }
+    read
+}
+
+/// Applies records to a session. Returns how many bytes were good, and whether damage follows.
+fn replay(session: &mut Option<Session>, records: &[u8]) -> (usize, bool) {
+    let mut rest = records;
     let mut buffers = BTreeMap::new();
-    let mut result = Ok(());
+    let mut is_damaged = false;
     // Less than a whole record is what a crash leaves of a request that was not answered.
     while rest.len() >= PREFIX {
         let (prefix, after) = rest.split_at(PREFIX);
         let Some(len) = record_len(prefix) else {
-            result = Err(DamagedLog);
+            is_damaged = true;
             break;
         };
         if after.len() < len.saturating_add(HASH) {
@@ -233,29 +515,64 @@ fn replay(session: &mut Session, content: u64, log: &[u8]) -> Result<(), Damaged
         }
         let (body, after) = after.split_at(len);
         let (check, after) = after.split_at(HASH);
-        let edits = (check == format!("{:016x}", hash(body)).as_bytes())
-            .then(|| decode_record(body))
+        let body = (check == format!("{:016x}", hash(body)).as_bytes())
+            .then(|| std::str::from_utf8(body).ok())
             .flatten();
-        let applied = edits.and_then(|edits| apply(session, &mut buffers, edits));
+        let applied = body.and_then(|body| match body.strip_prefix(SNAPSHOT) {
+            Some(body) => {
+                *session = Some(decode(body)?);
+                buffers.clear();
+                Some(())
+            }
+            None => apply(session.as_ref()?, &mut buffers, decode_edits(body)?),
+        });
         if applied.is_none() {
-            result = Err(DamagedLog);
+            is_damaged = true;
             break;
         }
         rest = after;
     }
     for (id, buffer) in buffers {
-        let document = session.documents.get_mut(&id);
+        let document = session.as_mut().and_then(|s| s.documents.get_mut(&id));
         if let Some(unsaved) = document.and_then(|document| document.unsaved.as_mut()) {
             unsaved.text = buffer.text();
         }
     }
-    result
+    (records.len() - rest.len(), is_damaged)
+}
+
+/// The records in a log of the first format, when it continues the session whose hash is `content`.
+fn edits_of(content: u64, log: &[u8]) -> Result<&[u8], DamagedLog> {
+    let expected = log_header(content);
+    let Some((header, records)) = log.split_at_checked(expected.len()) else {
+        // A crash can leave a log that was just begun.
+        return if expected.as_bytes().starts_with(log) {
+            Ok(&[])
+        } else {
+            Err(DamagedLog)
+        };
+    };
+    if header == expected.as_bytes() {
+        return Ok(records);
+    }
+    // A crash can also leave the log of the session before.
+    let other = header
+        .strip_prefix(FIRST_LOG_HEADER.as_bytes())
+        .and_then(|rest| std::str::from_utf8(rest.get(1..=HASH)?).ok())
+        .and_then(|other| u64::from_str_radix(other, 16).ok());
+    match other {
+        Some(other) if header == log_header(other).as_bytes() => Ok(&[]),
+        _ => Err(DamagedLog),
+    }
 }
 
 /// Names the session that a log continues, with a check.
 fn log_header(content: u64) -> String {
     let content = format!("{content:016x}");
-    format!("{LOG_HEADER} {content} {:016x}\n", hash(content.as_bytes()))
+    format!(
+        "{FIRST_LOG_HEADER} {content} {:016x}\n",
+        hash(content.as_bytes())
+    )
 }
 
 fn record_len(prefix: &[u8]) -> Option<usize> {
@@ -287,7 +604,7 @@ fn apply(
     Some(())
 }
 
-fn encode_record(edits: &[(usize, Vec<Edit>)]) -> String {
+fn encode_edits(edits: &[(usize, Vec<Edit>)]) -> String {
     let mut body = String::new();
     put_number(&mut body, edits.len());
     for (id, edits) in edits {
@@ -308,13 +625,18 @@ fn encode_record(edits: &[(usize, Vec<Edit>)]) -> String {
             }
         }
     }
+    record(&body)
+}
+
+/// Frames a record, so that a reader finds its end and any damage.
+fn record(body: &str) -> String {
     let len = format!("{:016x}", body.len());
     let check = hash(len.as_bytes());
     format!("{len}{check:016x}{body}{:016x}", hash(body.as_bytes()))
 }
 
-fn decode_record(body: &[u8]) -> Option<Vec<(usize, Vec<Edit>)>> {
-    let mut values = Values(std::str::from_utf8(body).ok()?);
+fn decode_edits(body: &str) -> Option<Vec<(usize, Vec<Edit>)>> {
+    let mut values = Values(body);
     let mut record = Vec::new();
     for _ in 0..values.number()? {
         let id = values.number()?;
@@ -352,11 +674,11 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
-// The file is a header line with a hash of the rest, then values in a fixed order. Each value is
-// written as `length:value`, so text needs no escapes.
+// The body of a record is values in a fixed order. Each value is written as `length:value`, so text
+// needs no escapes.
 
-fn encode(session: &Session) -> io::Result<String> {
-    let mut body = String::new();
+fn encode_snapshot(session: &Session) -> io::Result<String> {
+    let mut body = String::from(SNAPSHOT);
     put_number(&mut body, session.documents.len());
     for (id, document) in &session.documents {
         put_number(&mut body, *id);
@@ -385,7 +707,7 @@ fn encode(session: &Session) -> io::Result<String> {
     put_number(&mut body, session.focused);
     put_path(&mut body, session.explorer.as_deref())?;
     put_number(&mut body, usize::from(session.in_explorer));
-    Ok(format!("{HEADER} {:016x}\n{body}", hash(body.as_bytes())))
+    Ok(record(&body))
 }
 
 pub(crate) fn put(body: &mut String, value: &str) {
@@ -423,12 +745,13 @@ fn put_layout(body: &mut String, layout: &Layout) {
     }
 }
 
-/// Returns `None` for anything `encode` would not have written.
-fn decode(text: &str) -> Option<Session> {
+fn decode_first_format(text: &str) -> Option<Session> {
     let (header, body) = text.split_once('\n')?;
-    if header != format!("{HEADER} {:016x}", hash(body.as_bytes())) {
-        return None;
-    }
+    (header == format!("{FIRST_HEADER} {:016x}", hash(body.as_bytes()))).then(|| decode(body))?
+}
+
+/// Returns `None` for anything `encode_snapshot` would not have written after its start.
+fn decode(body: &str) -> Option<Session> {
     let mut values = Values(body);
     let mut documents = BTreeMap::new();
     for _ in 0..values.number()? {
@@ -588,78 +911,86 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_session_survives_a_round_trip_and_no_damage_goes_unnoticed() -> TestResult {
-        let text = encode(&session())?;
-        assert_eq!(decode(&text), Some(session()));
-        for (at, _) in text.char_indices() {
-            assert_eq!(decode(&text[..at]), None, "cut at {at}");
-            let mut bytes = text.clone().into_bytes();
-            bytes[at] ^= 1;
-            let changed = String::from_utf8(bytes).ok();
-            assert_eq!(changed.as_deref().and_then(decode), None, "changed at {at}");
-        }
-        Ok(())
-    }
-
-    /// The text of document 4 after recovery, and whether the log was damaged.
-    fn recovered(log: &[u8]) -> Result<(String, bool), Box<dyn std::error::Error>> {
-        let mut session = session();
-        let content = hash(encode(&session)?.as_bytes());
-        let damaged = replay(&mut session, content, log).is_err();
-        let unsaved = session.documents.remove(&4).and_then(|d| d.unsaved);
-        Ok((unsaved.ok_or("no unsaved text")?.text, damaged))
-    }
-
-    #[test]
-    fn a_log_gives_back_every_whole_record_and_no_damage_goes_unnoticed() -> TestResult {
-        let insert = |at, text: &str| Edit::Insert {
+    fn insert(at: usize, text: &str) -> Edit {
+        Edit::Insert {
             at,
             text: text.to_owned(),
-        };
-        let delete = Edit::Delete { range: 0..2 };
-        let requests = [
-            vec![(4, vec![insert(0, "é"), insert(1, "1:")])],
-            vec![(4, vec![delete, insert(0, "z")])],
-        ];
-        let texts = ["λ 3:x\r\n", "é1:λ 3:x\r\n", "z:λ 3:x\r\n"];
-        let content = hash(encode(&session())?.as_bytes());
-        let mut log = log_header(content).into_bytes();
-        let mut ends = vec![log.len()];
-        for request in &requests {
-            log.extend(encode_record(request).into_bytes());
-            ends.push(log.len());
         }
-        for cut in 0..=log.len() {
-            let whole = ends.iter().filter(|end| **end <= cut).count();
-            let expected = texts[whole.saturating_sub(1)];
-            assert_eq!(
-                recovered(&log[..cut])?,
-                (expected.to_owned(), false),
-                "{cut}"
-            );
-        }
-        for at in 0..log.len() {
-            let mut changed = log.clone();
-            changed[at] ^= 1;
-            let (text, damaged) = recovered(&changed)?;
-            let whole = ends.iter().filter(|end| **end <= at).count();
-            assert_eq!(
-                (text.as_str(), damaged),
-                (texts[whole.saturating_sub(1)], true),
-                "{at}"
-            );
-        }
+    }
 
-        // The log of another session is old, and edits that do not fit are damage.
-        let old = [log_header(7).as_bytes(), &log[ends[0]..]].concat();
-        assert_eq!(recovered(&old)?, (texts[0].to_owned(), false));
-        assert!(recovered(b"something else")?.1);
-        for wrong in [(4, vec![insert(99, "a")]), (1, vec![insert(0, "a")])] {
-            let mut log = log[..ends[0]].to_vec();
-            log.extend(encode_record(&[wrong]).into_bytes());
-            assert_eq!(recovered(&log)?, (texts[0].to_owned(), true));
+    /// The unsaved text of a session.
+    fn text(session: &Session) -> Option<&str> {
+        let documents = session.documents.values();
+        let mut unsaved = documents.filter_map(|document| document.unsaved.as_ref());
+        unsaved.next().map(|unsaved| unsaved.text.as_str())
+    }
+
+    #[test]
+    fn a_file_gives_back_every_whole_record_and_no_damage_goes_unnoticed() -> TestResult {
+        let mut later = session();
+        later.focused = 2;
+        let delete = Edit::Delete { range: 0..2 };
+        let records = [
+            (encode_snapshot(&session())?, "λ 3:x\r\n"),
+            (
+                encode_edits(&[(4, vec![insert(0, "é"), insert(1, "1:")])]),
+                "é1:λ 3:x\r\n",
+            ),
+            (
+                encode_edits(&[(4, vec![delete, insert(0, "z")])]),
+                "z:λ 3:x\r\n",
+            ),
+            // A snapshot replaces what was before it.
+            (encode_snapshot(&later)?, "λ 3:x\r\n"),
+            (encode_edits(&[(4, vec![insert(0, "y")])]), "yλ 3:x\r\n"),
+        ];
+        let mut file = HEADER.as_bytes().to_vec();
+        let mut ends = Vec::new();
+        for (record, _) in &records {
+            file.extend(record.bytes());
+            ends.push(file.len());
         }
+        let check = |bytes: &[u8], at: usize, is_damaged: bool| {
+            let read = read_records(bytes);
+            let whole = ends.iter().filter(|end| **end <= at).count();
+            let expected = whole.checked_sub(1).map(|last| records[last].1);
+            assert_eq!(read.session.as_ref().and_then(text), expected, "{at}");
+            assert_eq!(read.is_damaged, is_damaged, "{at}");
+            if let Some(last) = whole.checked_sub(1) {
+                assert_eq!(read.len, ends[last], "{at}");
+            }
+            read.session
+        };
+        for cut in 0..=file.len() {
+            check(&file[..cut], cut, false);
+        }
+        for at in 0..file.len() {
+            let mut changed = file.clone();
+            changed[at] ^= 1;
+            check(&changed, at, true);
+        }
+        later.documents.insert(
+            4,
+            SavedDocument {
+                path: None,
+                unsaved: Some(Unsaved {
+                    text: "yλ 3:x\r\n".to_owned(),
+                    on_disk: Some(Fingerprint {
+                        len: 9,
+                        hash: u64::MAX,
+                    }),
+                }),
+            },
+        );
+        assert_eq!(check(&file, file.len(), false), Some(later));
+
+        // Edits that do not fit are damage, also when no snapshot is before them.
+        for wrong in [(4, vec![insert(99, "a")]), (1, vec![insert(0, "a")])] {
+            let wrong = [&file[..ends[0]], encode_edits(&[wrong]).as_bytes()].concat();
+            check(&wrong, ends[0], true);
+        }
+        assert!(read_records(&[HEADER, &records[1].0].concat().into_bytes()).is_damaged);
+        assert!(read_records(b"something else").is_damaged);
         Ok(())
     }
 
@@ -694,50 +1025,289 @@ mod tests {
         for (index, change) in break_it.iter().enumerate() {
             let mut broken = session();
             change(&mut broken);
-            assert_eq!(decode(&encode(&broken)?), None, "case {index}");
+            let file = [HEADER, &encode_snapshot(&broken)?].concat();
+            let read = read_records(file.as_bytes());
+            assert_eq!(
+                (read.session, read.is_damaged),
+                (None, true),
+                "case {index}"
+            );
         }
         Ok(())
     }
 
+    /// A directory for sessions that is gone after the test.
+    struct Sessions(PathBuf);
+
+    impl Sessions {
+        fn new(name: &str) -> io::Result<Self> {
+            let name = format!("nvide-store-{name}-{}", std::process::id());
+            let directory = Self(std::env::temp_dir().join(name));
+            create_private(&directory.0)?;
+            Ok(directory)
+        }
+
+        fn open(&self) -> Result<Store, Box<dyn std::error::Error>> {
+            Ok(Store::open(&self.0, Path::new("/project"))?.ok_or("the session is held")?)
+        }
+
+        /// What the next editor finds.
+        fn found(&self) -> Result<Option<Session>, Box<dyn std::error::Error>> {
+            match self.open()?.read()? {
+                Found::Session {
+                    session,
+                    damaged: None,
+                } => Ok(Some(session)),
+                Found::Nothing => Ok(None),
+                _ => Err("damaged".into()),
+            }
+        }
+    }
+
+    impl Drop for Sessions {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn with_text(text: &str) -> Session {
+        let mut session = session();
+        for unsaved in session.documents.values_mut().flat_map(|d| &mut d.unsaved) {
+            text.clone_into(&mut unsaved.text);
+        }
+        session
+    }
+
     #[test]
     fn one_editor_holds_a_session_and_a_damaged_file_is_kept() -> TestResult {
-        let directory = std::env::temp_dir().join(format!("nvide-store-{}", std::process::id()));
-        let project = Path::new("/project");
-        let mut store = Store::open(&directory, project)?.ok_or("the session is held")?;
-        assert!(Store::open(&directory, project)?.is_none());
-        assert!(Store::open(&directory, Path::new("/other"))?.is_some());
+        let directory = Sessions::new("held")?;
+        let mut store = directory.open()?;
+        assert!(Store::open(&directory.0, Path::new("/project"))?.is_none());
+        assert!(Store::open(&directory.0, Path::new("/other"))?.is_some());
 
         assert!(matches!(store.read()?, Found::Nothing));
         store.write(&session())?;
-        assert!(matches!(
-            store.read()?,
-            Found::Session { session: found, damaged_log: None } if found == session()
-        ));
-        // A damaged log is kept beside the session and named.
-        let whole = fs::read(store.log_file())?;
-        let damaged = [
-            &whole[..],
-            b"junk that is longer than the start of a record",
-        ]
-        .concat();
-        fs::write(store.log_file(), &damaged)?;
-        let Found::Session { damaged_log, .. } = store.read()? else {
-            return Err("the session was not found".into());
-        };
-        let kept = damaged_log.ok_or("the damage went unnoticed")?;
-        assert_eq!(fs::read(kept)?, damaged);
-        assert!(!store.log_file().exists());
-        fs::write(&store.file, "nvide-session 1 junk")?;
-        let Found::Damaged(kept) = store.read()? else {
-            return Err("a damaged session was accepted".into());
-        };
-        assert_eq!(fs::read_to_string(kept)?, "nvide-session 1 junk");
-        assert!(matches!(store.read()?, Found::Nothing));
-
+        let path = store.numbered_path(1);
         drop(store);
-        let store = Store::open(&directory, project)?.ok_or("the session is still held")?;
-        store.remove()?;
-        fs::remove_dir_all(directory)?;
+        assert_eq!(directory.found()?, Some(session()));
+
+        // The good part of a damaged file is used, and a copy of all is kept and named.
+        let whole = fs::read(&path)?;
+        let junk = b"junk that is longer than the start of a record";
+        let damaged = [&whole[..], junk].concat();
+        fs::write(&path, &damaged)?;
+        let mut store = directory.open()?;
+        let Found::Session {
+            session: found,
+            damaged: Some(kept),
+        } = store.read()?
+        else {
+            return Err("the damage went unnoticed".into());
+        };
+        assert_eq!((found, fs::read(kept)?), (session(), damaged));
+        store.append(&[(4, vec![insert(0, "a")])])?;
+        drop(store);
+        let found = directory.found()?.ok_or("nothing found")?;
+        assert_eq!(text(&found), Some("aλ 3:x\r\n"));
+
+        for junk in [&b"nvide-session 2 junk"[..], &whole[..whole.len() - 1]] {
+            fs::write(&path, junk)?;
+            let Found::Damaged(kept) = directory.open()?.read()? else {
+                return Err("a damaged session was accepted".into());
+            };
+            assert_eq!(fs::read(kept)?, junk);
+            assert_eq!(directory.found()?, None);
+        }
+        Ok(())
+    }
+
+    /// Waits until only `path` is left of the session files.
+    fn only(store: &Store, path: &Path) -> io::Result<bool> {
+        for _ in 0..1_000 {
+            let files = store.numbered()?;
+            if matches!(&files[..], [(_, file)] if file == path) && !store.base.exists() {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(false)
+    }
+
+    #[test]
+    fn a_long_file_is_replaced_and_every_step_can_be_the_last() -> TestResult {
+        let directory = Sessions::new("long")?;
+        let mut store = directory.open()?;
+        store.read()?;
+        let long = "x".repeat(SPARE);
+        for round in 0..8 {
+            let expected = format!("{round}{long}");
+            store.write(&with_text(&expected))?;
+            store.append(&[(4, vec![insert(0, "e")])])?;
+            // As if the process ended here.
+            let files = store.numbered()?;
+            let (_, last) = files.last().ok_or("no file")?;
+            let mut copies = Vec::new();
+            for (_, path) in &files {
+                copies.push(read_records(&fs::read(path)?).session);
+            }
+            let found = copies.iter().rev().flatten().next();
+            assert_eq!(found.and_then(text), Some(&*format!("e{expected}")));
+            assert!(fs::metadata(last)?.len() < 9 * SPARE as u64);
+        }
+        assert!(store.number > 1, "never replaced");
+        let path = store.numbered_path(store.number);
+        while store.is_waiting() {}
+        store.next = None;
+        for (number, begun) in store.numbered()? {
+            if number > store.number {
+                fs::remove_file(begun)?;
+            }
+        }
+        assert!(only(&store, &path)?);
+
+        // A newer file that was just begun does not hide the one in use, and goes.
+        drop(store);
+        for begun in ["", "nvide-ses", HEADER, "nvide-session 2\n00000000"] {
+            fs::write(path.with_extension("99"), begun)?;
+            let found = directory.found()?.ok_or("nothing found")?;
+            assert_eq!(text(&found).map(|text| &text[..2]), Some("e7"), "{begun}");
+        }
+        let mut store = directory.open()?;
+        store.read()?;
+        // The long file is replaced again, because this snapshot is short.
+        store.write(&session())?;
+        while store.is_waiting() {}
+        store.write(&session())?;
+        assert_eq!(store.number, 100);
+        assert!(only(&store, &store.numbered_path(100))?);
+
+        // A normal end leaves one short file without what was discarded.
+        store.finish(&with_text("kept"), true)?;
+        let store = directory.open()?;
+        let files = store.numbered()?;
+        let [(_, path)] = &files[..] else {
+            return Err(format!("{files:?}").into());
+        };
+        assert!(fs::metadata(path)?.len() < 2_000);
+        drop(store);
+        assert_eq!(directory.found()?, Some(with_text("kept")));
+        let mut store = directory.open()?;
+        store.read()?;
+        store.finish(&with_text("x"), false)?;
+        assert_eq!(directory.found()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_of_the_first_format_is_read_and_replaced() -> TestResult {
+        let directory = Sessions::new("first")?;
+        let body = &encode_snapshot(&session())?[PREFIX + SNAPSHOT.len()..];
+        let body = &body[..body.len() - HASH];
+        let first = format!("{FIRST_HEADER} {:016x}\n{body}", hash(body.as_bytes()));
+        let edits = encode_edits(&[(4, vec![insert(0, "e")])]);
+        let log = |of: &str, records: &str| [&*log_header(hash(of.as_bytes())), records].concat();
+        let whole = log(&first, &edits);
+        for (log, expected, is_damaged) in [
+            (whole.clone(), "eλ 3:x\r\n", false),
+            (whole[..whole.len() - 1].to_owned(), "λ 3:x\r\n", false),
+            (whole[..9].to_owned(), "λ 3:x\r\n", false),
+            // The log of the session before.
+            (log("another", &edits), "λ 3:x\r\n", false),
+            (whole.replace("1:e", "1:f"), "λ 3:x\r\n", true),
+            (
+                "something else, and longer than a header".repeat(2),
+                "λ 3:x\r\n",
+                true,
+            ),
+        ] {
+            let mut store = directory.open()?;
+            // Also when a file of the second format is there, which is older then.
+            thread::sleep(Duration::from_millis(20));
+            fs::write(&store.base, &first)?;
+            fs::write(store.first_log(), &log)?;
+            let Found::Session {
+                session: found,
+                damaged,
+            } = store.read()?
+            else {
+                return Err("not read".into());
+            };
+            assert_eq!(
+                (text(&found), damaged.is_some()),
+                (Some(expected), is_damaged)
+            );
+            if let Some(kept) = damaged {
+                assert_eq!(fs::read_to_string(kept)?, log);
+            }
+            store.write(&found)?;
+            assert!(only(&store, &store.numbered_path(store.number))?);
+            assert!(!store.first_log().exists());
+            drop(store);
+            assert_eq!(directory.found()?, Some(found));
+        }
+        let mut store = directory.open()?;
+        fs::write(&store.base, "nvide-session 1 junk")?;
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&store.base, "nvide-session 1 junk")?;
+        store.read()?;
+        assert!(!store.base.exists() && store.file.is_some());
+        Ok(())
+    }
+
+    /// Makes creating this file wait, as a busy disk does, until someone reads it.
+    #[cfg(unix)]
+    fn block(path: &Path) -> TestResult {
+        let made = std::process::Command::new("mkfifo").arg(path).status()?;
+        assert!(made.success());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_creates_nothing_stops_neither_edits_nor_snapshots() -> TestResult {
+        let directory = Sessions::new("busy")?;
+        let mut store = directory.open()?;
+        store.read()?;
+        let long = "x".repeat(SPARE);
+        store.write(&with_text(&long))?;
+        let blocked = store.numbered_path(2);
+        block(&blocked)?;
+        for round in 0..8 {
+            let started = Instant::now();
+            store.write(&with_text(&format!("{round}{long}")))?;
+            store.append(&[(4, vec![insert(0, "e")])])?;
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+        assert!(store.is_waiting() && store.number == 1);
+        // The end waits, but not for ever.
+        let started = Instant::now();
+        store.finish(&with_text("last"), true)?;
+        assert!(started.elapsed() < PATIENCE * 2);
+        assert_eq!(directory.found()?, Some(with_text("last")));
+
+        // Nothing is there to add to at the first start. Only one wait, and it ends well later.
+        fs::remove_file(&blocked)?;
+        fs::remove_file(blocked.with_extension("1"))?;
+        let mut store = directory.open()?;
+        block(&store.numbered_path(1))?;
+        store.read()?;
+        let started = Instant::now();
+        for _ in 0..20 {
+            let error = store.write(&session()).err().ok_or("written")?;
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+        assert!(started.elapsed() < PATIENCE + Duration::from_secs(1));
+        assert!(store.append(&[]).is_err() && store.is_waiting());
+        let reader = fs::File::open(store.numbered_path(1))?;
+        for _ in 0..1_000 {
+            if !store.is_waiting() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        store.write(&session())?;
+        store.append(&[(4, vec![insert(0, "e")])])?;
+        drop(reader);
         Ok(())
     }
 }

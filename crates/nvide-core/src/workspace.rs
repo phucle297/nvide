@@ -1000,7 +1000,7 @@ impl Workspace {
         let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
         self.keep_session = opened.is_dir();
         let found = project.and_then(|project| {
-            let Some(store) = Store::open(&directory, &project)? else {
+            let Some(mut store) = Store::open(&directory, &project)? else {
                 return Ok(None);
             };
             let found = store.read()?;
@@ -1011,12 +1011,9 @@ impl Workspace {
                 self.store = Some(store);
                 match found {
                     Found::Nothing => {}
-                    Found::Session {
-                        session,
-                        damaged_log,
-                    } => {
+                    Found::Session { session, damaged } => {
                         self.restore(session);
-                        if let Some(kept) = damaged_log {
+                        if let Some(kept) = damaged {
                             self.report(&format!(
                                 "the last changes could not be read and are kept in {}",
                                 kept.display()
@@ -1190,6 +1187,11 @@ impl Workspace {
             }
             None => {}
         }
+        // The disk may be ready by then, also when no key comes.
+        if self.store.as_mut().is_some_and(Store::is_waiting) {
+            let now = Instant::now();
+            self.unstored = Some((now, now));
+        }
     }
 
     /// Writes what the stored session does not know yet.
@@ -1210,12 +1212,9 @@ impl Workspace {
     fn leave_session(&mut self) {
         self.unstored = None;
         let session = self.session(true);
-        let result = match self.store.take() {
-            Some(mut store) if self.keep_session => store.write(&session),
-            Some(store) => store.remove(),
-            None => Ok(()),
-        };
-        if let Err(error) = result {
+        let store = self.store.take();
+        let result = store.map(|store| store.finish(&session, self.keep_session));
+        if let Some(Err(error)) = result {
             eprintln!("nvide-core: session not stored: {error}");
         }
     }
@@ -1277,7 +1276,13 @@ impl Workspace {
             self.note_changes();
         }
         if self.store_due().is_some_and(|due| due <= now) {
-            self.store_session();
+            let mut store = self.store.as_mut();
+            if store.as_mut().is_some_and(|store| store.is_waiting()) && !self.stored.is_empty() {
+                // The edits are in the log, and a snapshot would only make the old file longer.
+                self.unstored = Some((now, now));
+            } else {
+                self.store_session();
+            }
         }
         let unconfirmed = self.documents.values().any(Document::is_unconfirmed);
         let recheck = unconfirmed.then(|| now + DISK_RECHECK);
@@ -3273,7 +3278,7 @@ mod tests {
         drop(workspace);
         let entries = fs::read_dir(&state)?.collect::<Result<Vec<_>, _>>()?;
         let mut paths = entries.iter().map(|entry| entry.path());
-        let is_log = |path: &PathBuf| path.extension().is_some_and(|name| name == "log");
+        let is_log = |path: &PathBuf| path.extension().is_some_and(|name| name == "1");
         let log = paths.find(is_log).ok_or("no log")?;
         let mut bytes = fs::read(&log)?;
         *bytes.last_mut().ok_or("an empty log")? ^= 1;
@@ -3302,6 +3307,53 @@ mod tests {
             assert!(view.message.contains(expected), "{}", view.message);
         }
         drop(workspace);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    /// A pipe makes whoever creates the file wait, as a busy disk does.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_disk_is_reported_at_the_start_and_does_not_stop_typing() -> TestResult {
+        let (state, project) = project("session-busy")?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        drop(workspace);
+        let entries = fs::read_dir(&state)?.collect::<Result<Vec<_>, _>>()?;
+        let mut paths = entries.iter().map(|entry| entry.path());
+        let file = paths.find(|path| path.extension().is_some_and(|name| name == "1"));
+        let file = file.ok_or("no session file")?;
+        fs::remove_file(&file)?;
+        let made = std::process::Command::new("mkfifo").arg(&file).status()?;
+        assert!(made.success());
+
+        let mut workspace = start(&state);
+        let started = Instant::now();
+        let view = open(&mut workspace, &project);
+        let expected = "changes are not protected: the disk is busy";
+        assert!(view.message.contains(expected), "{}", view.message);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        press(&mut workspace, KeyCode::Escape, "");
+        let started = Instant::now();
+        press(&mut workspace, KeyCode::Text, "i");
+        for _ in 0..20 {
+            press(&mut workspace, KeyCode::Text, "a");
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // The disk goes on, and the next look stores the session without a key.
+        assert!(workspace.stored.is_empty());
+        let reader = fs::File::open(&file)?;
+        for _ in 0..1_000 {
+            if !workspace.stored.is_empty() {
+                break;
+            }
+            let view = poll(&mut workspace);
+            assert!(view.refresh_ms > 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!workspace.stored.is_empty());
+        drop((reader, workspace));
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
