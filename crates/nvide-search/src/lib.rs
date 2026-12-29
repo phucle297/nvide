@@ -421,6 +421,34 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn matches_arrive_while_the_search_still_reads() -> TestResult {
+        let root = directory("stream")?;
+        fs::write(root.join("a"), "x")?;
+        fs::write(root.join("b"), "nothing")?;
+        // Without room in the queue the search stops at each event until it is taken.
+        let (sender, events) = mpsc::sync_channel(0);
+        let (from, pattern) = (root.clone(), Regex::new("x")?);
+        let search = thread::spawn(move || {
+            let (nothing, stop) = (HashMap::new(), AtomicBool::new(false));
+            run(&from, &pattern, &nothing, &sender, &stop).is_ok()
+        });
+        // A search that reads everything first has read `b` by now.
+        thread::sleep(Duration::from_millis(200));
+        fs::write(root.join("b"), "x")?;
+        for name in ["a", "b"] {
+            let Event::Matches(found) = events.recv_timeout(Duration::from_secs(20))? else {
+                return Err("no matches".into());
+            };
+            let paths: Vec<_> = found.iter().map(|found| found.path.clone()).collect();
+            assert_eq!(paths, [root.join(name)]);
+        }
+        assert_eq!(events.recv()?, Event::Finished { complete: true });
+        assert!(search.join().unwrap_or(false));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// Everything a walk lists, with paths below `root`.
     fn listed(root: &Path, files: &Files) -> Result<(Vec<String>, bool), String> {
         let mut found = Vec::new();
