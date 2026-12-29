@@ -2760,8 +2760,9 @@ mod tests {
         std::os::unix::fs::symlink(root.join("secret.txt"), project.join("sub"))?;
         let outside = [
             project.join("../secret.txt"),
-            project.join("sub"),
             project.join("sub/none"),
+            #[cfg(unix)]
+            project.join("sub"),
         ];
         for path in outside {
             // All or nothing, so the file before it stays closed too.
