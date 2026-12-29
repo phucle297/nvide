@@ -1,11 +1,11 @@
 # ADR-0029: Phase 2 recovery log
 
-- Status: PROPOSED — OWNER APPROVED THE CHANGE TO ONE FILE ON 2026-12-29, INDEPENDENT REVIEW PENDING
+- Status: Accepted
 - Owner: Core owner
 - Approval required: ADR acceptance rule: tech lead plus one reviewer
 - Prepared-by principals: `agent:claude-code`
 - Authorization: on 2026-12-28 the project owner directed this agent to start Phase 2 before the Phase 1 exit gates close. That directive permits implementation; it is not a review verdict and does not close Phase 1.
-- Date: 2026-12-28
+- Date: 2026-12-28. The project owner approved the change to one file on 2026-12-29
 - Extends: ADR-0005, ADR-0017, ADR-0028. Serves P2.3 and P2-R7
 
 ## Context
@@ -71,7 +71,7 @@ The work for a key is proportional to its edit. Recovery reads at most the unsav
 
 | Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
 | --- | --- | --- | --- | --- | --- |
-| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
-| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Tech lead | `agent:claude-code/phase2-lead-review` | AGREE | 2026-12-29 | `91e3f5161617ce00616191c203e20601fb9f6b9c` | [`docs/reviews/91e3f51-session-file-lead.md`](../reviews/91e3f51-session-file-lead.md) |
+| Independent reviewer | `agent:claude-code/phase2-independent-review` | AGREE | 2026-12-29 | `91e3f5161617ce00616191c203e20601fb9f6b9c` | [`docs/reviews/91e3f51-session-file-independent.md`](../reviews/91e3f51-session-file-independent.md) |
 
 Both reviewers accepted the first design, with a separate log, at `d73a565`: [lead](../reviews/d73a565-phase2-lead.md), [independent](../reviews/d73a565-phase2-independent.md).
