@@ -12,7 +12,7 @@ use crate::{
     layout::{neighbour, Direction, Layout, Rect, WindowId},
     palette::{self, Palette},
     places::{self, Places},
-    session::{Found, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
+    session::{self, Found, Opened, SavedDocument, SavedTab, SavedWindow, Session, Store, Unsaved},
     terminal::{Screen, Terminal},
     trust,
 };
@@ -25,8 +25,9 @@ use nvide_search::{Files, Match};
 use nvide_syntax::{Highlighter, Language, Styler};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
+    sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 
@@ -156,6 +157,8 @@ pub struct Workspace {
     /// Where the list of trusted directories is kept.
     state: Option<PathBuf>,
     store: Option<Store>,
+    /// The session that a busy disk has not opened yet.
+    opening: Option<Receiver<io::Result<Opened>>>,
     /// The basis of the stored session. Empty when changes are not protected.
     stored: Basis,
     /// The session of a single file is only for recovery, so a normal exit removes it.
@@ -207,6 +210,7 @@ impl Default for Workspace {
             sessions: None,
             state: None,
             store: None,
+            opening: None,
             stored: Basis::new(),
             keep_session: false,
             unstored: None,
@@ -991,28 +995,34 @@ impl Workspace {
 
     // Sessions and autosave
 
-    /// Finds the session for what the first request opens: a directory, or one file.
+    /// Finds the session for what the first request opens: a directory, or one file. Later requests
+    /// look whether it came after all.
     fn start_session(&mut self, opened: Option<&Path>) {
-        let Some(directory) = self.sessions.take() else {
+        let mut until = Instant::now();
+        if let Some(directory) = self.sessions.take() {
+            until += session::PATIENCE;
+            let opened = opened.unwrap_or(Path::new("."));
+            let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
+            self.keep_session = opened.is_dir();
+            match project.and_then(|project| Store::find(directory, project)) {
+                Ok(opening) => self.opening = Some(opening),
+                Err(error) => self.report(&format!("no session: {error}")),
+            }
+        }
+        let Some(opening) = self.opening.as_ref() else {
             return;
         };
-        let opened = opened.unwrap_or(Path::new("."));
-        let project = fs::canonicalize(opened).or_else(|_| std::path::absolute(opened));
-        self.keep_session = opened.is_dir();
-        let found = project.and_then(|project| {
-            let Some(mut store) = Store::open(&directory, &project)? else {
-                return Ok(None);
-            };
-            let found = store.read()?;
-            Ok(Some((store, found)))
-        });
-        match found {
+        let Some(opened) = session::wait(opening, until) else {
+            return;
+        };
+        self.opening = None;
+        match opened {
             Ok(Some((store, found))) => {
                 self.store = Some(store);
                 match found {
                     Found::Nothing => {}
                     Found::Session { session, damaged } => {
-                        self.restore(session);
+                        self.take_session(session);
                         if let Some(kept) = damaged {
                             self.report(&format!(
                                 "the last changes could not be read and are kept in {}",
@@ -1028,6 +1038,20 @@ impl Workspace {
             }
             Ok(None) => self.report("open in another NVide; this one keeps no session"),
             Err(error) => self.report(&format!("no session: {error}")),
+        }
+    }
+
+    /// Restores a session, unless it came so late that this would replace new text.
+    fn take_session(&mut self, session: Session) {
+        if !self.documents.values().any(Document::is_dirty) {
+            return self.restore(session);
+        }
+        if let Some(store) = &mut self.store {
+            let kept = store.set_aside();
+            self.report(&format!(
+                "the last session came too late and is kept as {}",
+                kept.display()
+            ));
         }
     }
 
@@ -1151,7 +1175,7 @@ impl Workspace {
             dirty && !edits.is_empty()
         });
         let edits: Vec<_> = edits.into_iter().collect();
-        if self.store.is_none() {
+        if self.store.is_none() && self.opening.is_none() {
             return;
         }
         let same = self.basis() == self.stored;
@@ -1177,7 +1201,11 @@ impl Workspace {
     fn write_session(&mut self) {
         let session = self.session(false);
         self.stored = Basis::new();
-        match self.store.as_mut().map(|store| store.write(&session)) {
+        let written = match &mut self.store {
+            Some(store) => Some(store.write(&session)),
+            None => self.opening.as_ref().map(|_| Err(session::busy())),
+        };
+        match written {
             Some(Ok(())) => self.stored = self.basis(),
             Some(Err(error)) => {
                 let problem = format!("changes are not protected: {error}");
@@ -1188,7 +1216,7 @@ impl Workspace {
             None => {}
         }
         // The disk may be ready by then, also when no key comes.
-        if self.store.as_mut().is_some_and(Store::is_waiting) {
+        if self.opening.is_some() || self.store.as_mut().is_some_and(Store::is_waiting) {
             let now = Instant::now();
             self.unstored = Some((now, now));
         }
@@ -3306,6 +3334,84 @@ mod tests {
             let expected = "changes are not protected";
             assert!(view.message.contains(expected), "{}", view.message);
         }
+        drop(workspace);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    /// Runs with the lock file as a pipe, so that the session comes only when someone reads that.
+    #[cfg(target_os = "linux")]
+    fn start_late(
+        state: &Path,
+        project: &Path,
+        keys: &str,
+    ) -> Result<(Workspace, EditorView), Box<dyn std::error::Error>> {
+        let entries = fs::read_dir(state)?.collect::<Result<Vec<_>, _>>()?;
+        let mut paths = entries.iter().map(|entry| entry.path());
+        let lock = paths.find(|path| path.extension().is_some_and(|name| name == "lock"));
+        let lock = lock.ok_or("no lock file")?;
+        fs::remove_file(&lock)?;
+        let made = std::process::Command::new("mkfifo").arg(&lock).status()?;
+        assert!(made.success());
+        let mut workspace = start(state);
+        let started = Instant::now();
+        let view = open(&mut workspace, project);
+        let expected = "changes are not protected: the disk is busy";
+        assert!(view.message.contains(expected), "{}", view.message);
+        press(&mut workspace, KeyCode::Escape, "");
+        let view = press(&mut workspace, KeyCode::Text, keys);
+        assert!(view.message.contains(expected), "{}", view.message);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let _reader = fs::File::open(&lock)?;
+        let mut view = view;
+        for _ in 0..1_000 {
+            if workspace.store.is_some() && !workspace.stored.is_empty() {
+                break;
+            }
+            // No key, only what the window asks by itself.
+            assert!(view.refresh_ms > 0);
+            std::thread::sleep(Duration::from_millis(5));
+            view = poll(&mut workspace);
+        }
+        assert!(!workspace.stored.is_empty());
+        fs::remove_file(&lock)?;
+        fs::write(&lock, "")?;
+        Ok((workspace, view))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_that_opens_late_protects_the_text_and_replaces_none() -> TestResult {
+        let (state, project) = project("session-late")?;
+        drop(open(&mut start(&state), &project));
+        for entry in fs::read_dir(&state)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|name| name == "1") {
+                fs::remove_file(path)?;
+            }
+        }
+        // There was no session, so what is typed meanwhile is kept from then on.
+        let (workspace, _) = start_late(&state, &project, "ifirst")?;
+        drop(workspace);
+        let mut workspace = start(&state);
+        assert_eq!(open(&mut workspace, &project).panes[1].lines, ["first"]);
+        drop(workspace);
+
+        // Nothing was typed, so the session is restored.
+        let (workspace, view) = start_late(&state, &project, "l")?;
+        assert_eq!(view.panes[1].lines, ["first"]);
+        drop(workspace);
+
+        // Both texts stay, the one on the screen and the one that came too late.
+        let (workspace, view) = start_late(&state, &project, "isecond")?;
+        assert_eq!(view.panes[1].lines, ["second"]);
+        assert!(view.message.contains("came too late"), "{}", view.message);
+        drop(workspace);
+        let kept = view.message.rsplit(" kept as ").next().ok_or("no name")?;
+        let kept = kept.split(';').next().unwrap_or(kept);
+        assert!(fs::read_to_string(kept)?.contains("first"), "{kept}");
+        let mut workspace = start(&state);
+        assert_eq!(open(&mut workspace, &project).panes[1].lines, ["second"]);
         drop(workspace);
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())

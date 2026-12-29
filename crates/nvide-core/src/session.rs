@@ -32,7 +32,7 @@ const MAX_DEPTH: usize = 64;
 const LOCK_RETRIES: u32 = 10;
 const LOCK_WAIT: Duration = Duration::from_millis(30);
 /// The UI restarts a core that is silent for five seconds, so a busy disk gets less.
-const PATIENCE: Duration = Duration::from_secs(2);
+pub const PATIENCE: Duration = Duration::from_secs(2);
 /// A file is replaced when it has this many times the last snapshot, and `SPARE` bytes.
 const MAX_GROWTH: usize = 4;
 const SPARE: usize = 1024 * 1024;
@@ -97,7 +97,12 @@ pub struct Store {
     /// Files that the current one replaces.
     old: Vec<PathBuf>,
     removed: Option<Receiver<io::Result<()>>>,
+    /// What to rename before the next file is created, because it is not to be replaced.
+    aside: Vec<(PathBuf, PathBuf)>,
 }
+
+/// A session once its files are open and read. `None` when another editor holds it.
+pub type Opened = Option<(Store, Found)>;
 
 enum Next {
     Creating(u64, Receiver<io::Result<fs::File>>),
@@ -116,85 +121,99 @@ pub enum Found {
 }
 
 impl Store {
+    /// Opens and reads the session of `project`. That creates a file, and can rename one, so the
+    /// answer can come late.
+    pub fn find(directory: PathBuf, project: PathBuf) -> io::Result<Receiver<io::Result<Opened>>> {
+        in_background(move || {
+            let Some(mut store) = Self::open(&directory, &project)? else {
+                return Ok(None);
+            };
+            let found = store.read()?;
+            Ok(Some((store, found)))
+        })
+    }
+
     /// Returns `None` when another editor holds the session of `project`.
-    pub fn open(directory: &Path, project: &Path) -> io::Result<Option<Self>> {
+    fn open(directory: &Path, project: &Path) -> io::Result<Option<Self>> {
         let until = Instant::now() + PATIENCE;
+        create_private(directory)?;
         let name = format!("{:016x}", hash(project.as_os_str().as_encoded_bytes()));
         let base = directory.join(name);
-        let (directory, path) = (directory.to_owned(), base.with_extension("lock"));
-        let lock = in_background(move || {
-            create_private(&directory)?;
-            for _ in 0..LOCK_RETRIES {
-                if let Some(lock) = FileLock::try_lock(&path)? {
-                    return Ok(Some(lock));
-                }
-                thread::sleep(LOCK_WAIT);
+        for _ in 0..LOCK_RETRIES {
+            if let Some(lock) = FileLock::try_lock(&base.with_extension("lock"))? {
+                return Ok(Some(Self {
+                    base,
+                    _lock: lock,
+                    file: None,
+                    number: 0,
+                    highest: 0,
+                    len: 0,
+                    logged: 0,
+                    written: None,
+                    next: None,
+                    until,
+                    old: Vec::new(),
+                    removed: None,
+                    aside: Vec::new(),
+                }));
             }
-            Ok(None)
-        })?;
-        let lock = wait(&lock, until).unwrap_or_else(|| Err(busy()))?;
-        Ok(lock.map(|lock| Self {
-            base,
-            _lock: lock,
-            file: None,
-            number: 0,
-            highest: 0,
-            len: 0,
-            logged: 0,
-            written: None,
-            next: None,
-            until,
-            old: Vec::new(),
-            removed: None,
-        }))
+            thread::sleep(LOCK_WAIT);
+        }
+        Ok(None)
     }
 
     /// Finds the last session, and goes on in its file.
-    pub fn read(&mut self) -> io::Result<Found> {
-        self.file = None;
-        self.old.clear();
+    fn read(&mut self) -> io::Result<Found> {
         let mut files = self.numbered()?;
-        // An older NVide knows only the first format, so the newer file is the last session.
-        let first = modified(&self.base)?;
-        let last = files.last().map(|(_, path)| modified(path)).transpose()?;
         self.highest = files.last().map_or(0, |(number, _)| *number);
         let mut damaged = None;
-        if first.is_some() && last.flatten() < first {
-            match self.read_first_format()? {
-                Found::Damaged(kept) => damaged = Some(kept),
-                found => {
-                    self.old.extend(files.into_iter().map(|(_, path)| path));
-                    return Ok(found);
-                }
-            }
-        } else if first.is_some() {
-            self.old.extend([self.base.clone(), self.first_log()]);
-        }
         let mut begun = None;
+        let mut last = None;
         while let Some((number, path)) = files.pop() {
             let bytes = fs::read(&path)?;
             let read = read_records(&bytes);
-            let Some(session) = read.session else {
+            if let Some(session) = read.session {
+                last = Some((number, path, session, read.len, bytes.len()));
                 if read.is_damaged {
-                    damaged = Some(self.keep(&path, false)?);
-                } else {
-                    begun = begun.or((bytes.len() > HEADER.len()).then(|| path.clone()));
-                    self.old.push(path);
+                    damaged = last
+                        .as_ref()
+                        .map(|(_, path, ..)| self.keep(path, true))
+                        .transpose()?;
                 }
-                continue;
-            };
-            if read.is_damaged {
-                damaged = Some(self.keep(&path, true)?);
+                break;
             }
+            if read.is_damaged {
+                damaged = Some(self.keep(&path, false)?);
+            } else {
+                begun = begun.or((bytes.len() > HEADER.len()).then(|| path.clone()));
+                self.old.push(path);
+            }
+        }
+        self.old.extend(files.into_iter().map(|(_, path)| path));
+
+        // An older NVide knows only the first format, so the newer session is the last one. A file
+        // that was just begun says nothing about that.
+        if let Some(first) = modified(&self.base)? {
+            let is_last = match &last {
+                Some((_, path, ..)) => modified(path)?.is_some_and(|last| last < first),
+                None => true,
+            };
+            if !is_last {
+                self.old.extend([self.base.clone(), self.first_log()]);
+            } else if let Some((session, damaged)) = self.read_first_format()? {
+                self.old.extend(last.map(|(_, path, ..)| path));
+                return Ok(Found::Session { session, damaged });
+            } else {
+                damaged = Some(self.keep(&self.base, false)?);
+            }
+        }
+        if let Some((number, path, session, len, size)) = last {
             let file = fs::OpenOptions::new().append(true).open(&path)?;
             // Nothing may follow half a record.
-            if read.len < bytes.len() {
-                file.set_len(read.len as u64)?;
+            if len < size {
+                file.set_len(len as u64)?;
             }
-            self.file = Some(file);
-            self.number = number;
-            self.len = read.len;
-            self.old.extend(files.into_iter().map(|(_, path)| path));
+            (self.file, self.number, self.len) = (Some(file), number, len);
             return Ok(Found::Session { session, damaged });
         }
         // Only the disk can have lost the rest of the only file.
@@ -202,6 +221,20 @@ impl Store {
             damaged = Some(self.keep(&path, false)?);
         }
         Ok(damaged.map_or(Found::Nothing, Found::Damaged))
+    }
+
+    /// Leaves the files of the session that `read` found alone, and goes on in a new one. Returns
+    /// where they are then.
+    pub fn set_aside(&mut self) -> PathBuf {
+        let files = match self.file.take() {
+            Some(_) => vec![self.numbered_path(self.number)],
+            None => vec![self.base.clone(), self.first_log()],
+        };
+        self.number = 0;
+        self.old.retain(|old| !files.contains(old));
+        let kept = |path: &PathBuf| (path.clone(), kept_name(path, "kept"));
+        self.aside = files.iter().map(kept).collect();
+        self.aside[0].1.clone()
     }
 
     /// The files of the second format, in order.
@@ -230,7 +263,8 @@ impl Store {
         self.base.with_extension("log")
     }
 
-    fn read_first_format(&mut self) -> io::Result<Found> {
+    /// The session of the first format, and where its log is kept when that was damaged.
+    fn read_first_format(&mut self) -> io::Result<Option<(Session, Option<PathBuf>)>> {
         let bytes = fs::read(&self.base)?;
         let log = match fs::read(self.first_log()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -247,19 +281,15 @@ impl Store {
         let damaged = is_damaged
             .then(|| self.keep(&self.first_log(), false))
             .transpose()?;
-        let Some(session) = session else {
-            return Ok(Found::Damaged(self.keep(&self.base, false)?));
-        };
-        self.old.extend([self.base.clone(), self.first_log()]);
-        Ok(Found::Session { session, damaged })
+        if is_read {
+            self.old.extend([self.base.clone(), self.first_log()]);
+        }
+        Ok(session.map(|session| (session, damaged)))
     }
 
     /// Keeps a damaged file, or a copy of it when its good part is still used.
     fn keep(&self, path: &Path, copy: bool) -> io::Result<PathBuf> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let mut kept = path.as_os_str().to_owned();
-        kept.push(format!(".damaged-{}", now.unwrap_or_default().as_secs()));
-        let kept = PathBuf::from(kept);
+        let kept = kept_name(path, "damaged");
         if copy {
             fs::copy(path, &kept)?;
         } else {
@@ -277,7 +307,7 @@ impl Store {
         let record = encode_snapshot(session)?;
         if self.file.is_none() && self.next.is_none() {
             // The first file shares the time with what the start already took.
-            if self.highest > 0 || self.written.is_some() {
+            if self.number > 0 {
                 self.until = Instant::now() + PATIENCE;
             }
             self.create()?;
@@ -296,6 +326,7 @@ impl Store {
                     self.old.push(self.numbered_path(self.number));
                 }
                 (self.file, self.number, self.len) = (Some(file), number, HEADER.len());
+                self.aside.clear();
                 self.took(&record);
                 return Ok(());
             }
@@ -366,7 +397,17 @@ impl Store {
     fn create(&mut self) -> io::Result<()> {
         self.highest += 1;
         let path = self.numbered_path(self.highest);
-        let created = in_background(move || fs::File::create(path))?;
+        let aside = self.aside.clone();
+        let created = in_background(move || {
+            for (path, kept) in aside {
+                match fs::rename(path, kept) {
+                    // Done by an earlier try, or there was no log.
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+            fs::File::create(path)
+        })?;
         self.next = Some(Next::Creating(self.highest, created));
         Ok(())
     }
@@ -454,7 +495,7 @@ fn in_background<T: Send + 'static>(
 }
 
 /// The answer, unless there is none until then.
-fn wait<T>(answer: &Receiver<io::Result<T>>, until: Instant) -> Option<io::Result<T>> {
+pub fn wait<T>(answer: &Receiver<io::Result<T>>, until: Instant) -> Option<io::Result<T>> {
     match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
         Ok(answer) => Some(answer),
         Err(RecvTimeoutError::Timeout) => None,
@@ -462,7 +503,7 @@ fn wait<T>(answer: &Receiver<io::Result<T>>, until: Instant) -> Option<io::Resul
     }
 }
 
-fn busy() -> io::Error {
+pub fn busy() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "the disk is busy")
 }
 
@@ -472,6 +513,13 @@ fn modified(path: &Path) -> io::Result<Option<SystemTime>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn kept_name(path: &Path, why: &str) -> PathBuf {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(format!(".{why}-{}", now.unwrap_or_default().as_secs()));
+    PathBuf::from(kept)
 }
 
 struct DamagedLog;
@@ -1148,7 +1196,10 @@ mod tests {
             let (_, last) = files.last().ok_or("no file")?;
             let mut copies = Vec::new();
             for (_, path) in &files {
-                copies.push(read_records(&fs::read(path)?).session);
+                // The other thread can remove an old one at any time.
+                if let Ok(bytes) = fs::read(path) {
+                    copies.push(read_records(&bytes).session);
+                }
             }
             let found = copies.iter().rev().flatten().next();
             assert_eq!(found.and_then(text), Some(&*format!("e{expected}")));
@@ -1252,6 +1303,42 @@ mod tests {
         store.read()?;
         assert!(!store.base.exists() && store.file.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn a_file_that_was_just_begun_hides_no_session_of_the_first_format() -> TestResult {
+        let body = &encode_snapshot(&with_text("last"))?[PREFIX + SNAPSHOT.len()..];
+        let body = &body[..body.len() - HASH];
+        let first = format!("{FIRST_HEADER} {:016x}\n{body}", hash(body.as_bytes()));
+        // After an upgrade that did not end, and with a session from before a downgrade too.
+        for with_older in [false, true] {
+            let directory = Sessions::new(&format!("begun-{with_older}"))?;
+            let mut store = directory.open()?;
+            if with_older {
+                store.write(&with_text("oldest"))?;
+                thread::sleep(Duration::from_millis(20));
+            }
+            fs::write(&store.base, &first)?;
+            thread::sleep(Duration::from_millis(20));
+            for begun in ["", HEADER, "nvide-session 2\n0000"] {
+                fs::write(store.numbered_path(2), begun)?;
+                assert_eq!(found_again(&mut store)?, Some(with_text("last")), "{begun}");
+            }
+            store.write(&with_text("last"))?;
+            assert!(only(&store, &store.numbered_path(3))?);
+            assert_eq!(found_again(&mut store)?, Some(with_text("last")));
+        }
+        Ok(())
+    }
+
+    /// What a store that is already held finds.
+    fn found_again(store: &mut Store) -> Result<Option<Session>, Box<dyn std::error::Error>> {
+        (store.file, store.number) = (None, 0);
+        match store.read()? {
+            Found::Session { session, .. } => Ok(Some(session)),
+            Found::Nothing => Ok(None),
+            Found::Damaged(kept) => Err(kept.display().to_string().into()),
+        }
     }
 
     /// Makes creating this file wait, as a busy disk does, until someone reads it.
