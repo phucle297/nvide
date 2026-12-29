@@ -201,8 +201,9 @@ impl Store {
             };
             if !is_last {
                 self.old.extend([self.base.clone(), self.first_log()]);
-            } else if let Some((session, damaged)) = self.read_first_format()? {
+            } else if let Some((session, damaged_log)) = self.read_first_format()? {
                 self.old.extend(last.map(|(_, path, ..)| path));
+                let damaged = damaged_log.or(damaged);
                 return Ok(Found::Session { session, damaged });
             } else {
                 damaged = Some(self.keep(&self.base, false)?);
@@ -1124,6 +1125,22 @@ mod tests {
         }
     }
 
+    impl Sessions {
+        /// Gives a slow disk time to remove what the end left to it.
+        fn found_at_last(
+            &self,
+            expected: Option<&Session>,
+        ) -> Result<Option<Session>, Box<dyn std::error::Error>> {
+            for _ in 0..1_000 {
+                if self.found()?.as_ref() == expected {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            self.found()
+        }
+    }
+
     impl Drop for Sessions {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -1258,7 +1275,7 @@ mod tests {
         let mut store = directory.open()?;
         store.read()?;
         store.finish(&with_text("x"), false)?;
-        assert_eq!(directory.found()?, None);
+        assert_eq!(directory.found_at_last(None)?, None);
         Ok(())
     }
 
@@ -1375,8 +1392,20 @@ mod tests {
             }
             store.finish(&with_text("saved"), false)?;
             let expected = (!is_in_time).then(|| with_text("saved"));
-            assert_eq!(directory.found()?, expected);
+            assert_eq!(directory.found_at_last(expected.as_ref())?, expected);
         }
+
+        // The disk refuses to remove one, here because it is a directory. What is newer stays too.
+        let directory = Sessions::new("discard-refused")?;
+        let mut store = directory.open()?;
+        store.write(&with_text("discarded"))?;
+        fs::copy(store.numbered_path(1), store.numbered_path(2))?;
+        found_again(&mut store)?;
+        let refused = store.numbered_path(0);
+        fs::create_dir(&refused)?;
+        store.old = vec![refused, store.numbered_path(1)];
+        store.finish(&with_text("saved"), false)?;
+        assert_eq!(directory.found()?, Some(with_text("saved")));
         Ok(())
     }
 

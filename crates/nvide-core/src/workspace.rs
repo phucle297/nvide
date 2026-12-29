@@ -238,7 +238,11 @@ impl Workspace {
 
     pub fn key(&mut self, request: &KeyRequest) -> EditorView {
         self.begin(request.size);
-        self.start_session(None);
+        // A late session can replace the text, and this key was not meant for it. With unsaved
+        // text it replaces nothing.
+        if self.sessions.is_some() || self.documents.values().any(Document::is_dirty) {
+            self.start_session(None);
+        }
         if self.palette.is_some() {
             return self.press_all(request);
         }
@@ -3424,6 +3428,15 @@ mod tests {
         }
         assert!(started.elapsed() < Duration::from_secs(4));
         let _reader = fs::File::open(&lock)?;
+        // The session is there soon, but a key is still for the text on the screen.
+        std::thread::sleep(Duration::from_millis(200));
+        let lines = view.panes[1].lines.clone();
+        if view.dirty {
+            press(&mut workspace, KeyCode::Text, "");
+        } else {
+            view = press(&mut workspace, KeyCode::Text, "l");
+            assert_eq!(view.panes[1].lines, lines);
+        }
         for _ in 0..1_000 {
             if workspace.store.is_some() && !workspace.stored.is_empty() {
                 break;
@@ -3573,6 +3586,14 @@ mod tests {
         assert_eq!(view.panes[0].header, " a.txt + ");
         assert!(command(&mut workspace, ":q!").exit);
         drop(workspace);
+        // A slow disk can still remove the session.
+        for _ in 0..1_000 {
+            let files = fs::read_dir(&state)?.collect::<Result<Vec<_>, _>>()?;
+            if files.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let view = open(&mut start(&state), &path);
         assert_eq!(
             (view.line, view.dirty, view.message.as_str()),
