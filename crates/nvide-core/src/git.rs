@@ -11,7 +11,11 @@ use std::{
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -41,8 +45,8 @@ pub enum Choice {
 
 pub struct Git {
     requests: Sender<GitRequest>,
-    /// What the last request said.
-    trusted: bool,
+    /// Whether the project is trusted now, which also counts for requests that still wait.
+    trusted: Arc<AtomicBool>,
     replies: Receiver<GitReply>,
     /// The requests without a reply, which come in the same order.
     waiting: VecDeque<GitAction>,
@@ -68,12 +72,14 @@ impl Git {
         let (requests, received) = mpsc::channel();
         let (sender, replies) = mpsc::channel();
         let directory = directory.to_owned();
+        let trusted = Arc::new(AtomicBool::new(false));
+        let now = Arc::clone(&trusted);
         thread::Builder::new()
             .name("nvide-git".to_owned())
-            .spawn(move || work(&directory, &received, &sender))?;
+            .spawn(move || work(&directory, &now, &received, &sender))?;
         Ok(Self {
             requests,
-            trusted: false,
+            trusted,
             replies,
             waiting: VecDeque::new(),
             pulled: false,
@@ -89,8 +95,12 @@ impl Git {
         })
     }
 
+    pub fn set_trusted(&mut self, trusted: bool) {
+        self.trusted.store(trusted, Ordering::SeqCst);
+    }
+
     pub fn ask(&mut self, trusted: bool, action: GitAction) {
-        self.trusted = trusted;
+        self.set_trusted(trusted);
         let request = GitRequest {
             trusted,
             action: action.clone(),
@@ -162,7 +172,7 @@ impl Git {
                 }
                 GitReply::Done(said) => {
                     message = Some(said).filter(|said| !said.is_empty());
-                    self.reread(self.trusted);
+                    self.reread(self.trusted.load(Ordering::SeqCst));
                 }
             }
         }
@@ -369,9 +379,16 @@ fn letters(file: &GitFile) -> &'static str {
     }
 }
 
-fn work(directory: &Path, requests: &Receiver<GitRequest>, replies: &Sender<GitReply>) {
+fn work(
+    directory: &Path,
+    trusted: &AtomicBool,
+    requests: &Receiver<GitRequest>,
+    replies: &Sender<GitReply>,
+) {
     let mut host = None;
-    while let Ok(request) = requests.recv() {
+    while let Ok(mut request) = requests.recv() {
+        // The user can have withdrawn the trust while the request waited.
+        request.trusted &= trusted.load(Ordering::SeqCst);
         // A host that failed starts again with the next request, which only the user causes.
         let mut running = match host.take() {
             Some(running) => Ok(running),

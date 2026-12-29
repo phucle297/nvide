@@ -11,7 +11,24 @@ fn main() {
     }
 }
 
+/// Variables with which another Git or a shell chooses a repository. NVide shows the one that the
+/// project is in, so what it writes must go there too.
+const CHOOSES_REPOSITORY: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 fn run() -> Result<(), Box<dyn Error>> {
+    // Before any thread starts, and for the programs that this one runs too.
+    for name in CHOOSES_REPOSITORY {
+        env::remove_var(name);
+    }
     let endpoint = env::args()
         .skip_while(|argument| argument != "--endpoint")
         .nth(1)

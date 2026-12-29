@@ -208,14 +208,34 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
         let view = view_until(&mut client, |view| view.message != "git is working")?;
         assert!(view.message.contains("no Git"), "{}", view.message);
         assert_eq!(view.panes[1].lines[..2], ["far", "far"]);
-        press(&mut client, KeyCode::Text, "r", false)?;
+        // A command leaves the keys with the text.
+        press(&mut client, KeyCode::Text, "w", true)?;
+        press(&mut client, KeyCode::Text, "jr", false)?;
         view_until(&mut client, |view| {
             view.refresh_ms == 0 && list(view).header.starts_with(" changes on main")
         })?;
         std::thread::sleep(std::time::Duration::from_millis(1_200));
         assert_eq!(std::fs::read_to_string(root.join("hooks"))?, "pre-commit\n");
+
+        // What waits behind a commit when the trust is withdrawn runs no program any more.
+        std::fs::remove_file(root.join("hooks"))?;
+        let filter = "echo ran >> ../filter; cat";
+        git(&project, &["config", "filter.f.clean", filter])?;
+        std::fs::write(project.join(".git/info/attributes"), "b filter=f\n")?;
+        std::fs::write(project.join("b"), "raf\n")?;
+        press(&mut client, KeyCode::Text, ":commit slow", false)?;
+        press(&mut client, KeyCode::Enter, "", false)?;
+        view_until(&mut client, |_| root.join("hooks").exists())?;
         press(&mut client, KeyCode::Text, "w", true)?;
-        press(&mut client, KeyCode::Text, "ku", false)?;
+        press(&mut client, KeyCode::Text, "jr", false)?;
+        press(&mut client, KeyCode::Text, ":trust off", false)?;
+        let view = press(&mut client, KeyCode::Enter, "", false)?;
+        let _ = std::fs::remove_file(root.join("filter"));
+        assert!(view.message.contains("no programs run"), "{}", view.message);
+        let view = view_until(&mut client, |view| view.refresh_ms == 0)?;
+        assert!(list(&view).lines.contains(&" M b".to_owned()), "{view:?}");
+        assert!(!root.join("filter").exists());
+        press(&mut client, KeyCode::Text, "u", false)?;
     }
 
     let view = {
@@ -223,6 +243,49 @@ fn the_changed_files_are_listed_and_follow_a_save() -> Result<(), Box<dyn Error>
         press(&mut client, KeyCode::Enter, "", false)?
     };
     assert!(!list(&view).header.contains("changes"));
+    child.kill()?;
+    child.wait()?;
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// Git sets such variables for an editor that it starts, for example from a linked worktree.
+#[test]
+fn writes_go_to_the_repository_that_is_shown() -> Result<(), Box<dyn Error>> {
+    let root = std::env::temp_dir().join(format!("nvide-other-git-{}", std::process::id()));
+    for name in ["project", "other"] {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory)?;
+        git(&directory, &["init", "-q", "-b", "main"])?;
+        std::fs::write(directory.join("a"), "1\n")?;
+    }
+    let endpoint = test_endpoint("other-git")?;
+    let listener = nvide_ipc::LocalListener::bind(&endpoint)?;
+    let other = root.join("other/.git");
+    let mut child = core_command(&endpoint, &root.join("state"))
+        .env("GIT_DIR", &other)
+        .env("GIT_WORK_TREE", root.join("other"))
+        .env("GIT_INDEX_FILE", other.join("index"))
+        .spawn()?;
+    let mut client = nvide_ipc::Client::connect(listener.accept()?, schema::Role::Ui)?;
+    client.open(&schema::OpenRequest {
+        trace_id: 1,
+        size: SIZE,
+        path: root.join("project").display().to_string(),
+    })?;
+    press(&mut client, KeyCode::Escape, "", false)?;
+    for line in [":trust", ":git"] {
+        press(&mut client, KeyCode::Text, line, false)?;
+        press(&mut client, KeyCode::Enter, "", false)?;
+    }
+    let lists = |line: &'static str| {
+        move |view: &schema::EditorView| view.panes.last().is_some_and(|list| list.lines == [line])
+    };
+    view_until(&mut client, lists("?? a"))?;
+    press(&mut client, KeyCode::Text, "s", false)?;
+    view_until(&mut client, lists("A  a"))?;
+    assert!(root.join("project/.git/index").exists());
+    assert!(!other.join("index").exists());
     child.kill()?;
     child.wait()?;
     let _ = std::fs::remove_dir_all(&root);

@@ -18,7 +18,9 @@ The Architecture fixes a hybrid: gitoxide reads, and the Git command line writes
 
 - `nvide-git` is a host process like `nvide-lang`. It depends only on `nvide-ipc`, and a background thread of the core starts and asks it in the same way. It starts when the user first asks for something about Git. A host that ends is started again by the next request, so it needs no backoff and no budget.
 - NRPC 1.3 adds one request and one reply between the core and the host. The host does one thing at a time and answers when it is done.
-- The core names the repository's directory and says with every request whether the project is trusted. The host refuses a write without that, so one missed check in the core runs nothing.
+- The core names the repository's directory and says with every request whether the project is trusted. The host refuses a write without that, so one missed check in the core runs nothing. `:trust off` also counts for requests that still wait. A write that already runs goes on to its end.
+- The project is the directory NVide was opened for, and its repository can begin above it. Trusting the project allows the hooks and settings of that repository.
+- The host drops variables such as `GIT_DIR` that choose a repository, so that reads and writes go to the one the project is in.
 
 ### Reads
 
@@ -30,7 +32,7 @@ The Architecture fixes a hybrid: gitoxide reads, and the Git command line writes
 
 ### Writes
 
-- Staging and unstaging make a patch from the chosen hunks or lines, and `git apply --cached` puts it into the index. A patch that no longer fits is refused by Git and changes nothing.
+- Staging and unstaging make a patch from the chosen hunks or lines, and `git apply --cached` puts it into the index. A patch that no longer fits is refused by Git and changes nothing. When another program changed the index meanwhile, Git may find the same lines at another place; the list shows the result.
 - Commit, push, and pull run `git` in the repository with the user's environment, so hooks, signing, and credential helpers work.
 - There is no terminal to ask in. Git is told not to prompt, and what it says when it fails is shown.
 - Pull is `git pull` with the user's settings. Conflicts are left in the files, as on the command line. Open files without unsaved changes are read again.
