@@ -483,8 +483,8 @@ impl Editor {
         }
     }
 
-    /// Colors the background of ranges in the window that `view` just described. A range over
-    /// several lines colors its first one.
+    /// Colors the background of ranges in the window that `view` just described, and of the numbers
+    /// of their lines. A range over several lines colors its first one.
     pub fn backgrounds(
         &self,
         rows: usize,
@@ -492,23 +492,35 @@ impl Editor {
         ranges: impl Iterator<Item = (Range<usize>, u32)>,
     ) -> Vec<ColoredSpan> {
         let gutter = self.gutter(columns);
-        let ranges = ranges.filter_map(|(range, background)| {
+        let spans = ranges.flat_map(|(range, background)| {
             let start = range.start.min(self.len());
             let line = self.line_of(start);
             let last = self.line_end(line).max(start);
             let from = self.display_column(line, start);
             // An empty range still shows, for example a missing character at the end of a line.
             let to = self.display_column(line, range.end.clamp(start, last));
-            let mut span = self.span(line, from..to.max(from + 1), rows, columns - gutter)?;
-            span.start += gutter as u16;
-            span.end += gutter as u16;
-            Some(ColoredSpan {
-                span,
-                foreground: 0,
-                background,
-            })
+            let mut text = self.span(line, from..to.max(from + 1), rows, columns - gutter);
+            if let Some(span) = &mut text {
+                span.start += gutter as u16;
+                span.end += gutter as u16;
+            }
+            let row = line.checked_sub(self.top).filter(|&row| row < rows);
+            // The number shows a problem that is beside the window too.
+            let number = row.filter(|_| gutter > 0).map(|row| Span {
+                row: row as u16,
+                start: 0,
+                end: gutter as u16 - 1,
+            });
+            [number, text]
+                .into_iter()
+                .flatten()
+                .map(move |span| ColoredSpan {
+                    span,
+                    foreground: 0,
+                    background,
+                })
         });
-        ranges.collect()
+        spans.collect()
     }
 
     /// Line numbers give way when they would leave no room for text.
@@ -2007,6 +2019,32 @@ mod tests {
         }
         assert_eq!(run("a", "/zz<CR>").0.message(), "not found: zz");
         assert_eq!(run("a", ":s/z/y/<CR>").0.message(), "not found: z");
+    }
+
+    #[test]
+    fn problems_color_the_text_and_the_line_number() {
+        let (mut editor, _) = run("ab\n0123456789", "j$");
+        let ranges = || [(1..2, 7), (3..5, 8), (12..13, 9)].into_iter();
+        let shown = |editor: &Editor, rows, columns| -> Vec<_> {
+            let colored = editor.backgrounds(rows, columns, ranges());
+            let span = |c: ColoredSpan| (c.span.row, c.span.start, c.span.end, c.background);
+            colored.into_iter().map(span).collect()
+        };
+        editor.view(2, 20, |_| Vec::new());
+        assert_eq!(
+            shown(&editor, 2, 20),
+            [(0, 1, 2, 7), (1, 0, 2, 8), (1, 9, 10, 9)]
+        );
+        editor.options.number = true;
+        editor.view(2, 20, |_| Vec::new());
+        let numbers = [(0, 0, 1, 7), (0, 3, 4, 7), (1, 0, 1, 8), (1, 2, 4, 8)];
+        assert_eq!(shown(&editor, 2, 20)[..4], numbers);
+        // The text of the first two is left of the window, and the first line is above it.
+        editor.view(1, 6, |_| Vec::new());
+        assert_eq!(
+            shown(&editor, 1, 6),
+            [(0, 0, 1, 8), (0, 0, 1, 9), (0, 5, 6, 9)]
+        );
     }
 
     #[test]

@@ -2048,12 +2048,14 @@ impl Workspace {
         let styler = &mut self.styler;
         tab.editor.options = options;
         let marks = self.language.as_ref().map(|l| l.marks(tab.document));
-        let marks = marks.unwrap_or_default().iter();
-        let problems = marks.filter_map(|mark| match mark.severity {
-            Severity::Error => Some((mark.range.clone(), ERROR_COLOR)),
-            Severity::Warning => Some((mark.range.clone(), WARNING_COLOR)),
-            Severity::Information | Severity::Hint => None,
-        });
+        let marks = marks.unwrap_or_default();
+        let of = |severity, color| {
+            let marks = marks.iter().filter(move |mark| mark.severity == severity);
+            marks.map(move |mark| (mark.range.clone(), color))
+        };
+        // What comes later covers the rest, so an error is never hidden by a warning.
+        let warnings = of(Severity::Warning, WARNING_COLOR);
+        let problems = warnings.chain(of(Severity::Error, ERROR_COLOR));
         tab.editor.with_document(document, |editor| {
             let visible = editor.view(rect.rows - 1, rect.columns, |bytes| match syntax {
                 Some(syntax) => styler

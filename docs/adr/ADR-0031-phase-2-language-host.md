@@ -34,7 +34,7 @@ P2-R1 asks for `nvide-lang` with a supervised lifecycle, cancellation, restart b
 - The request carries commands: open, change, and close a document; ask; and cancel. The reply carries events: answers, diagnostics, and server states. The host never waits for a server before it replies.
 - Documents have a number and a version. Changes are the edits that the buffer reports, in characters. The host keeps the text and converts between characters and the UTF-16 positions of the protocol.
 - An answer and a list of diagnostics name the version they were made for. The core drops answers when the document has another version. Diagnostics for one of the last 256 versions move with the edits since then, because `rust-analyzer` does not send a list again that did not change. They stay on screen until newer ones come.
-- `refreshMs` is 50 while something happens and 500 otherwise, so no message is pushed to the UI. Errors and warnings use the background colors that panes already have, and the status line shows the problem of the cursor line.
+- `refreshMs` is 50 while something happens and 500 otherwise, so no message is pushed to the UI. Errors and warnings use the background colors that panes already have, for the text and for the line number when numbers are shown, and the status line shows the problem of the cursor line.
 - Files over 4 MiB, files outside the project, and files with a lone carriage return get no server.
 - One question waits at a time. Any key cancels it, so a late answer never moves the cursor. At most 5,000 places are listed.
 - A server message that cannot be read, or a position outside the text, drops that message and not the server.
