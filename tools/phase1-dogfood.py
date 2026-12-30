@@ -18,10 +18,11 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 
 # Not the event for closing a file: NVide opens a file for writing to see whether it may, and closes
 # it unchanged.
-MODIFY, MOVED_FROM, MOVED_TO = 0x2, 0x40, 0x80
+MODIFY, MOVED_FROM, MOVED_TO, WATCH_ENDED = 0x2, 0x40, 0x80, 0x8000
 TEMPORARY = re.compile(r"^\..+\.nvide-\d+-\d+\.tmp$")
 
 
@@ -57,15 +58,18 @@ def record(log):
                 elif os.path.isdir(path):
                     sys.exit(f"cannot watch {directory}: {os.strerror(ctypes.get_errno())}")
             log.flush()
-            # A new file counts once git tracks it, which is looked up again after a pause.
-            while select.select([inotify], [], [], 30)[0]:
+            # New files and directories are looked up again, at once when a directory went away.
+            until = time.monotonic() + 10
+            while select.select([inotify], [], [], max(0, until - time.monotonic()))[0]:
                 data, at = os.read(inotify, 1 << 16), 0
                 while at < len(data):
                     watch, mask, cookie, length = struct.unpack_from("iIII", data, at)
                     name = os.fsdecode(data[at + 16:at + 16 + length].rstrip(b"\0"))
                     at += 16 + length
                     path = os.path.join(directories.get(watch, ""), name)
-                    if mask & MOVED_FROM and TEMPORARY.match(name):
+                    if mask & WATCH_ENDED:
+                        until = 0
+                    elif mask & MOVED_FROM and TEMPORARY.match(name):
                         renamed.add(cookie)
                     elif mask & (MODIFY | MOVED_TO) and path in files:
                         editor = "nvide" if cookie in renamed else "other"
@@ -79,6 +83,8 @@ def record(log):
 def report(log):
     minutes, first = collections.defaultdict(set), None
     for line in log:
+        if not line.strip():
+            continue
         minute, kind, *_ = line.split()
         day = datetime.datetime.fromisoformat(minute).date()
         first = first or day
@@ -95,8 +101,8 @@ if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in ("record", "report"):
         sys.exit(__doc__)
     if sys.argv[1] == "record":
-        with open(sys.argv[2], "a", encoding="utf-8") as output:
+        with open(sys.argv[2], "a", encoding="utf-8", errors="surrogateescape") as output:
             record(output)
     else:
-        with open(sys.argv[2], encoding="utf-8") as source:
+        with open(sys.argv[2], encoding="utf-8", errors="surrogateescape") as source:
             report(source)
