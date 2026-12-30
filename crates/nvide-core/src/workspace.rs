@@ -626,15 +626,20 @@ impl Workspace {
         let allowed = self.event_depth < MAX_EVENT_DEPTH && self.events <= MAX_EVENTS;
         if !allowed && self.events <= MAX_EVENTS {
             self.events = MAX_EVENTS;
-            self.report("autocmds raise each other without end; the rest are dropped");
+            self.report("too many autocmd events at once; the rest are dropped");
         }
         allowed
     }
 
     /// Runs the handlers of an event, then what they asked for. Returns why a save must stop.
     fn raise(&mut self, raised: Raised) -> Option<String> {
-        if !self.config.handles(raised.event) || !self.may_continue() {
+        if !self.config.handles(raised.event) {
             return None;
+        }
+        if !self.may_continue() {
+            // A handler that did not run could have refused the save.
+            let refused = raised.event == Event::BufWritePre;
+            return refused.then(|| "its BufWritePre handlers did not run".to_owned());
         }
         let canceled = self.config.raise(&raised);
         self.apply_outputs();
@@ -3177,6 +3182,36 @@ mod tests {
     }
 
     #[test]
+    fn a_save_is_refused_when_its_handlers_cannot_run() -> TestResult {
+        let directory = directory("workspace-many-saves")?;
+        std::fs::write(
+            directory.join("init.lua"),
+            "nvide.autocmd('BufOpen', function() end)
+                 local opened = 0
+                 nvide.autocmd('BufWritePre', function()
+                   opened = opened + 1
+                   nvide.cmd('e [[root]]/open-' .. opened)
+                   return false, {}
+                 end)
+                 nvide.keymap.set('n', 'Q', function()
+                   for number = 1, 40 do nvide.cmd('w [[root]]/saved-' .. number) end
+                 end)"
+                .replace(
+                    "[[root]]",
+                    &directory.display().to_string().replace('\\', "/"),
+                ),
+        )?;
+        let mut workspace = Workspace::new(Config::load(Some(directory.clone())));
+        let view = press(&mut workspace, KeyCode::Text, "Q");
+        assert!(!view.exit);
+        let message = &workspace.message;
+        assert!(message.contains("handlers did not run"), "{message}");
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 1, "only init.lua");
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn handlers_that_raise_each_other_stop() -> TestResult {
         let directory = directory("workspace-loop")?;
         std::fs::write(
@@ -3189,7 +3224,7 @@ mod tests {
         let view = command(&mut workspace, &format!(":w {}", path.display()));
         // A disk that takes two seconds for these saves ends it as well.
         if !view.message.contains(STILL_WRITING) {
-            assert_eq!(view.message.matches("without end").count(), 1);
+            assert_eq!(view.message.matches("too many autocmd events").count(), 1);
             assert!(path.exists());
         }
         assert!(!view.exit);
