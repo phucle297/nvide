@@ -287,14 +287,15 @@ impl Document {
         let text = Arc::new(self.buffer.text());
         let (target, content) = (path.clone(), Arc::clone(&text));
         let answer = in_background(move || {
-            Ok(Claim::new(&target).and_then(|_claim| {
+            let result = Claim::new(&target).and_then(|_claim| {
                 check(&target)?;
                 let failed = |error| io_error(&target, error);
                 let new = Replacement::write(&target, content.as_bytes()).map_err(failed)?;
                 // The disk can have taken long.
                 check(&target)?;
                 new.replace().map_err(failed)
-            }))
+            });
+            Ok(result.map(|directory| sync_directory(&directory)))
         });
         self.saving = Some(Saving {
             answer: answer.map_err(|error| io_error(&path, error))?,
@@ -362,7 +363,8 @@ impl Drop for Claim {
 
 /// New content that is on the disk beside the file it will replace. Without `replace` it goes away.
 pub(crate) struct Replacement {
-    temporary: PathBuf,
+    /// `None` once it has replaced the target.
+    temporary: Option<PathBuf>,
     target: PathBuf,
 }
 
@@ -402,7 +404,10 @@ impl Replacement {
                 Err(error) => return Err(error),
             }
         };
-        let new = Self { temporary, target };
+        let new = Self {
+            temporary: Some(temporary),
+            target,
+        };
         // Before the content, so that nobody can read it who could not read the file.
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
@@ -412,33 +417,37 @@ impl Replacement {
         Ok(new)
     }
 
-    /// Replaces the file in one rename, so a failure leaves the previous content in place.
-    pub fn replace(self) -> io::Result<()> {
-        fs::rename(&self.temporary, &self.target)?;
-        if let Some(directory) = self.target.parent() {
-            // Best effort: the new content is in place, so this must not report a failed save.
-            let _ = sync_directory(directory);
-        }
-        Ok(())
+    /// Replaces the file in one rename, so a failure leaves the previous content in place. Returns
+    /// the directory, which is not flushed yet.
+    pub fn replace(mut self) -> io::Result<PathBuf> {
+        let Some(temporary) = &self.temporary else {
+            return Err(io::Error::other("there is no new content"));
+        };
+        fs::rename(temporary, &self.target)?;
+        // The name is free now, and the next save can already use it.
+        self.temporary = None;
+        self.target.pop();
+        Ok(std::mem::take(&mut self.target))
     }
 }
 
 impl Drop for Replacement {
     fn drop(&mut self) {
-        // After `replace` nothing is there. After a failure, that error matters more.
-        let _ = fs::remove_file(&self.temporary);
+        if let Some(temporary) = &self.temporary {
+            // Something else failed, and that error matters more.
+            let _ = fs::remove_file(temporary);
+        }
     }
 }
 
+/// Best effort: the new content is in place, so a failure must not report a failed save.
 #[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    fs::File::open(directory)?.sync_all()
+pub(crate) fn sync_directory(directory: &Path) {
+    let _ = fs::File::open(directory).and_then(|directory| directory.sync_all());
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> io::Result<()> {
-    Ok(())
-}
+pub(crate) fn sync_directory(_directory: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -572,6 +581,8 @@ mod tests {
         block(&copy)?;
         document.save_as(&copy, true, Instant::now())?;
         assert!(document.is_dirty() && document.path() == Some(&path));
+        // What the old file had says nothing about the new one.
+        assert_eq!(document.being_saved(), Some((&*copy, "a", None)));
         let _reader = fs::File::open(&copy)?;
         assert!(matches!(document.finish_save(soon()), Some(Ok(()))));
         assert!(!document.is_dirty() && document.path() == Some(&copy));
@@ -588,12 +599,9 @@ mod tests {
         insert(&mut first, "first")?;
         insert(&mut second, "second")?;
         first.save_as(&path, true, Instant::now())?;
-        while CLAIMED
-            .lock()
-            .map_err(|_| "poisoned")?
-            .iter()
-            .all(|p| !p.ends_with("a.txt"))
-        {
+        // The list is that of all tests, so only the whole path tells.
+        let real = fs::canonicalize(&path)?;
+        while !CLAIMED.lock().map_err(|_| "poisoned")?.contains(&real) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let other_name = directory.file(".").join("a.txt");

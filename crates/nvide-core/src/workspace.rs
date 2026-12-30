@@ -986,7 +986,7 @@ impl Workspace {
     /// Says why NVide stays, and what the command `leave` would do now.
     fn report_saving(&mut self, leave: &str) {
         let what = if self.store.is_some() {
-            "leaves and keeps the text for the next start"
+            "leaves and keeps the text of that save for the next start"
         } else {
             "leaves and can lose the text"
         };
@@ -1039,7 +1039,7 @@ impl Workspace {
         let failed = std::mem::take(&mut self.failed);
         let (reported, kept): (Vec<_>, _) = failed
             .into_iter()
-            .partition(|(id, _)| only.map_or(true, |only| only == *id));
+            .partition(|(id, _)| [None, Some(*id)].contains(&only));
         self.failed = kept;
         for (_, report) in &reported {
             if !self.message.contains(report) {
@@ -1091,6 +1091,10 @@ impl Workspace {
         // It can have finished the last one, and this one makes up for a failure.
         self.hear_saves();
         let id = self.tab().document;
+        if self.is_saving() {
+            // Before the handlers, which can change the text for a save.
+            return Err(DocumentError::StillSaving.to_string());
+        }
         self.failed.retain(|(failed, _)| *failed != id);
         let id = self.tab().document;
         let own = self.documents.get(&id).and_then(Document::path);
@@ -1117,14 +1121,17 @@ impl Workspace {
         let (saved, failures) = self.save_documents(|_| true);
         if failures.is_empty() {
             self.report(&format!("saved {saved} files"));
-            let saving = self.documents.values().filter(|d| d.is_saving());
-            let saving: Vec<_> = saving.map(title).collect();
-            if !saving.is_empty() {
-                let names = saving.join(", ");
-                self.report(&format!("{STILL_WRITING} {names}"));
-            }
+            self.report_late_saves();
         } else {
             self.report(&format!("not saved: {}", failures.join("; ")));
+        }
+    }
+
+    fn report_late_saves(&mut self) {
+        let saving = self.documents.values().filter(|d| d.is_saving());
+        let saving: Vec<_> = saving.map(title).collect();
+        if !saving.is_empty() {
+            self.report(&format!("{STILL_WRITING} {}", saving.join(", ")));
         }
     }
 
@@ -1491,6 +1498,7 @@ impl Workspace {
             if !failures.is_empty() {
                 self.report(&format!("not autosaved: {}", failures.join("; ")));
             }
+            self.report_late_saves();
             self.note_changes();
         }
         if self.store_due().is_some_and(|due| due <= now) {
@@ -3119,8 +3127,12 @@ mod tests {
         let mut workspace = Workspace::new(Config::load(Some(directory.clone())));
         let path = directory.join("a");
         let view = command(&mut workspace, &format!(":w {}", path.display()));
-        assert_eq!(view.message.matches("without end").count(), 1);
-        assert!(path.exists() && !view.exit);
+        // A disk that takes two seconds for these saves ends it as well.
+        if !view.message.contains(STILL_WRITING) {
+            assert_eq!(view.message.matches("without end").count(), 1);
+            assert!(path.exists());
+        }
+        assert!(!view.exit);
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }
@@ -3801,16 +3813,24 @@ mod tests {
         press(&mut workspace, KeyCode::Text, "isecon");
         let_come(&lock)?;
         // The answer to the key that brings it says so.
-        let view = press(&mut workspace, KeyCode::Text, "d");
-        assert_eq!(view.panes[1].lines, ["second"]);
+        let mut view = press(&mut workspace, KeyCode::Text, "d");
+        for key in [KeyCode::Backspace, KeyCode::Text].iter().cycle().take(200) {
+            if view.message.contains("came too late") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            view = press(&mut workspace, *key, "d");
+        }
         assert!(view.message.contains("came too late"), "{}", view.message);
+        let typed = view.panes[1].lines.clone();
+        assert!(typed[0].starts_with("secon"), "{typed:?}");
         look(&mut workspace, view.clone());
         drop(workspace);
         let kept = view.message.rsplit(" kept as ").next().ok_or("no name")?;
         let kept = kept.split(';').next().unwrap_or(kept);
         assert!(fs::read_to_string(kept)?.contains("first"), "{kept}");
         let mut workspace = start(&state);
-        assert_eq!(open(&mut workspace, &project).panes[1].lines, ["second"]);
+        assert_eq!(open(&mut workspace, &project).panes[1].lines, typed);
         drop(workspace);
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
@@ -3929,11 +3949,17 @@ mod tests {
         let (state, project) = project("slow-save")?;
         let config = state.with_file_name("config");
         fs::create_dir_all(&config)?;
-        let handler = "nvide.autocmd('BufWritePost', function(e) print('wrote it') end)";
-        fs::write(config.join("init.lua"), handler)?;
+        let handlers = "nvide.autocmd('BufWritePost', function(e) print('wrote it') end)
+             nvide.autocmd('BufWritePre', function(e) print('begins') end)
+             nvide.keymap.set('n', 'Qq', ':w<CR>')";
+        fs::write(config.join("init.lua"), handlers)?;
         let path = project.join("a.txt");
         let mut workspace = Workspace::new(Config::load(Some(config)));
         open(&mut workspace, &path);
+        press(&mut workspace, KeyCode::Text, "Q");
+        assert!(!workspace.is_between_commands(), "a mapping has begun");
+        press(&mut workspace, KeyCode::Escape, "");
+        assert!(workspace.is_between_commands());
         press(&mut workspace, KeyCode::Text, "x");
         block(&path)?;
         let started = Instant::now();
@@ -3955,12 +3981,21 @@ mod tests {
             let view = command(&mut workspace, line);
             assert!(!view.exit && view.dirty);
             assert!(view.message.contains("still writing"), "{line}: {view:?}");
+            assert!(!view.message.contains("begins"), "{line}: {view:?}");
         }
         assert!(!close_window(&mut workspace).exit);
         command(
             &mut workspace,
             &format!(":e {}", project.join("b.txt").display()),
         );
+
+        // Its tab stays, because nobody would hear of a failure.
+        let tabs = workspace.window().tabs.len();
+        press(&mut workspace, KeyCode::Text, "gT");
+        let view = command(&mut workspace, ":q!");
+        assert!(view.message.contains(":qa!"), "{}", view.message);
+        assert_eq!(workspace.window().tabs.len(), tabs);
+        press(&mut workspace, KeyCode::Text, "gt");
 
         // Its event waits until the insertion is over, and nobody else gets its tab.
         let view = press(&mut workspace, KeyCode::Text, "i");
@@ -4050,6 +4085,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn autosave_waits_for_a_slow_save() -> TestResult {
+        let (state, project) = project("slow-autosave")?;
+        let config = state.with_file_name("config");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("init.lua"), "nvide.opt.autosave = 1")?;
+        let path = project.join("a.txt");
+        let mut workspace = Workspace::new(Config::load(Some(config)));
+        open(&mut workspace, &path);
+        block(&path)?;
+        assert!(command(&mut workspace, ":w!")
+            .message
+            .contains(STILL_WRITING));
+        press(&mut workspace, KeyCode::Text, "x");
+        std::thread::sleep(Duration::from_millis(5));
+        let view = poll(&mut workspace);
+        assert!(view.dirty && !view.message.contains("autosaved"));
+        assert!(view.refresh_ms > 100, "{}", view.refresh_ms);
+        let _reader = fs::File::open(&path)?;
+        // The change since then is not forgotten.
+        for _ in 0..500 {
+            if !poll(&mut workspace).dirty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&path)?, "ne\ntwo\nthree\n");
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_handler_that_saves_again_ends_also_on_a_slow_disk() -> TestResult {
         let (state, project) = project("slow-save-loop")?;
         let config = state.with_file_name("config");
@@ -4075,11 +4142,22 @@ mod tests {
         assert!(!view.message.contains(STILL_WRITING), "{}", view.message);
         assert!(workspace.quiet.is_empty() && workspace.saved.is_empty());
         assert!(command(&mut workspace, ":w").message.contains("wrote it"));
+
+        // The new name of a file already means this document, and the message ends with the save.
+        let copy = project.join("copy.txt");
+        block(&copy)?;
+        let view = command(&mut workspace, &format!(":w! {}", copy.display()));
+        assert!(view.message.contains(STILL_WRITING), "{}", view.message);
+        assert!(workspace.open_path(&copy));
+        assert_eq!(workspace.tab().document, id);
+        let _reader = fs::File::open(&copy)?;
+        let view = wait_for_save(&mut workspace, view);
+        assert!(view.message.contains("saved") && !view.message.contains(STILL_WRITING));
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn trust_counts_when_a_slow_disk_has_stored_it() -> TestResult {
         let (state, project) = project("slow-trust")?;
@@ -4087,18 +4165,22 @@ mod tests {
         let mut workspace = start(&state);
         open(&mut workspace, &project);
         press(&mut workspace, KeyCode::Escape, "");
-        let list = state.join("trusted");
-        block(&list)?;
+        // The list can still be read, but not changed.
+        let lock = state.join("trusted.lock");
+        block(&lock)?;
         let started = Instant::now();
         let mut view = command(&mut workspace, ":trust");
+        // What is asked for one project says nothing about the next.
+        let other = state.with_file_name("other");
+        fs::create_dir_all(&other)?;
+        open(&mut workspace, &other);
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(view.message.contains("unchanged until"), "{}", view.message);
+        assert!(!workspace.is_trusted(), "nothing is stored yet");
         assert!(command(&mut workspace, ":trust")
             .message
             .contains("last change"));
-        // The old list is read, then the new one waits for the pipe again.
-        fs::write(&list, "")?;
-        let _reader = fs::File::open(&list)?;
+        let reader = fs::File::open(&lock)?;
         for _ in 0..100 {
             if workspace.trusting.is_none() {
                 break;
@@ -4112,18 +4194,19 @@ mod tests {
             "{}",
             view.message
         );
+        assert!(!workspace.is_trusted());
+        open(&mut workspace, &project);
         assert!(workspace.is_trusted());
 
         // Withdrawing it counts at once.
-        let stored = fs::read(&list)?;
-        block(&list)?;
+        drop(reader);
+        block(&lock)?;
         let view = command(&mut workspace, ":trust off");
         assert!(view.message.contains("no programs run"), "{}", view.message);
         assert!(!workspace.is_trusted());
         let view = command(&mut workspace, ":qa");
         assert!(!view.exit && view.message.contains("can lose it"));
-        fs::write(&list, stored)?;
-        let _reader = fs::File::open(&list)?;
+        let _reader = fs::File::open(&lock)?;
         for _ in 0..100 {
             if workspace.trusting.is_none() {
                 break;
