@@ -7,11 +7,14 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 /// About a tenth of a second for each file, and a hundredth for each callback.
 const FILE_INSTRUCTIONS: u64 = 20_000_000;
 const CALLBACK_INSTRUCTIONS: u64 = 2_000_000;
+/// Far less than the time after which the UI restarts a silent core.
+const MAX_TIME: Duration = Duration::from_secs(1);
 const HOOK_INTERVAL: u32 = 1_000;
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_TABSTOP: i64 = 16;
@@ -140,7 +143,7 @@ pub struct Config {
     directory: Option<PathBuf>,
     shared: Rc<RefCell<Shared>>,
     lua: Option<Lua>,
-    instructions_left: Rc<Cell<u64>>,
+    limit: Rc<Limit>,
 }
 
 impl Config {
@@ -153,7 +156,7 @@ impl Config {
         let Some(directory) = config.directory.clone().filter(|path| path.is_dir()) else {
             return config;
         };
-        match create_state(&config.shared, &config.instructions_left) {
+        match create_state(&config.shared, &config.limit) {
             Ok(lua) => config.lua = Some(lua),
             Err(error) => {
                 config.report(format!("no Lua configuration: {}", describe(&error)));
@@ -212,7 +215,7 @@ impl Config {
     }
 
     pub fn call(&mut self, function: &Function) {
-        self.instructions_left.set(CALLBACK_INSTRUCTIONS);
+        self.limit.start(CALLBACK_INSTRUCTIONS);
         if let Err(error) = function.call::<()>(()) {
             self.report(describe(&error));
         }
@@ -237,7 +240,7 @@ impl Config {
                 }
                 handler.call.clone()
             };
-            self.instructions_left.set(CALLBACK_INSTRUCTIONS);
+            self.limit.start(CALLBACK_INSTRUCTIONS);
             let result = self
                 .describe_event(raised)
                 .and_then(|event| call.call::<(Value, Value)>(event));
@@ -296,7 +299,7 @@ impl Config {
             Err(error) => return self.report(format!("{name}: {error}")),
         };
         let Some(lua) = &self.lua else { return };
-        self.instructions_left.set(FILE_INSTRUCTIONS);
+        self.limit.start(FILE_INSTRUCTIONS);
         // Precompiled chunks could break the memory safety of the Lua state.
         let chunk = lua.load(text).set_name(format!("@{name}"));
         if let Err(error) = chunk.set_mode(ChunkMode::Text).exec() {
@@ -351,10 +354,43 @@ fn overrides(directory: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// Lua lets a program catch the error of the instruction limit, and does not count what a finalizer
-/// or a message handler does after that error. So the functions that allow this are replaced.
+/// What one file or one callback may still use. Few instructions can take long, for example when
+/// each copies a long string, so the time counts too.
+struct Limit {
+    instructions: Cell<u64>,
+    until: Cell<Instant>,
+}
+
+impl Default for Limit {
+    fn default() -> Self {
+        Self {
+            instructions: Cell::new(0),
+            until: Cell::new(Instant::now()),
+        }
+    }
+}
+
+impl Limit {
+    fn start(&self, instructions: u64) {
+        self.instructions.set(instructions);
+        self.until.set(Instant::now() + MAX_TIME);
+    }
+
+    fn count(&self, instructions: u64) {
+        let left = self.instructions.get().saturating_sub(instructions);
+        let is_late = Instant::now() >= self.until.get();
+        self.instructions.set(if is_late { 0 } else { left });
+    }
+
+    fn is_used_up(&self) -> bool {
+        self.instructions.get() == 0
+    }
+}
+
+/// Lua lets a program catch the error of the limit, and does not count what a finalizer, a message
+/// handler, or a closing variable does after that error. So the functions that allow this are replaced.
 const GUARDS: &str = "
-local pcall, xpcall, setmetatable, rawget, type, error, is_used_up, check = ...
+local pcall, xpcall, setmetatable, rawget, type, error, ipairs, is_used_up, check = ...
 return function(...) return check(pcall(...)) end,
   function(call, handler, ...)
     local function handle(problem)
@@ -364,20 +400,22 @@ return function(...) return check(pcall(...)) end,
     return check(xpcall(call, handle, ...))
   end,
   function(object, meta)
-    if type(meta) == 'table' and rawget(meta, '__gc') ~= nil then
-      error('__gc is not supported', 2)
+    for _, name in ipairs({ '__gc', '__close' }) do
+      if type(meta) == 'table' and rawget(meta, name) ~= nil then
+        error(name .. ' is not supported', 2)
+      end
     end
     return setmetatable(object, meta)
   end";
 
-fn guard_limit(lua: &Lua, budget: &Rc<Cell<u64>>) -> mlua::Result<()> {
+fn guard_limit(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
     let globals = lua.globals();
     let get = |name: &str| globals.get::<Value>(name);
-    let left = Rc::clone(budget);
-    let is_used_up = lua.create_function(move |_, ()| Ok(left.get() == 0))?;
-    let left = Rc::clone(budget);
+    let left = Rc::clone(limit);
+    let is_used_up = lua.create_function(move |_, ()| Ok(left.is_used_up()))?;
+    let left = Rc::clone(limit);
     let check = lua.create_function(move |_, results: mlua::MultiValue| {
-        if left.get() == 0 {
+        if left.is_used_up() {
             return Err(limit_exceeded());
         }
         Ok(results)
@@ -389,10 +427,11 @@ fn guard_limit(lua: &Lua, budget: &Rc<Cell<u64>>) -> mlua::Result<()> {
         get("rawget")?,
         get("type")?,
         get("error")?,
+        get("ipairs")?,
         is_used_up,
         check,
     );
-    budget.set(CALLBACK_INSTRUCTIONS);
+    limit.start(CALLBACK_INSTRUCTIONS);
     let (pcall, xpcall, setmetatable): (Function, Function, Function) =
         lua.load(GUARDS).set_name("=nvide").call(originals)?;
     globals.set("pcall", pcall)?;
@@ -401,19 +440,18 @@ fn guard_limit(lua: &Lua, budget: &Rc<Cell<u64>>) -> mlua::Result<()> {
 }
 
 fn limit_exceeded() -> mlua::Error {
-    mlua::Error::runtime("instruction limit exceeded")
+    mlua::Error::runtime("instruction or time limit exceeded")
 }
 
-fn create_state(shared: &Rc<RefCell<Shared>>, budget: &Rc<Cell<u64>>) -> mlua::Result<Lua> {
+fn create_state(shared: &Rc<RefCell<Shared>>, limit: &Rc<Limit>) -> mlua::Result<Lua> {
     let libraries = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libraries, LuaOptions::default())?;
     lua.set_memory_limit(MAX_MEMORY)?;
-    let left = Rc::clone(budget);
+    let left = Rc::clone(limit);
     let every = HookTriggers::new().every_nth_instruction(HOOK_INTERVAL);
     lua.set_global_hook(every, move |_, _| {
-        let remaining = left.get().saturating_sub(HOOK_INTERVAL.into());
-        left.set(remaining);
-        if remaining == 0 {
+        left.count(HOOK_INTERVAL.into());
+        if left.is_used_up() {
             return Err(limit_exceeded());
         }
         Ok(VmState::Continue)
@@ -422,7 +460,7 @@ fn create_state(shared: &Rc<RefCell<Shared>>, budget: &Rc<Cell<u64>>) -> mlua::R
     for name in ["dofile", "load", "loadfile", "require"] {
         globals.set(name, Value::Nil)?;
     }
-    guard_limit(&lua, budget)?;
+    guard_limit(&lua, limit)?;
 
     let nvide = lua.create_table()?;
     nvide.set("opt", options_table(&lua, shared)?)?;
@@ -798,7 +836,7 @@ mod tests {
             ],
         )?;
         assert_eq!(messages[0], "nil nil nil nil nil nil nil nil");
-        assert!(messages[1].contains("instruction limit"), "{messages:?}");
+        assert!(messages[1].contains("time limit"), "{messages:?}");
         assert!(messages[2].contains("not enough memory"), "{messages:?}");
         let rest = &messages[messages.len() - 3..];
         assert!(rest[0].contains("too many commands"), "{rest:?}");
@@ -812,12 +850,10 @@ mod tests {
         let forever = "while true do end";
         let caught = format!("repeat until pcall(function() {forever} end)");
         let handled = format!("xpcall(function() {forever} end, function() {forever} end)");
-        let closed = format!(
-            "pcall(function()
-               local x <close> = setmetatable({{}}, {{ __close = function() {forever} end }})
-             end)"
-        );
-        let files = [caught.as_str(), &handled, &closed];
+        // This uses few instructions and much time.
+        let copied = "local s = '' while true do s = s .. 'xxxxxxxxxxxxxxxx' end";
+        let started = Instant::now();
+        let files = [caught.as_str(), &handled, copied];
         for code in files {
             let mapping = format!("nvide.keymap.set('n', 'a', function() {code} print('no') end)");
             let handler = format!("nvide.autocmd('BufOpen', function() {code} print('no') end)");
@@ -825,7 +861,7 @@ mod tests {
             let source = [mapping, handler, last].join("\n");
             let (mut config, messages) = load("config-endless", &[("init.lua", &source)])?;
             assert_eq!(messages.len(), 1, "{messages:?}");
-            assert!(messages[0].contains("instruction limit"), "{messages:?}");
+            assert!(messages[0].contains("time limit"), "{messages:?}");
             let Lookup::Found(Action::Call(function)) =
                 config.lookup(Mode::Normal, &[Key::Char('a')])
             else {
@@ -841,20 +877,23 @@ mod tests {
             let messages = super::tests::messages(&mut config);
             assert_eq!(messages.len(), 2, "{messages:?}");
             for message in messages {
-                assert!(message.contains("instruction limit"), "{message}");
+                assert!(message.contains("time limit"), "{message}");
             }
         }
+        assert!(started.elapsed() < Duration::from_secs(12));
         // Ordinary errors are caught as in any Lua.
         let source = "local ok, problem = pcall(error, 'one')
              print(ok, problem, xpcall(error, function(e) return e .. '!' end, 'two'))
              print(pcall(function(...) return ... end, 1, nil, 3))
              print(getmetatable(setmetatable({}, { __metatable = 'mine' })))
+             print(pcall(setmetatable, {}, { __close = print }))
              setmetatable({}, { __gc = print })";
         let (_, messages) = load("config-caught", &[("init.lua", source)])?;
         assert_eq!(messages[0], "false one false two!");
         assert_eq!(messages[1], "true 1 nil 3");
         assert_eq!(messages[2], "mine");
-        assert_eq!(messages[3], "init.lua:5: __gc is not supported");
+        assert_eq!(messages[3], "false __close is not supported");
+        assert_eq!(messages[4], "init.lua:6: __gc is not supported");
         Ok(())
     }
 
