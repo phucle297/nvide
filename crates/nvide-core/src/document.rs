@@ -604,9 +604,12 @@ mod tests {
         while !CLAIMED.lock().map_err(|_| "poisoned")?.contains(&real) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let other_name = directory.file(".").join("a.txt");
+        let link = TestDirectory::new()?;
+        std::os::unix::fs::symlink(&directory.0, link.file("link"))?;
+        let other_name = link.file("link").join("a.txt");
+        let shortly = Instant::now() + Duration::from_secs(10);
         assert!(matches!(
-            second.save_as(&other_name, true, soon()),
+            second.save_as(&other_name, true, shortly),
             Err(DocumentError::AlreadySaving(_))
         ));
         assert!(second.is_dirty());

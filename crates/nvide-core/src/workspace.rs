@@ -4108,6 +4108,20 @@ mod tests {
             let view = press(&mut workspace, KeyCode::Enter, "");
             assert!(!view.exit && view.dirty, "{line} after {typed}");
             assert!(view.message.contains("not saved"), "{}", view.message);
+            if typed == 1 {
+                // `:e!` stops as well, and a new save makes up for the failure.
+                let failure = (Some(workspace.tab().document), "not saved: x".to_owned());
+                workspace.failed.push(failure.clone());
+                workspace.reload();
+                assert!(workspace.message.contains("not saved: x"));
+                assert!(workspace.documents.values().any(Document::is_dirty));
+                workspace.failed.push(failure);
+                fs::remove_file(&path)?;
+                let kept = project.join("b.txt");
+                let _ = fs::remove_file(&kept);
+                let view = command(&mut workspace, &format!(":w {}", kept.display()));
+                assert!(!view.message.contains("not saved"), "{}", view.message);
+            }
             assert!(command(&mut workspace, line).exit);
         }
         fs::remove_dir_all(state.with_file_name(""))?;
@@ -4261,8 +4275,10 @@ mod tests {
         let view = command(&mut workspace, ":trust off");
         assert!(view.message.contains("withdrawn"), "{}", view.message);
         assert!(!workspace.is_trusted());
-        let view = command(&mut workspace, ":qa");
-        assert!(!view.exit && view.message.contains("can lose it"));
+        for line in [":qa", ":q"] {
+            let view = command(&mut workspace, line);
+            assert!(!view.exit && view.message.contains("can lose it"), "{line}");
+        }
         let _reader = fs::File::open(&lock)?;
         wait_for_trust(&mut workspace);
         assert!(!workspace.is_trusted());
