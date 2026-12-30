@@ -15,7 +15,8 @@ const FILE_INSTRUCTIONS: u64 = 20_000_000;
 const CALLBACK_INSTRUCTIONS: u64 = 2_000_000;
 /// Far less than the time after which the UI restarts a silent core.
 const MAX_TIME: Duration = Duration::from_secs(1);
-const HOOK_INTERVAL: u32 = 1_000;
+/// Small, because each instruction can be a call that copies or sorts much.
+const HOOK_INTERVAL: u32 = 100;
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_TABSTOP: i64 = 16;
 const MAX_AUTOSAVE_MS: i64 = 60_000;
@@ -217,7 +218,7 @@ impl Config {
     pub fn call(&mut self, function: &Function) {
         self.limit.start(CALLBACK_INSTRUCTIONS);
         if let Err(error) = function.call::<()>(()) {
-            self.report(describe(&error));
+            self.report(self.limit.describe(&error));
         }
     }
 
@@ -269,7 +270,7 @@ impl Config {
                         ""
                     };
                     let name = raised.event.name();
-                    self.report(format!("{name}: {}{disabled}", describe(&error)));
+                    self.report(format!("{name}: {}{disabled}", self.limit.describe(&error)));
                 }
             }
         }
@@ -303,7 +304,12 @@ impl Config {
         // Precompiled chunks could break the memory safety of the Lua state.
         let chunk = lua.load(text).set_name(format!("@{name}"));
         if let Err(error) = chunk.set_mode(ChunkMode::Text).exec() {
-            self.report(describe(&error));
+            let problem = self.limit.describe(&error);
+            self.report(match error {
+                // Lua does not say where that was.
+                mlua::Error::MemoryError(_) => format!("{name}: {problem}"),
+                _ => problem,
+            });
         }
     }
 
@@ -359,6 +365,8 @@ fn overrides(directory: &Path) -> io::Result<Vec<String>> {
 struct Limit {
     instructions: Cell<u64>,
     until: Cell<Instant>,
+    /// Where the code was when it had used up everything.
+    place: RefCell<String>,
 }
 
 impl Default for Limit {
@@ -366,6 +374,7 @@ impl Default for Limit {
         Self {
             instructions: Cell::new(0),
             until: Cell::new(Instant::now()),
+            place: RefCell::default(),
         }
     }
 }
@@ -385,10 +394,36 @@ impl Limit {
     fn is_used_up(&self) -> bool {
         self.instructions.get() == 0
     }
+
+    /// The innermost place in the configuration, for the report.
+    fn remember_place(&self, lua: &Lua) {
+        let mut place = String::new();
+        let mut level = 0;
+        while place.is_empty() {
+            let found = lua.inspect_stack(level, |frame| {
+                match (frame.source().short_src, frame.current_line()) {
+                    (Some(file), Some(line)) if file != GUARDS_NAME => format!("{file}:{line}: "),
+                    _ => String::new(),
+                }
+            });
+            let Some(found) = found else { break };
+            place = found;
+            level += 1;
+        }
+        *self.place.borrow_mut() = place;
+    }
+
+    fn describe(&self, error: &mlua::Error) -> String {
+        if self.is_used_up() {
+            return format!("{}{LIMIT_EXCEEDED}", self.place.borrow());
+        }
+        describe(error)
+    }
 }
 
 /// Lua lets a program catch the error of the limit, and does not count what a finalizer, a message
 /// handler, or a closing variable does after that error. So the functions that allow this are replaced.
+const GUARDS_NAME: &str = "nvide";
 const GUARDS: &str = "
 local pcall, xpcall, setmetatable, rawget, type, error, ipairs, is_used_up, check = ...
 return function(...) return check(pcall(...)) end,
@@ -432,15 +467,19 @@ fn guard_limit(lua: &Lua, limit: &Rc<Limit>) -> mlua::Result<()> {
         check,
     );
     limit.start(CALLBACK_INSTRUCTIONS);
-    let (pcall, xpcall, setmetatable): (Function, Function, Function) =
-        lua.load(GUARDS).set_name("=nvide").call(originals)?;
+    let (pcall, xpcall, setmetatable): (Function, Function, Function) = lua
+        .load(GUARDS)
+        .set_name(format!("={GUARDS_NAME}"))
+        .call(originals)?;
     globals.set("pcall", pcall)?;
     globals.set("xpcall", xpcall)?;
     globals.set("setmetatable", setmetatable)
 }
 
+const LIMIT_EXCEEDED: &str = "instruction or time limit exceeded";
+
 fn limit_exceeded() -> mlua::Error {
-    mlua::Error::runtime("instruction or time limit exceeded")
+    mlua::Error::runtime(LIMIT_EXCEEDED)
 }
 
 fn create_state(shared: &Rc<RefCell<Shared>>, limit: &Rc<Limit>) -> mlua::Result<Lua> {
@@ -449,9 +488,13 @@ fn create_state(shared: &Rc<RefCell<Shared>>, limit: &Rc<Limit>) -> mlua::Result
     lua.set_memory_limit(MAX_MEMORY)?;
     let left = Rc::clone(limit);
     let every = HookTriggers::new().every_nth_instruction(HOOK_INTERVAL);
-    lua.set_global_hook(every, move |_, _| {
+    lua.set_global_hook(every, move |lua, _| {
+        let was_used_up = left.is_used_up();
         left.count(HOOK_INTERVAL.into());
         if left.is_used_up() {
+            if !was_used_up {
+                left.remember_place(lua);
+            }
             return Err(limit_exceeded());
         }
         Ok(VmState::Continue)
@@ -836,8 +879,14 @@ mod tests {
             ],
         )?;
         assert_eq!(messages[0], "nil nil nil nil nil nil nil nil");
-        assert!(messages[1].contains("time limit"), "{messages:?}");
-        assert!(messages[2].contains("not enough memory"), "{messages:?}");
+        assert_eq!(
+            messages[1],
+            format!("config/options.lua:1: {LIMIT_EXCEEDED}")
+        );
+        assert_eq!(
+            messages[2],
+            "config/keymaps.lua: memory error: not enough memory"
+        );
         let rest = &messages[messages.len() - 3..];
         assert!(rest[0].contains("too many commands"), "{rest:?}");
         assert!(rest[1].contains("binary chunk"), "{rest:?}");
@@ -861,7 +910,8 @@ mod tests {
             let source = [mapping, handler, last].join("\n");
             let (mut config, messages) = load("config-endless", &[("init.lua", &source)])?;
             assert_eq!(messages.len(), 1, "{messages:?}");
-            assert!(messages[0].contains("time limit"), "{messages:?}");
+            let at = |line| format!("init.lua:{line}: {LIMIT_EXCEEDED}");
+            assert_eq!(messages[0], at(3));
             let Lookup::Found(Action::Call(function)) =
                 config.lookup(Mode::Normal, &[Key::Char('a')])
             else {
@@ -875,10 +925,7 @@ mod tests {
                 modes: None,
             });
             let messages = super::tests::messages(&mut config);
-            assert_eq!(messages.len(), 2, "{messages:?}");
-            for message in messages {
-                assert!(message.contains("time limit"), "{message}");
-            }
+            assert_eq!(messages, [at(1), format!("BufOpen: {}", at(2))]);
         }
         assert!(started.elapsed() < Duration::from_secs(12));
         // Ordinary errors are caught as in any Lua.
