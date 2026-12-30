@@ -17,7 +17,7 @@ ADR-0014 requires `portable-pty`/ConPTY with a proven emulator, and the Architec
 - `nvide-term` runs one shell in a PTY through `portable-pty` and emulates the screen with `alacritty_terminal`. It depends on `nvide-ipc` only.
 - The core starts the host and is its NRPC 1.1 client. The host answers the existing `KeyRequest` and `ViewRequest` with an `EditorView` that has one pane, so there are no terminal-only messages. The role `terminal`, the mode `terminal`, page keys, cell colors, and `refreshMs` are added to NRPC 1.1, which has not been released.
 - `refreshMs` replaces the `pending` flag. The host asks for 16 ms while output arrives and 100 ms when it is quiet.
-- The core starts the host on a background thread and waits at most one second for each answer. A late, broken, or ended host is killed and reported in the status line; text and windows are unaffected. The core does not restart it, because a new shell cannot continue the old one. The user opens a new terminal.
+- The core starts the host on a background thread and waits at most one second for each answer. A host that never connects is reported after five seconds, and editing goes on meanwhile. A late, broken, or ended host is killed and reported in the status line; text and windows are unaffected. The core does not restart it, because a new shell cannot continue the old one. The user opens a new terminal.
 - The host exits when the core disconnects, and its shell gets a hangup.
 - Only an explicit user action opens a terminal. It runs the user's own login shell in the core's directory. Terminal output cannot read or set the clipboard.
 - One terminal exists at a time. Several terminals, links, and shell integration wait for a later phase.

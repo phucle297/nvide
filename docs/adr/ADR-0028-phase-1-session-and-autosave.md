@@ -14,13 +14,13 @@ P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe ha
 
 ## Decision
 
-- The core stores a session: open documents, tabs, windows, the primary cursor and scroll position of each tab, the explorer, and text that was not saved. Terminals and undo history are not stored.
+- The core stores a session: open documents, tabs, windows, the primary cursor and scroll position of each tab, whether the explorer is shown, and text that was not saved. Terminals and undo history are not stored.
 - A session belongs to the directory NVide was started for, or to the single file it was started with. A directory session is restored at every start. A single-file session exists for recovery only, so a normal exit removes it.
 - The session is stored one second after the last key, at most ten seconds after the first unstored one, and when the UI disconnects. It is a snapshot, not a log: a crash can lose the text typed since the last snapshot. Unsaved text over 16 MiB is not stored. ADR-0029 replaces this rule and adds a log, so that no answered edit is lost.
 - `:q!` and `:qa!` discard text, so the session they leave behind does not contain it. When the disk is too busy to replace the file in two seconds, the old text stays in the file, but is not restored.
 - Storing does not wait for the disk, because a flush can take over a second while a build runs and would block typing. A power loss can therefore cost more than a crash. Creating or renaming a file can wait for a busy disk too, 7.8 seconds in one measurement, while adding to an open file took less than 0.1. So the core only adds to the session file, and another thread creates and removes files (ADR-0029).
 - At the start the core waits for its session at most two seconds. After that the status line says that changes are not protected, and the core looks again each second. A session that comes later is restored when there is no unsaved text. It then replaces the open windows, and the status line says so. The terminal keeps the keys. That happens only when the window asks for a view and nobody is in the middle of typing, so a command that was begun never goes to another text. With unsaved text the screen stays, and the session is kept as `*.kept-<seconds>` and reported.
-- Another thread saves a file, because creating, flushing, or renaming one can take longer than the five seconds after which the UI restarts a silent core. It writes a temporary file, waits until the disk has it, checks again that nobody changed the target, and only then replaces the target. A power loss leaves the old or the new content.
+- Another thread saves a file, because creating, flushing, or renaming one can take longer than the five seconds after which the UI restarts a silent core. It writes a temporary file, waits until the disk has it, checks again that nobody changed the target, and only then replaces the target. A link is followed; a link whose file does not exist is refused. A power loss leaves the old or the new content.
 - The saves of one request are waited for at most two seconds together. After that the status line says that the disk is still writing, and the core looks again each second. The text counts as unsaved until the file is replaced. Then the status line says that it is saved, and `BufWritePost` runs as soon as nobody is in the middle of typing. When the save fails, that is reported and the text stays unsaved. A command that is being typed covers the status line, so `:q!`, `:qa!`, and `:e!` stop once for a failure that was not shown before. A handler that saves the same file again gets no second event when that save is late.
 - While a save runs, `:w` and `:e!` of the same document are refused, so an old text never replaces a newer one. Two documents are never saved to one file at the same time. `:wq` and `:q` do not close it. `:q!` and `:qa!` leave NVide, but the session keeps the text of that `:w`. NVide restores it when it is started for the same directory or file again. `:q!` that would close only a tab is refused, because nobody would hear of a failure.
 - The list of trusted projects (ADR-0031) is saved the same way. Trust counts when the list is stored. Withdrawing it stops programs at once. While a change of trust is not stored, `:q` and `:qa` are refused, and `:q!` and `:qa!` can lose it. When it cannot be stored, that is reported like a failed save, and no programs run there until NVide or its core restarts, or `:trust` succeeds.
@@ -40,9 +40,9 @@ P1-R7 asks for restored buffers, cursors, and layout, safe autosave, and safe ha
 
 ## Pros/Cons
 
-Pros: a core crash costs about a second of typing, and no save path changes.
+Pros: a core crash costs no edit that the session file has taken, and a slow save is waited for at most two seconds.
 
-Cons: unsaved text is on disk in plain form, and the whole snapshot is written each time. The file holds earlier snapshots until it is replaced.
+Cons: unsaved text is on disk in plain form, and saves and the session need a thread and states of their own. The file holds earlier snapshots until it is replaced.
 
 ## Consequences
 
