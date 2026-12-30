@@ -18,7 +18,7 @@ ADR-0006 selects `mlua` with Lua 5.4. ADR-0004 puts plugins in a separate host, 
 Phase 1 runs configuration in one Lua 5.4 state inside `nvide-core`. It is configuration, not a plugin host.
 
 - The state has only the base, `string`, `table`, `math`, and `utf8` libraries. `io`, `os`, `package`, `debug`, `load`, and `dofile` are absent, and precompiled chunks are rejected.
-- Each load and each callback has an instruction limit and a memory limit. Exceeding one is an ordinary reported error.
+- Each load and each callback has an instruction limit and a memory limit. Exceeding one is a reported error. Code can catch the memory error, but not the one of the instruction limit: `pcall` and `xpcall` raise it again. `__gc` is refused, because Lua does not count what a finalizer does. The limit counts Lua instructions, not the work inside one library call, so a call such as `string.find` with a costly pattern can still take long. The limits guard against mistakes in the user's own files, not against hostile code.
 - Only the user configuration directory is read. A workspace cannot supply configuration, so opening an untrusted directory runs no code.
 - `nvide.opt` sets typed options, `nvide.keymap.set` maps keys to P1.1 actions or a function, `nvide.autocmd` registers P1.2 handlers, and `nvide.cmd` runs a P1.1 command line. There is no `vim` table.
 - `nvide.cmd` and `print` take effect after the running file or callback returns. `print` writes to the status line.
