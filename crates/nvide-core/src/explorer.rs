@@ -143,7 +143,11 @@ impl Explorer {
                 }
                 return self.reread();
             }
-            _ => {}
+            Key::Char(c) => return Choice::Report(format!("Unsupported: {c}")),
+            Key::Ctrl(c) => {
+                return Choice::Report(format!("Unsupported: Ctrl-{}", c.to_ascii_uppercase()));
+            }
+            key => return Choice::Report(format!("Unsupported: {key:?}")),
         }
         Choice::None
     }
@@ -209,6 +213,15 @@ mod tests {
         let mut explorer = Explorer::new(&root)?;
         let lines = |explorer: &mut Explorer| explorer.view(9, 40, true).lines;
         assert_eq!(lines(&mut explorer), ["+ src", "  a.txt"]);
+
+        for (key, name) in [
+            (Key::Char(':'), ":"),
+            (Key::Ctrl('q'), "Ctrl-Q"),
+            (Key::Tab, "Tab"),
+        ] {
+            let report = Choice::Report(format!("Unsupported: {name}"));
+            assert_eq!(explorer.handle(key), report);
+        }
 
         explorer.handle(Key::Enter);
         assert_eq!(
