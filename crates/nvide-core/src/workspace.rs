@@ -2549,7 +2549,7 @@ impl Workspace {
             },
             title: document.map(title).unwrap_or_default(),
             dirty: document.is_some_and(Document::is_dirty),
-            message: message.to_owned(),
+            message: message.chars().take(MAX_COLUMNS.into()).collect(),
             command_line: tab.editor.command_line().to_owned(),
             line: line as u64,
             column: column as u64,
@@ -3043,6 +3043,7 @@ mod tests {
              nvide.keymap.set('n', '<leader>s', ':w<CR>')
              nvide.keymap.set('i', 'jk', '<Esc>')
              nvide.keymap.set('n', 'Q', function() nvide.cmd('vs') end)
+             nvide.keymap.set('n', 'Z', function() print(string.rep('é', 100000)) end)
              nvide.autocmd('BufOpen', function(e) nvide.cmd('s/one/two/') end, { pattern = 'a.*' })
              nvide.autocmd('BufWritePre', function(e) nvide.cmd('%s/x/y/g') end)
              nvide.autocmd('BufWritePre', function(e) return false, 'locked' end, { pattern = 'b' })
@@ -3082,6 +3083,9 @@ mod tests {
         // A mapping does not take the key an operator waits for.
         assert_eq!(press(&mut workspace, KeyCode::Text, "dQ").panes.len(), 1);
         assert_eq!(press(&mut workspace, KeyCode::Text, "Q").panes.len(), 2);
+        // No text is longer than the widest window.
+        let view = press(&mut workspace, KeyCode::Text, "Z");
+        assert_eq!(view.message, "é".repeat(MAX_COLUMNS.into()));
 
         command(
             &mut workspace,
