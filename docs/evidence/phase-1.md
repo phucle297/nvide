@@ -49,4 +49,5 @@ Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and p
 
 - P1.1–P1.4 and ADR-0024–ADR-0028 are PROPOSED. The owner authorized implementation before review; that is not a verdict.
 - The P0-E6 frame-rate evidence was produced before the renderer drew several panes and colors. It has not been measured again.
-- A save stops waiting for a slow disk after two seconds (ADR-0028). Only the flush is bounded: a read or write call that blocks, as on a dead network drive, still makes the UI restart the core.
+- Phase 2 changed code that these rows name: files are saved on another thread, and the session is one file (ADR-0028, ADR-0029). The tests named above still pass; the commits and CI runs in the table are those of the first version.
+- Opening a file still reads on the thread that answers, so a read that blocks, as on a dead network drive, makes the UI restart the core.
