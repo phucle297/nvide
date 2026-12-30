@@ -15,7 +15,7 @@ Phase 0 sends one insertion and returns the whole buffer. Modal editing needs ke
 
 ## Decision
 
-NRPC `1.1` adds messages without changing `1.0` ones. The connector advertises `1.1` and `1.0`; the listener selects the highest common minor.
+NRPC `1.1` adds messages without changing `1.0` ones. ADR-0031 and ADR-0032 add `1.2` and `1.3`. The connector advertises every minor from the newest to `1.0`; the listener selects the highest common minor.
 
 - `KeyRequest` carries one key, its modifiers, and the visible rows and columns.
 - `ViewRequest` asks for the current view after a resize or reconnect, without a key.
@@ -33,13 +33,15 @@ The core owns buffers, modes, registers, files, the window layout, and the scrol
 
 ## Pros/Cons
 
-Pros: bounded messages, one writer, and a UI that can be restarted without losing state.
+Pros: bounded messages, one writer, and a UI that holds no state of its own.
+
+The core ends with its UI. A UI that starts again gets a new core, and the session (ADR-0028) brings back text, windows, and cursors, but not undo history, registers, or the terminal.
 
 Cons: scrolling costs a round trip.
 
 ## Consequences
 
-View messages are bounded by the window, not the file, so the Phase 0 limit on buffer size applies only to `EditRequest`.
+View messages are bounded by the window, not the file or what a program prints. A line is cut at the window's width, a terminal cell shows at most eight combining marks, and the status message has at most as many characters as the widest window. So the Phase 0 limit on buffer size applies only to `EditRequest`.
 
 ## Migration
 
