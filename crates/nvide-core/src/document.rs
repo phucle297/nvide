@@ -373,7 +373,15 @@ impl Replacement {
         // Renaming over a symbolic link would replace the link instead of the file it names.
         let target = match fs::canonicalize(path) {
             Ok(target) => target,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+                path.to_owned()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    "this is a link to a file that does not exist",
+                ));
+            }
             Err(error) => return Err(error),
         };
         let permissions = match OpenOptions::new().write(true).open(&target) {
@@ -716,6 +724,23 @@ mod tests {
         document.save_as(&directory.file("b.txt"), false, soon())?;
         assert_eq!(document.path(), Some(directory.file("b.txt").as_path()));
         assert!(!document.is_dirty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_is_not_replaced() -> TestResult {
+        let directory = TestDirectory::new()?;
+        let link = directory.file("link");
+        std::os::unix::fs::symlink(directory.file("nothing"), &link)?;
+        let mut document = Document::open(&link)?;
+        insert(&mut document, "x")?;
+        assert!(document.save(true, soon()).is_err());
+        assert!(document.is_dirty() && link.is_symlink());
+        fs::write(directory.file("nothing"), "")?;
+        document.save(true, soon())?;
+        assert_eq!(fs::read_to_string(directory.file("nothing"))?, "x");
+        assert!(link.is_symlink());
         Ok(())
     }
 
