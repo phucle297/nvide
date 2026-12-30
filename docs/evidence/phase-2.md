@@ -91,6 +91,7 @@ cargo test --locked -p nvide-core --test navigation -- --ignored
 - A save that a crash or `:q!` interrupts can leave its temporary file, `.<name>.nvide-<process>-<number>.tmp`, beside the target.
 - When the core dies after a slow save replaced the file but before it heard so, and more was typed since the `:w`, the next start says that the file changed on disk. The text is there, and `:w!` saves it. The core hears it when the directory is on the disk too, which can take seconds.
 - No test covers the count and the names that `:wa` reports for late saves, the message of a late autosave, that `:trust off` stops a running server while the disk is slow, and the flush before a file is replaced, which only a power loss would show.
+- When `:trust off` cannot be stored, also because a directory above is trusted, a core that restarts after a crash reads the old list, and programs may run again. The status line said so when it failed.
 - Where a file system ignores case, two new files such as `A.txt` and `a.txt` that are saved at the same time on a slow disk can still overwrite each other.
 - Opening a file, and looking whether it changed, still read on the thread that answers. No measurement shows that reading takes that long.
 - When the system never lets the core create the next session file, the core goes on in the current one. Nothing is lost, but the file grows and nobody is told.
