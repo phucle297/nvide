@@ -1,6 +1,6 @@
 # ADR-0028: Phase 1 sessions and autosave
 
-- Status: PROPOSED — IMPLEMENTATION AUTHORIZED BY OWNER, INDEPENDENT REVIEW PENDING
+- Status: Accepted
 - Owner: Tech lead
 - Approval required: ADR acceptance rule: tech lead plus one reviewer
 - Prepared-by principals: `agent:claude-code`
@@ -60,10 +60,10 @@ Work is proportional to unsaved text, which is bounded for each document.
 
 | Role | Reviewer principal | Verdict | UTC date | Reviewed commit | Artifact |
 | --- | --- | --- | --- | --- | --- |
-| Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
-| Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Tech lead | `agent:claude-code/phase2-lead-review` | AGREE | 2026-12-30 | `8901cf09fdee985ea8e9ec127391dbae4b2c9a51` | [`docs/reviews/8901cf0-phase1-lead.md`](../reviews/8901cf0-phase1-lead.md) |
+| Independent reviewer | `agent:claude-code/phase2-independent-review` | AGREE | 2026-12-30 | `8901cf09fdee985ea8e9ec127391dbae4b2c9a51` | [`docs/reviews/8901cf0-phase1-independent.md`](../reviews/8901cf0-phase1-independent.md) |
 
-This document as a whole still waits for its review. Its two later changes, which the project owner approved on 2026-12-29, have both verdicts, AGREE by `agent:claude-code/phase2-lead-review` and `agent:claude-code/phase2-independent-review`:
+Two later changes, which the project owner approved on 2026-12-29, had both verdicts before, AGREE by the same reviewers:
 
 - The late session, at `91e3f5161617ce00616191c203e20601fb9f6b9c`: [lead](../reviews/91e3f51-session-file-lead.md), [independent](../reviews/91e3f51-session-file-independent.md).
 - Saving on another thread and trust, at `bb83cb239fabf33d9422f6c6d79f913aabe14afc`: [lead](../reviews/bb83cb2-background-save-lead.md), [independent](../reviews/bb83cb2-background-save-independent.md).
