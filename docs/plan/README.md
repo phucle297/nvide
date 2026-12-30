@@ -3,7 +3,7 @@
 Status: REVIEWED — two independent approvals
 Last updated: 2026-08-01
 Architecture baseline: `docs/architecture.html` v0.2.1
-Current implementation phase: Phase 0 complete; Phase 1 in progress by owner directive (2026-12-25), with P1.1–P1.4 reviews pending
+Current implementation phase: Phase 0 complete; Phase 1 implemented, with its exit waiting for the dogfood and cold-start evidence; Phase 2 implemented by owner directive (2026-12-28)
 Current product target: MVP
 Prepared-by principals: `agent:/root`
 
