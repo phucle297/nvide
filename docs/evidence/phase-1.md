@@ -53,5 +53,5 @@ Not P1.3 evidence: warm launches, a container on WSL2, software rendering, and p
 - The walkthrough above is of the first version. It must be repeated on the commit that closes Phase 1.
 - One key request with 10,000 characters takes 0.3 s and one with 100,000 over 5 s. The UI cannot send one today, because it has no paste.
 - The session does not keep which directories of the explorer were open.
-- These rules have no test: a mapping starts no other one and does not apply in the explorer; only consecutive errors disable a handler; the cap on counts; the count of `PageUp`; `End` ends an undo node; cursors at one place merge.
+- These rules have no test: a mapping starts no other one and does not apply in the explorer; only consecutive errors disable a handler; the cap on counts; the count of `PageUp`; `End` ends an undo node; cursors at one place merge; a late color result for the file's old language is dropped; the parser frees a closed document.
 - Opening a file still reads on the thread that answers, so a read that blocks, as on a dead network drive, makes the UI restart the core.

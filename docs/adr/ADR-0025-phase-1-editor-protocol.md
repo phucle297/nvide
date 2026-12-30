@@ -41,7 +41,7 @@ Cons: scrolling costs a round trip.
 
 ## Consequences
 
-View messages are bounded by the window, not the file or what a program prints. A line is cut at the window's width, a terminal cell shows at most eight combining marks, and the status message has at most as many characters as the widest window. So the Phase 0 limit on buffer size applies only to `EditRequest`.
+View messages are bounded by the window, not the file or what a program prints. A line is cut at the window's width, a terminal cell shows at most eight combining marks, and the status message has at most as many characters as the widest window. Only the command line is as long as what was typed. So the Phase 0 limit on buffer size applies only to `EditRequest`.
 
 ## Migration
 
