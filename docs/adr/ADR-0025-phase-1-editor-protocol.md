@@ -17,10 +17,10 @@ Phase 0 sends one insertion and returns the whole buffer. Modal editing needs ke
 
 NRPC `1.1` adds messages without changing `1.0` ones. ADR-0031 and ADR-0032 add `1.2` and `1.3`. The connector advertises every minor from the newest to `1.0`; the listener selects the highest common minor.
 
-- `KeyRequest` carries one key, its modifiers, and the visible rows and columns.
+- `KeyRequest` carries one key, or the text that an input method composed, its modifiers, and the visible rows and columns.
 - `ViewRequest` asks for the current view after a resize or reconnect, without a key.
 - `OpenRequest` opens the path named on the command line.
-- All three return an `EditorView`: a list of panes, the mode, the title and dirty flag of the focused file, the status message, the buffer version, and whether to exit. A pane is a rectangle of cells with its header, visible lines, cursors, and selections. The explorer is an ordinary pane.
+- All three return an `EditorView`: a list of panes, the mode, the title and dirty flag of the focused file, the status message, the command line, the cursor's line and column, the buffer version, and whether to exit. A pane is a rectangle of cells with its header, visible lines, cursors, and selections. The explorer is an ordinary pane.
 - A view with a nonzero `refreshMs` can change without a key press, for example when highlighting finishes. The UI asks again with `ViewRequest` after that time.
 - `ViewRequest` can also ask whether the window may close; the answer is the view's exit flag.
 
