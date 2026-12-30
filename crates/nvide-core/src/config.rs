@@ -240,7 +240,7 @@ impl Config {
             self.instructions_left.set(CALLBACK_INSTRUCTIONS);
             let result = self
                 .describe_event(raised)
-                .and_then(|event| call.call::<(Value, Option<String>)>(event));
+                .and_then(|event| call.call::<(Value, Value)>(event));
             let errors = match &result {
                 Ok(_) => 0,
                 Err(_) => self.shared.borrow().handlers[index].errors + 1,
@@ -248,8 +248,14 @@ impl Config {
             self.shared.borrow_mut().handlers[index].errors = errors;
             match result {
                 Ok((Value::Boolean(false), reason)) if raised.event == Event::BufWritePre => {
+                    let given = match reason {
+                        Value::String(_) | Value::Integer(_) | Value::Number(_) => {
+                            reason.to_string().ok()
+                        }
+                        _ => None,
+                    };
                     canceled.get_or_insert_with(|| {
-                        reason.unwrap_or_else(|| "a BufWritePre handler refused".to_owned())
+                        given.unwrap_or_else(|| "a BufWritePre handler refused".to_owned())
                     });
                 }
                 Ok(_) => {}
@@ -345,6 +351,59 @@ fn overrides(directory: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Lua lets a program catch the error of the instruction limit, and does not count what a finalizer
+/// or a message handler does after that error. So the functions that allow this are replaced.
+const GUARDS: &str = "
+local pcall, xpcall, setmetatable, rawget, type, error, is_used_up, check = ...
+return function(...) return check(pcall(...)) end,
+  function(call, handler, ...)
+    local function handle(problem)
+      if is_used_up() then return problem end
+      return handler(problem)
+    end
+    return check(xpcall(call, handle, ...))
+  end,
+  function(object, meta)
+    if type(meta) == 'table' and rawget(meta, '__gc') ~= nil then
+      error('__gc is not supported', 2)
+    end
+    return setmetatable(object, meta)
+  end";
+
+fn guard_limit(lua: &Lua, budget: &Rc<Cell<u64>>) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let get = |name: &str| globals.get::<Value>(name);
+    let left = Rc::clone(budget);
+    let is_used_up = lua.create_function(move |_, ()| Ok(left.get() == 0))?;
+    let left = Rc::clone(budget);
+    let check = lua.create_function(move |_, results: mlua::MultiValue| {
+        if left.get() == 0 {
+            return Err(limit_exceeded());
+        }
+        Ok(results)
+    })?;
+    let originals = (
+        get("pcall")?,
+        get("xpcall")?,
+        get("setmetatable")?,
+        get("rawget")?,
+        get("type")?,
+        get("error")?,
+        is_used_up,
+        check,
+    );
+    budget.set(CALLBACK_INSTRUCTIONS);
+    let (pcall, xpcall, setmetatable): (Function, Function, Function) =
+        lua.load(GUARDS).set_name("=nvide").call(originals)?;
+    globals.set("pcall", pcall)?;
+    globals.set("xpcall", xpcall)?;
+    globals.set("setmetatable", setmetatable)
+}
+
+fn limit_exceeded() -> mlua::Error {
+    mlua::Error::runtime("instruction limit exceeded")
+}
+
 fn create_state(shared: &Rc<RefCell<Shared>>, budget: &Rc<Cell<u64>>) -> mlua::Result<Lua> {
     let libraries = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(libraries, LuaOptions::default())?;
@@ -355,7 +414,7 @@ fn create_state(shared: &Rc<RefCell<Shared>>, budget: &Rc<Cell<u64>>) -> mlua::R
         let remaining = left.get().saturating_sub(HOOK_INTERVAL.into());
         left.set(remaining);
         if remaining == 0 {
-            return Err(mlua::Error::runtime("instruction limit exceeded"));
+            return Err(limit_exceeded());
         }
         Ok(VmState::Continue)
     })?;
@@ -363,6 +422,7 @@ fn create_state(shared: &Rc<RefCell<Shared>>, budget: &Rc<Cell<u64>>) -> mlua::R
     for name in ["dofile", "load", "loadfile", "require"] {
         globals.set(name, Value::Nil)?;
     }
+    guard_limit(&lua, budget)?;
 
     let nvide = lua.create_table()?;
     nvide.set("opt", options_table(&lua, shared)?)?;
@@ -744,6 +804,57 @@ mod tests {
         assert!(rest[0].contains("too many commands"), "{rest:?}");
         assert!(rest[1].contains("binary chunk"), "{rest:?}");
         assert_eq!(rest[2], "after/b.lua:1: unknown option tabstpo");
+        Ok(())
+    }
+
+    #[test]
+    fn no_code_escapes_the_instruction_limit() -> TestResult {
+        let forever = "while true do end";
+        let caught = format!("repeat until pcall(function() {forever} end)");
+        let handled = format!("xpcall(function() {forever} end, function() {forever} end)");
+        let closed = format!(
+            "pcall(function()
+               local x <close> = setmetatable({{}}, {{ __close = function() {forever} end }})
+             end)"
+        );
+        let files = [caught.as_str(), &handled, &closed];
+        for code in files {
+            let mapping = format!("nvide.keymap.set('n', 'a', function() {code} print('no') end)");
+            let handler = format!("nvide.autocmd('BufOpen', function() {code} print('no') end)");
+            let last = format!("{code} print('no')");
+            let source = [mapping, handler, last].join("\n");
+            let (mut config, messages) = load("config-endless", &[("init.lua", &source)])?;
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].contains("instruction limit"), "{messages:?}");
+            let Lookup::Found(Action::Call(function)) =
+                config.lookup(Mode::Normal, &[Key::Char('a')])
+            else {
+                return Err("the mapping is missing".into());
+            };
+            config.call(&function);
+            config.raise(&Raised {
+                event: Event::BufOpen,
+                buffer: None,
+                path: None,
+                modes: None,
+            });
+            let messages = super::tests::messages(&mut config);
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            for message in messages {
+                assert!(message.contains("instruction limit"), "{message}");
+            }
+        }
+        // Ordinary errors are caught as in any Lua.
+        let source = "local ok, problem = pcall(error, 'one')
+             print(ok, problem, xpcall(error, function(e) return e .. '!' end, 'two'))
+             print(pcall(function(...) return ... end, 1, nil, 3))
+             print(getmetatable(setmetatable({}, { __metatable = 'mine' })))
+             setmetatable({}, { __gc = print })";
+        let (_, messages) = load("config-caught", &[("init.lua", source)])?;
+        assert_eq!(messages[0], "false one false two!");
+        assert_eq!(messages[1], "true 1 nil 3");
+        assert_eq!(messages[2], "mine");
+        assert_eq!(messages[3], "init.lua:5: __gc is not supported");
         Ok(())
     }
 
