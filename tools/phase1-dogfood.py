@@ -14,11 +14,14 @@ import datetime
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
 
-CLOSE_WRITE, MOVED_FROM, MOVED_TO = 0x8, 0x40, 0x80
+# Not the event for closing a file: NVide opens a file for writing to see whether it may, and closes
+# it unchanged.
+MODIFY, MOVED_FROM, MOVED_TO = 0x2, 0x40, 0x80
 TEMPORARY = re.compile(r"^\..+\.nvide-\d+-\d+\.tmp$")
 
 
@@ -39,13 +42,16 @@ def record(log):
     os.chdir(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True,
                             capture_output=True, text=True).stdout.rstrip("\n"))
     directories, renamed = {}, set()
+    # Closing the terminal must leave a stop line too.
+    for ending in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(ending, signal.default_int_handler)
     log.write(f"{now()} start\n")
     try:
         while True:
             files = tracked()
             for directory in {os.path.dirname(name) for name in files}:
                 path = os.fsencode(directory or ".")
-                watch = libc.inotify_add_watch(inotify, path, CLOSE_WRITE | MOVED_FROM | MOVED_TO)
+                watch = libc.inotify_add_watch(inotify, path, MODIFY | MOVED_FROM | MOVED_TO)
                 if watch >= 0:
                     directories[watch] = directory
                 elif os.path.isdir(path):
@@ -61,7 +67,7 @@ def record(log):
                     path = os.path.join(directories.get(watch, ""), name)
                     if mask & MOVED_FROM and TEMPORARY.match(name):
                         renamed.add(cookie)
-                    elif mask & (CLOSE_WRITE | MOVED_TO) and path in files:
+                    elif mask & (MODIFY | MOVED_TO) and path in files:
                         editor = "nvide" if cookie in renamed else "other"
                         renamed.discard(cookie)
                         log.write(f"{now()} {editor} {path}\n")
