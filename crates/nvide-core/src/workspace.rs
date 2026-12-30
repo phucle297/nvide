@@ -138,6 +138,8 @@ pub struct Workspace {
     trusted: Option<bool>,
     /// A change of trust that is not stored yet.
     trusting: Option<(bool, Receiver<std::io::Result<PathBuf>>)>,
+    /// The project that lost its trust in this run, whatever the list says.
+    withdrawn: Option<PathBuf>,
     /// The user was told how to trust the project.
     trust_explained: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
@@ -158,8 +160,9 @@ pub struct Workspace {
     saved: Vec<DocumentId>,
     /// Those that were saved again by that event, which must not go on forever.
     quiet: Vec<DocumentId>,
-    /// Late failures that nobody has seen, because a command covers the status line.
-    failed: Vec<(DocumentId, String)>,
+    /// Failures that nobody may have seen, because a command covers the status line. Those of a
+    /// save name its document.
+    failed: Vec<(Option<DocumentId>, String)>,
     next_id: usize,
     exit: bool,
     /// Where sessions are kept, until the first request tells which one is ours.
@@ -204,6 +207,7 @@ impl Default for Workspace {
             completing: false,
             trusted: None,
             trusting: None,
+            withdrawn: None,
             trust_explained: false,
             choosing_window: false,
             register: Register::default(),
@@ -896,10 +900,11 @@ impl Workspace {
     fn close_tab(&mut self, force: bool) {
         self.hear_saves();
         let document = self.tab().document;
-        if self.report_failures(Some(document)) {
+        let is_last = self.windows.len() == 1 && self.window().tabs.len() == 1;
+        self.hear_trust(Instant::now());
+        if self.report_failures((!is_last).then_some(document)) {
             return;
         }
-        let is_last = self.windows.len() == 1 && self.window().tabs.len() == 1;
         if self.is_saving() && self.uses(document) == 1 && !(force && is_last) {
             let leave = if is_last { ":q!" } else { ":qa!" };
             self.report_saving(leave);
@@ -948,6 +953,7 @@ impl Workspace {
 
     fn close_all(&mut self, force: bool) {
         self.hear_saves();
+        self.hear_trust(Instant::now());
         if self.report_failures(None) || (!force && self.is_trust_late(":qa!")) {
             return;
         }
@@ -1006,7 +1012,8 @@ impl Workspace {
                 }
                 Some(Err(error)) => {
                     let report = format!("not saved: {}: {error}", title(document));
-                    self.failed.push((*id, report.clone()));
+                    self.failed.push((Some(*id), report.clone()));
+                    self.quiet.retain(|quiet| quiet != id);
                     reports.push(report);
                 }
                 None => {}
@@ -1039,7 +1046,7 @@ impl Workspace {
         let failed = std::mem::take(&mut self.failed);
         let (reported, kept): (Vec<_>, _) = failed
             .into_iter()
-            .partition(|(id, _)| [None, Some(*id)].contains(&only));
+            .partition(|(id, _)| only.is_none() || only == *id);
         self.failed = kept;
         for (_, report) in &reported {
             if !self.message.contains(report) {
@@ -1095,7 +1102,7 @@ impl Workspace {
             // Before the handlers, which can change the text for a save.
             return Err(DocumentError::StillSaving.to_string());
         }
-        self.failed.retain(|(failed, _)| *failed != id);
+        self.failed.retain(|(failed, _)| *failed != Some(id));
         let id = self.tab().document;
         let own = self.documents.get(&id).and_then(Document::path);
         let target = path.or(own).map(Path::to_owned);
@@ -1573,8 +1580,8 @@ impl Workspace {
     // Trust
 
     fn is_trusted(&mut self) -> bool {
-        // Who withdraws trust does not want programs to run until a slow disk has stored it.
-        if matches!(self.trusting, Some((false, _))) {
+        // Also while the disk has not stored that, and when it cannot.
+        if self.withdrawn.as_ref() == Some(&self.project) {
             return false;
         }
         let known = self.trusted.unwrap_or_else(|| {
@@ -1592,30 +1599,30 @@ impl Workspace {
             return;
         }
         let project = self.project.clone();
+        if !trust {
+            self.withdrawn = Some(project.clone());
+            self.use_trust();
+        }
         let started = match self.state.clone() {
             Some(state) => session::in_background(move || trust::set(&state, &project, trust)),
             None => Err(std::io::Error::other("there is no place to remember it")),
         };
         match started {
             Ok(answer) => self.trusting = Some((trust, answer)),
-            Err(error) => self.report(&format!("trust is unchanged: {error}")),
+            Err(error) => self.report_trust(trust, Err(error)),
         }
         self.hear_trust(self.disk_deadline);
         if self.trusting.is_some() {
-            if !trust {
-                self.use_trust();
-            }
             self.report(if trust {
                 "trust is unchanged until the slow disk has written it"
             } else {
-                "no programs run here now, and the slow disk is still writing that"
+                "trust is withdrawn, and the slow disk is still writing that"
             });
         }
     }
 
     /// Says that the last change of trust would be lost, and what the command `leave` would do.
     fn is_trust_late(&mut self, leave: &str) -> bool {
-        self.hear_trust(Instant::now());
         let is_late = self.trusting.is_some();
         if is_late {
             let problem = "the last change of trust is still being written";
@@ -1636,7 +1643,7 @@ impl Workspace {
         }
     }
 
-    /// Lets a change of trust count once the list is stored, or forgets it when that failed.
+    /// Looks whether the list is stored, which is when new trust counts.
     fn hear_trust(&mut self, until: Instant) {
         let Some((trust, answer)) = &self.trusting else {
             return;
@@ -1646,12 +1653,36 @@ impl Workspace {
         };
         let trust = *trust;
         self.trusting = None;
+        for old in [
+            "trust is unchanged until",
+            "trust is withdrawn",
+            "the last change of trust",
+        ] {
+            self.withdraw(old);
+        }
+        self.report_trust(trust, result);
+    }
+
+    fn report_trust(&mut self, trust: bool, result: std::io::Result<PathBuf>) {
+        if trust && result.is_ok() {
+            self.withdrawn = None;
+        }
         self.use_trust();
-        self.report(&match result {
+        let report = match result {
             Ok(path) if trust => format!("programs may run in {}", path.display()),
             Ok(path) => format!("no programs run in {}", path.display()),
-            Err(error) => format!("trust is unchanged: {error}"),
-        });
+            Err(error) => {
+                let report = if trust {
+                    format!("trust is unchanged: {error}")
+                } else {
+                    let now = "no programs run here until NVide ends";
+                    format!("{now}, but the list of trusted projects is unchanged: {error}")
+                };
+                self.failed.push((None, report.clone()));
+                report
+            }
+        };
+        self.report(&report);
     }
 
     // Language servers
@@ -4153,8 +4184,34 @@ mod tests {
         let _reader = fs::File::open(&copy)?;
         let view = wait_for_save(&mut workspace, view);
         assert!(view.message.contains("saved") && !view.message.contains(STILL_WRITING));
+
+        // When that save fails, the event of the next one is not lost.
+        let third = project.join("third.txt");
+        block(&third)?;
+        for number in 0..10 {
+            let name = format!(".third.txt.nvide-{}-{number}.tmp", std::process::id());
+            fs::write(project.join(name), "")?;
+        }
+        let view = command(&mut workspace, &format!(":w! {}", third.display()));
+        workspace.after_save(id, None);
+        assert_eq!(workspace.quiet, [id]);
+        let _reader = fs::File::open(&third)?;
+        wait_for_save(&mut workspace, view);
+        assert!(workspace.quiet.is_empty());
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_trust(workspace: &mut Workspace) {
+        for _ in 0..1_000 {
+            if workspace.trusting.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            poll(workspace);
+        }
+        assert!(workspace.trusting.is_none(), "it is still being written");
     }
 
     #[cfg(target_os = "linux")]
@@ -4202,20 +4259,62 @@ mod tests {
         drop(reader);
         block(&lock)?;
         let view = command(&mut workspace, ":trust off");
-        assert!(view.message.contains("no programs run"), "{}", view.message);
+        assert!(view.message.contains("withdrawn"), "{}", view.message);
         assert!(!workspace.is_trusted());
         let view = command(&mut workspace, ":qa");
         assert!(!view.exit && view.message.contains("can lose it"));
         let _reader = fs::File::open(&lock)?;
-        for _ in 0..100 {
-            if workspace.trusting.is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            poll(&mut workspace);
-        }
-        assert!(workspace.trusting.is_none() && !workspace.is_trusted());
+        wait_for_trust(&mut workspace);
+        assert!(!workspace.is_trusted());
         assert!(command(&mut workspace, ":qa").exit);
+        fs::remove_dir_all(state.with_file_name(""))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawn_trust_stays_away_when_it_cannot_be_stored() -> TestResult {
+        let (state, project) = project("slow-distrust")?;
+        fs::create_dir_all(&state)?;
+        let mut workspace = start(&state);
+        open(&mut workspace, &project);
+        press(&mut workspace, KeyCode::Escape, "");
+        command(&mut workspace, ":trust");
+        wait_for_trust(&mut workspace);
+        assert!(workspace.is_trusted());
+
+        let lock = state.join("trusted.lock");
+        block(&lock)?;
+        command(&mut workspace, ":trust off");
+        let blockers = (0..10).map(|number| {
+            state.join(format!(
+                ".trusted.nvide-{}-{number}.tmp",
+                std::process::id()
+            ))
+        });
+        let blockers: Vec<_> = blockers.collect();
+        for blocker in &blockers {
+            fs::write(blocker, "")?;
+        }
+        // The command line covers the report, so it comes again after the command.
+        press(&mut workspace, KeyCode::Text, ":s");
+        let _reader = fs::File::open(&lock)?;
+        wait_for_trust(&mut workspace);
+        press(&mut workspace, KeyCode::Text, "x");
+        let view = press(&mut workspace, KeyCode::Escape, "");
+        let expected = "no programs run here until NVide ends";
+        assert!(view.message.contains(expected), "{}", view.message);
+        assert!(!workspace.is_trusted());
+        assert!(trust::is_trusted(&state, &project), "the list has it still");
+        open(&mut workspace, &project);
+        assert!(!workspace.is_trusted());
+
+        for blocker in &blockers {
+            fs::remove_file(blocker)?;
+        }
+        command(&mut workspace, ":trust");
+        wait_for_trust(&mut workspace);
+        assert!(workspace.is_trusted());
         fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
