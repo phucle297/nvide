@@ -62,3 +62,8 @@ Work is proportional to unsaved text, which is bounded for each document.
 | --- | --- | --- | --- | --- | --- |
 | Tech lead | PENDING | PENDING | PENDING | PENDING | PENDING |
 | Independent reviewer | PENDING | PENDING | PENDING | PENDING | PENDING |
+
+This document as a whole still waits for its review. Its two later changes, which the project owner approved on 2026-12-29, have both verdicts, AGREE by `agent:claude-code/phase2-lead-review` and `agent:claude-code/phase2-independent-review`:
+
+- The late session, at `91e3f5161617ce00616191c203e20601fb9f6b9c`: [lead](../reviews/91e3f51-session-file-lead.md), [independent](../reviews/91e3f51-session-file-independent.md).
+- Saving on another thread and trust, at `bb83cb239fabf33d9422f6c6d79f913aabe14afc`: [lead](../reviews/bb83cb2-background-save-lead.md), [independent](../reviews/bb83cb2-background-save-independent.md).
