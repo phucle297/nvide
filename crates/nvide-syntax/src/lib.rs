@@ -384,17 +384,19 @@ struct Job {
     document: usize,
     version: u64,
     language: Language,
-    text: String,
+    /// `None` when the document is closed.
+    text: Option<String>,
 }
 
 struct Parsed {
     document: usize,
     version: u64,
+    language: Language,
     syntax: Option<Syntax>,
 }
 
 struct State {
-    requested: u64,
+    requested: (u64, Language),
     /// The newest result, if it is for `requested`.
     current: Option<Syntax>,
 }
@@ -427,7 +429,7 @@ impl Highlighter {
         }
     }
 
-    /// Asks for a version unless it was already asked for.
+    /// Asks for a version in a language unless it was already asked for.
     pub fn request(
         &mut self,
         document: usize,
@@ -435,20 +437,20 @@ impl Highlighter {
         language: Language,
         text: impl FnOnce() -> String,
     ) {
-        if self.documents.get(&document).map(|s| s.requested) == Some(version) {
+        if self.documents.get(&document).map(|s| s.requested) == Some((version, language)) {
             return;
         }
         let job = Job {
             document,
             version,
             language,
-            text: text(),
+            text: Some(text()),
         };
         if self.jobs.send(job).is_ok() {
             self.documents.insert(
                 document,
                 State {
-                    requested: version,
+                    requested: (version, language),
                     current: None,
                 },
             );
@@ -456,7 +458,15 @@ impl Highlighter {
     }
 
     pub fn forget(&mut self, document: usize) {
-        self.documents.remove(&document);
+        if let Some(State { requested, .. }) = self.documents.remove(&document) {
+            // Without the thread there is nothing to forget.
+            let _ = self.jobs.send(Job {
+                document,
+                version: requested.0,
+                language: requested.1,
+                text: None,
+            });
+        }
     }
 
     /// Waits up to `patience` for the requested version of `document`.
@@ -484,7 +494,7 @@ impl Highlighter {
             return;
         };
         // An older parse that finishes late must not color newer text.
-        if state.requested != parsed.version {
+        if state.requested != (parsed.version, parsed.language) {
             return;
         }
         match parsed.syntax {
@@ -506,13 +516,18 @@ fn parse_jobs(jobs: &Receiver<Job>, results: &Sender<Parsed>) {
             newest.push(job);
         }
         for job in newest {
-            let syntax = Syntax::parse(job.language, job.text, last.remove(&job.document));
+            let previous = last.remove(&job.document);
+            let Some(text) = job.text else {
+                continue;
+            };
+            let syntax = Syntax::parse(job.language, text, previous);
             if let Some(syntax) = &syntax {
                 last.insert(job.document, syntax.clone());
             }
             let parsed = Parsed {
                 document: job.document,
                 version: job.version,
+                language: job.language,
                 syntax,
             };
             if results.send(parsed).is_err() {
@@ -790,16 +805,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_language_and_a_closed_document_reach_the_parser() {
+        let (seen, jobs_seen) = mpsc::channel();
+        let mut highlighter = Highlighter::with_worker(move |jobs, _| {
+            while let Ok(job) = jobs.recv() {
+                let _ = seen.send((job.language, job.text));
+            }
+        });
+        let text = || "x".to_owned();
+        highlighter.request(1, 1, Language::Lua, text);
+        highlighter.request(1, 1, Language::Lua, text);
+        highlighter.request(1, 1, Language::Rust, text);
+        highlighter.forget(1);
+        highlighter.forget(1);
+        drop(highlighter);
+        assert_eq!(
+            jobs_seen.iter().collect::<Vec<_>>(),
+            [
+                (Language::Lua, Some(text())),
+                (Language::Rust, Some(text())),
+                (Language::Rust, None),
+            ]
+        );
+    }
+
+    #[test]
     fn a_late_result_for_old_text_is_discarded() {
         let (release, blocked) = mpsc::channel::<()>();
         // This worker finishes version 1 only after version 2 was requested.
         let mut highlighter = Highlighter::with_worker(move |jobs, results| {
             while let Ok(job) = jobs.recv() {
+                let Some(text) = job.text else { continue };
                 let _ = blocked.recv();
                 let _ = results.send(Parsed {
                     document: job.document,
                     version: job.version,
-                    syntax: Syntax::parse(job.language, job.text, None),
+                    language: job.language,
+                    syntax: Syntax::parse(job.language, text, None),
                 });
             }
         });
