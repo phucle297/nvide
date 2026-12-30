@@ -12,6 +12,9 @@ use std::{
     time::Instant,
 };
 
+/// A program can put any number of combining marks on one cell, and the time to shape a line grows
+/// with their square. No script needs more than a few.
+const MAX_MARKS: usize = 8;
 const HISTORY_LINES: usize = 10_000;
 const MAX_TITLE_CHARS: usize = 200;
 /// The UI's own text and background colors, for reversed text and for programs that ask.
@@ -191,7 +194,7 @@ impl Screen {
             let hidden = cell.flags.contains(Flags::HIDDEN) || cell.c.is_control();
             line.push(if hidden { ' ' } else { cell.c });
             column += 1;
-            for &c in cell.zerowidth().unwrap_or_default() {
+            for &c in cell.zerowidth().unwrap_or_default().iter().take(MAX_MARKS) {
                 line.push(c);
                 column += 1;
             }
@@ -380,6 +383,14 @@ mod tests {
             ]
         );
         assert!(pane.cursors.is_empty(), "the program hid the cursor");
+    }
+
+    #[test]
+    fn a_cell_shows_only_a_few_of_many_marks() {
+        let output = format!("a{}b", "\u{301}".repeat(50_000));
+        let pane = screen(1, 9, &output).draw();
+        assert_eq!(pane.lines, [format!("a{}b", "\u{301}".repeat(MAX_MARKS))]);
+        assert_eq!(pane.cursors, [span(0, MAX_MARKS + 2, MAX_MARKS + 3)]);
     }
 
     #[test]
