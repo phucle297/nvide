@@ -56,6 +56,7 @@ const UNPROTECTED: &str = "changes are not protected";
 /// How long the saves of one request may wait for the disk. The UI gives up on a request after five
 /// seconds (ADR-0020).
 const DISK_PATIENCE: Duration = Duration::from_secs(2);
+const WITHDRAWN_LATE: &str = "trust is withdrawn, and the slow disk is still writing that";
 /// How soon to ask again whether a slow disk has finished.
 const DISK_RECHECK: Duration = Duration::from_secs(1);
 /// The session of more unsaved text than this is not written again just because time passed. A log
@@ -140,6 +141,8 @@ pub struct Workspace {
     trusting: Option<(bool, Receiver<std::io::Result<PathBuf>>)>,
     /// The project that lost its trust in this run, whatever the list says.
     withdrawn: Option<PathBuf>,
+    /// Trust was withdrawn while it was still being given, so that follows.
+    revoked: bool,
     /// The user was told how to trust the project.
     trust_explained: bool,
     /// `Ctrl-W` was pressed and its direction has not arrived.
@@ -156,6 +159,7 @@ pub struct Workspace {
     area: Rect,
     /// When this request stops waiting for the disk.
     disk_deadline: Instant,
+    disk_patience: Duration,
     /// Documents that were saved late, until their `BufWritePost`.
     saved: Vec<DocumentId>,
     /// Those that were saved again by that event, which must not go on forever.
@@ -208,6 +212,7 @@ impl Default for Workspace {
             trusted: None,
             trusting: None,
             withdrawn: None,
+            revoked: false,
             trust_explained: false,
             choosing_window: false,
             register: Register::default(),
@@ -220,6 +225,8 @@ impl Default for Workspace {
             message: String::new(),
             area: Rect::default(),
             disk_deadline: Instant::now(),
+            // Tests that are not about a slow disk must not depend on a fast one.
+            disk_patience: DISK_PATIENCE * if cfg!(test) { 15 } else { 1 },
             saved: Vec::new(),
             quiet: Vec::new(),
             failed: Vec::new(),
@@ -1592,16 +1599,20 @@ impl Workspace {
     }
 
     fn trust(&mut self, trust: bool) {
-        let now = Instant::now();
-        self.hear_trust(now);
-        if self.trusting.is_some() {
-            self.report("the last change of trust is still being written");
-            return;
-        }
+        self.hear_trust(Instant::now());
         let project = self.project.clone();
         if !trust {
             self.withdrawn = Some(project.clone());
             self.use_trust();
+        }
+        if let Some((given, _)) = self.trusting {
+            self.revoked = given && !trust;
+            self.report(if self.revoked {
+                WITHDRAWN_LATE
+            } else {
+                "the last change of trust is still being written"
+            });
+            return;
         }
         let started = match self.state.clone() {
             Some(state) => session::in_background(move || trust::set(&state, &project, trust)),
@@ -1616,7 +1627,7 @@ impl Workspace {
             self.report(if trust {
                 "trust is unchanged until the slow disk has written it"
             } else {
-                "trust is withdrawn, and the slow disk is still writing that"
+                WITHDRAWN_LATE
             });
         }
     }
@@ -1655,12 +1666,16 @@ impl Workspace {
         self.trusting = None;
         for old in [
             "trust is unchanged until",
-            "trust is withdrawn",
+            WITHDRAWN_LATE,
             "the last change of trust",
         ] {
             self.withdraw(old);
         }
-        self.report_trust(trust, result);
+        if std::mem::take(&mut self.revoked) {
+            self.trust(false);
+        } else {
+            self.report_trust(trust, result);
+        }
     }
 
     fn report_trust(&mut self, trust: bool, result: std::io::Result<PathBuf>) {
@@ -1675,7 +1690,7 @@ impl Workspace {
                 let report = if trust {
                     format!("trust is unchanged: {error}")
                 } else {
-                    let now = "no programs run here until NVide ends";
+                    let now = "no programs run here until NVide or its core restarts";
                     format!("{now}, but the list of trusted projects is unchanged: {error}")
                 };
                 self.failed.push((None, report.clone()));
@@ -2265,7 +2280,7 @@ impl Workspace {
 
     fn begin(&mut self, size: ViewSize) {
         self.events = 0;
-        self.disk_deadline = Instant::now() + DISK_PATIENCE;
+        self.disk_deadline = Instant::now() + self.disk_patience;
         self.area = Rect {
             row: 0,
             column: 0,
@@ -2711,6 +2726,16 @@ mod tests {
     fn command(workspace: &mut Workspace, line: &str) -> EditorView {
         press(workspace, KeyCode::Text, line);
         press(workspace, KeyCode::Enter, "")
+    }
+
+    /// A command that waits only shortly for a disk that will not answer.
+    #[cfg(unix)]
+    fn command_on_slow_disk(workspace: &mut Workspace, line: &str) -> EditorView {
+        let patience = workspace.disk_patience;
+        workspace.disk_patience = Duration::from_millis(100);
+        let view = command(workspace, line);
+        workspace.disk_patience = patience;
+        view
     }
 
     fn choose(workspace: &mut Workspace, key: &str) -> EditorView {
@@ -4053,7 +4078,7 @@ mod tests {
         open(&mut workspace, &path);
         press(&mut workspace, KeyCode::Text, "x");
         block(&path)?;
-        command(&mut workspace, ":w!");
+        command_on_slow_disk(&mut workspace, ":w!");
         press(&mut workspace, KeyCode::Text, "x");
         assert!(command(&mut workspace, ":q!").exit);
         drop(workspace);
@@ -4079,19 +4104,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn who_discards_text_hears_first_that_its_save_failed() -> TestResult {
-        let (state, project) = project("slow-save-fails")?;
-        let path = project.join("a.txt");
         // How much is typed when the failure comes.
         for typed in 0..=4 {
+            let (state, project) = project(&format!("slow-save-fails-{typed}"))?;
+            let path = project.join("a.txt");
             let line = if typed % 2 == 0 { ":qa!" } else { ":q!" };
             let typed = typed.min(line.len());
             let mut workspace = start(&state);
-            let _ = fs::remove_file(&path);
-            fs::write(&path, "one")?;
             open(&mut workspace, &path);
             press(&mut workspace, KeyCode::Text, "x");
             block(&path)?;
-            command(&mut workspace, ":w!");
+            command_on_slow_disk(&mut workspace, ":w!");
             // Every name for the new content is taken.
             for number in 0..10 {
                 let name = format!(".a.txt.nvide-{}-{number}.tmp", std::process::id());
@@ -4117,14 +4140,13 @@ mod tests {
                 assert!(workspace.documents.values().any(Document::is_dirty));
                 workspace.failed.push(failure);
                 fs::remove_file(&path)?;
-                let kept = project.join("b.txt");
-                let _ = fs::remove_file(&kept);
+                let kept = project.join("kept.txt");
                 let view = command(&mut workspace, &format!(":w {}", kept.display()));
                 assert!(!view.message.contains("not saved"), "{}", view.message);
             }
             assert!(command(&mut workspace, line).exit);
+            fs::remove_dir_all(state.with_file_name(""))?;
         }
-        fs::remove_dir_all(state.with_file_name(""))?;
         Ok(())
     }
 
@@ -4139,7 +4161,7 @@ mod tests {
         let mut workspace = Workspace::new(Config::load(Some(config)));
         open(&mut workspace, &path);
         block(&path)?;
-        assert!(command(&mut workspace, ":w!")
+        assert!(command_on_slow_disk(&mut workspace, ":w!")
             .message
             .contains(STILL_WRITING));
         press(&mut workspace, KeyCode::Text, "x");
@@ -4173,7 +4195,7 @@ mod tests {
         open(&mut workspace, &path);
         let id = workspace.tab().document;
         block(&path)?;
-        let view = command(&mut workspace, ":w!");
+        let view = command_on_slow_disk(&mut workspace, ":w!");
         assert!(view.message.contains(STILL_WRITING));
         // As if the handler of this event had begun the save that runs.
         workspace.after_save(id, Some(path.clone()));
@@ -4191,7 +4213,7 @@ mod tests {
         // The new name of a file already means this document, and the message ends with the save.
         let copy = project.join("copy.txt");
         block(&copy)?;
-        let view = command(&mut workspace, &format!(":w! {}", copy.display()));
+        let view = command_on_slow_disk(&mut workspace, &format!(":w! {}", copy.display()));
         assert!(view.message.contains(STILL_WRITING), "{}", view.message);
         assert!(workspace.open_path(&copy));
         assert_eq!(workspace.tab().document, id);
@@ -4206,7 +4228,7 @@ mod tests {
             let name = format!(".third.txt.nvide-{}-{number}.tmp", std::process::id());
             fs::write(project.join(name), "")?;
         }
-        let view = command(&mut workspace, &format!(":w! {}", third.display()));
+        let view = command_on_slow_disk(&mut workspace, &format!(":w! {}", third.display()));
         workspace.after_save(id, None);
         assert_eq!(workspace.quiet, [id]);
         let _reader = fs::File::open(&third)?;
@@ -4240,7 +4262,7 @@ mod tests {
         let lock = state.join("trusted.lock");
         block(&lock)?;
         let started = Instant::now();
-        let mut view = command(&mut workspace, ":trust");
+        let mut view = command_on_slow_disk(&mut workspace, ":trust");
         // What is asked for one project says nothing about the next.
         let other = state.with_file_name("other");
         fs::create_dir_all(&other)?;
@@ -4272,7 +4294,7 @@ mod tests {
         // Withdrawing it counts at once.
         drop(reader);
         block(&lock)?;
-        let view = command(&mut workspace, ":trust off");
+        let view = command_on_slow_disk(&mut workspace, ":trust off");
         assert!(view.message.contains("withdrawn"), "{}", view.message);
         assert!(!workspace.is_trusted());
         for line in [":qa", ":q"] {
@@ -4301,7 +4323,7 @@ mod tests {
 
         let lock = state.join("trusted.lock");
         block(&lock)?;
-        command(&mut workspace, ":trust off");
+        command_on_slow_disk(&mut workspace, ":trust off");
         let blockers = (0..10).map(|number| {
             state.join(format!(
                 ".trusted.nvide-{}-{number}.tmp",
@@ -4314,20 +4336,43 @@ mod tests {
         }
         // The command line covers the report, so it comes again after the command.
         press(&mut workspace, KeyCode::Text, ":s");
-        let _reader = fs::File::open(&lock)?;
+        let reader = fs::File::open(&lock)?;
         wait_for_trust(&mut workspace);
         press(&mut workspace, KeyCode::Text, "x");
         let view = press(&mut workspace, KeyCode::Escape, "");
-        let expected = "no programs run here until NVide ends";
+        let expected = "no programs run here until NVide or its core restarts";
         assert!(view.message.contains(expected), "{}", view.message);
         assert!(!workspace.is_trusted());
         assert!(trust::is_trusted(&state, &project), "the list has it still");
         open(&mut workspace, &project);
         assert!(!workspace.is_trusted());
 
+        for line in [":q!", ":qa!"] {
+            workspace.failed.push((None, "not stored".to_owned()));
+            let view = command(&mut workspace, line);
+            assert!(!view.exit && view.message.contains("not stored"), "{line}");
+        }
+        // Trust that cannot be stored brings nothing back.
+        let view = command(&mut workspace, ":trust");
+        assert!(view.message.contains("unchanged"), "{}", view.message);
+        assert!(!workspace.is_trusted());
         for blocker in &blockers {
             fs::remove_file(blocker)?;
         }
+
+        // Nor does trust that was withdrawn while the disk was writing it.
+        drop(reader);
+        block(&lock)?;
+        command_on_slow_disk(&mut workspace, ":trust");
+        assert!(workspace.trusting.is_some() && !workspace.is_trusted());
+        let view = command_on_slow_disk(&mut workspace, ":trust off");
+        assert!(view.message.contains(WITHDRAWN_LATE), "{}", view.message);
+        assert!(!workspace.is_trusted());
+        let _reader = fs::File::open(&lock)?;
+        wait_for_trust(&mut workspace);
+        assert!(!workspace.message.contains(WITHDRAWN_LATE));
+        assert!(!workspace.is_trusted() && !trust::is_trusted(&state, &project));
+
         command(&mut workspace, ":trust");
         wait_for_trust(&mut workspace);
         assert!(workspace.is_trusted());
